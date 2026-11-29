@@ -37,6 +37,34 @@ class LocalChatTests(unittest.TestCase):
         })
         connection.close.assert_called_once()
 
+    def test_retries_reasoning_only_stop_once_with_visible_answer_instruction(self):
+        messages = chat_messages([
+            {"role": "user", "content": "My name is Riley."},
+            {"role": "assistant", "content": "Nice to meet you, Riley!"},
+        ], "What is my name?", 256)
+        hidden = b'{"message":{"thinking":"hidden reasoning"}}\n{"done":true,"done_reason":"stop"}\n'
+        answer = b'{"message":{"content":"Your name is Riley."},"done":true,"done_reason":"stop"}\n'
+
+        for retry_body, expected in [(answer, ["Your name is Riley."]), (hidden, [])]:
+            with self.subTest(expected=expected), patch("local_chat.HTTPConnection") as factory:
+                connections = [Mock(spec=HTTPConnection), Mock(spec=HTTPConnection)]
+                factory.side_effect = connections
+                for connection, body in zip(connections, [hidden, retry_body]):
+                    response = io.BytesIO(body)
+                    response.status = 200
+                    connection.getresponse.return_value = response
+
+                self.assertEqual(list(stream_reply(arguments(), messages)), expected)
+                self.assertEqual(factory.call_count, 2)
+                first, retry = [json.loads(c.request.call_args.kwargs["body"]) for c in connections]
+                self.assertTrue(retry["think"])
+                self.assertEqual(retry["options"], first["options"])
+                self.assertEqual(retry["messages"][1:], messages[1:])
+                self.assertEqual(first["messages"], messages)
+                self.assertEqual(retry["messages"][0]["role"], "system")
+                self.assertTrue(retry["messages"][0]["content"].startswith(messages[0]["content"]))
+                self.assertNotIn("hidden reasoning", json.dumps(retry))
+
     def test_failed_streams_return_nonzero_in_single_prompt_mode(self):
         for status, body, expected in [
             (404, b"", "ollama pull"),
@@ -44,7 +72,8 @@ class LocalChatTests(unittest.TestCase):
             (200, b'{"error":"model stopped"}\n', "model stopped"),
             (200, b'{"message":{"content":"Partial"}}\n', "before finishing"),
             (200, b'{"message":{"content":"Partial"},"done":true,"done_reason":"length"}\n', "--max-tokens"),
-            (200, b'{"done":true}\n', "empty reply"),
+            (200, b'{"done":true}\n', "no answer"),
+            (200, b'{"message":{"thinking":"Riley"}}\n{"done":true}\n', "no answer"),
         ]:
             with self.subTest(expected=expected):
                 response = io.BytesIO(body)

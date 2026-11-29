@@ -10,9 +10,11 @@ import sys
 
 
 DEFAULT_MODEL = "lfm2.5:8b"
+EMPTY_REPLY = "The model returned no answer. Try again."
 CONTEXT_LENGTH = 8192
+DEFAULT_MAX_TOKENS = 2048
 SYSTEM_PROMPT = (
-    "You are CsoulGPT, a friendly AI chatbot for casual conversation. "
+    "You are CsoulGPT, a friendly AI chatbot for casual conversation, running on Liquid AI's LFM 2.5 8B model via Ollama. "
     "Write every reply in English, including when the user requests another language. "
     "Give just the answer, with no extra offer or follow-up question. "
     "The only exceptions are when the user asks for a question or when you need a detail to do the task. "
@@ -91,6 +93,14 @@ def check_ollama(model):
 
 
 def stream_reply(args, messages):
+    if (yield from _stream_attempt(args, messages)):
+        system, *conversation = messages
+        retry_system = {**system, "content": system["content"] + " Always put a visible answer after reasoning."}
+        yield from _stream_attempt(args, [retry_system, *conversation])
+
+
+def _stream_attempt(args, messages):
+    """Stream answer content and report a normal stop with only reasoning."""
     body = json.dumps({
         "model": args.model,
         "messages": messages,
@@ -111,6 +121,7 @@ def stream_reply(args, messages):
                 raise ChatError(f"Model {args.model} is unavailable. Run 'ollama pull {args.model}' in PowerShell.")
             if response.status != 200:
                 raise ChatError(f"Ollama returned HTTP {response.status}. Check the Ollama server logs.")
+            has_answer = has_reasoning = False
             for line in response:
                 if not line.strip():
                     continue
@@ -122,12 +133,15 @@ def stream_reply(args, messages):
                 message = event.get("message", {})
                 if not isinstance(message, dict) or not isinstance(message.get("content", ""), str):
                     raise ChatError("Ollama sent invalid reply text. Check the Ollama server logs.")
-                if message.get("content"):
-                    yield message["content"]
+                has_reasoning = has_reasoning or bool(message.get("thinking"))
+                content = message.get("content", "")
+                if content:
+                    has_answer = has_answer or bool(content.strip())
+                    yield content
                 if event.get("done") is True:
                     if event.get("done_reason") == "length":
                         raise ReplyTruncated("Reply reached the token limit.")
-                    return
+                    return event.get("done_reason") == "stop" and has_reasoning and not has_answer
             raise ChatError("Ollama disconnected before finishing the reply. Try again.")
     except (ValueError, HTTPException) as error:
         raise ChatError("Ollama sent an invalid or incomplete response. Try again.") from error
@@ -184,7 +198,7 @@ def chat(args):
                 chunks.append(chunk)
             answer = "".join(chunks).strip()
             if not answer:
-                raise ChatError("Ollama returned an empty reply. Try again.")
+                raise ChatError(EMPTY_REPLY)
         except ReplyTruncated:
             if chunks:
                 print()

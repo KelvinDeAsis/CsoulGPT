@@ -3,7 +3,7 @@
 import argparse
 from types import SimpleNamespace
 
-from local_chat import ChatError, DEFAULT_MODEL, chat_messages, check_ollama, stream_reply
+from local_chat import EMPTY_REPLY, ChatError, DEFAULT_MODEL, chat_messages, check_ollama, stream_reply
 
 
 # Score the final reply against the criterion. Earlier turns provide context.
@@ -57,7 +57,7 @@ def main():
             try:
                 answer = "".join(stream_reply(args, messages)).strip()
                 if not answer:
-                    raise ChatError("Empty reply.")
+                    raise ChatError(EMPTY_REPLY)
             except ChatError as error:
                 print(f"Generation failed: {error}", flush=True)
                 failures += 1

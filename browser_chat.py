@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import webbrowser
 
-from local_chat import ChatError, ReplyTruncated, chat_messages, stream_reply
+from local_chat import EMPTY_REPLY, ChatError, ReplyTruncated, chat_messages, stream_reply
 
 
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -101,7 +101,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                         has_text = has_text or bool(chunk.strip())
                         event(text=chunk)
                 if not has_text:
-                    raise ChatError("Ollama returned an empty reply. Try again.")
+                    raise ChatError(EMPTY_REPLY)
                 event(done=True)
             except ReplyTruncated:
                 if has_text:

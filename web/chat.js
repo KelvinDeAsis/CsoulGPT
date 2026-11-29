@@ -198,7 +198,7 @@ async function requestReply(chat, turn) {
           if (event.error) throw new Error(event.error);
           if (event.done) {
             const segment = turn.stream.trim();
-            if (!segment) throw new Error('Ollama returned an empty reply. Try again.');
+            if (!segment) throw new Error('The model returned no answer. Try again.');
             turn.answer = turn.answer ? turn.answer + '\n' + segment : segment;
             turn.truncated = Boolean(event.truncated);
             finished = true;

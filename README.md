@@ -34,12 +34,12 @@ python .\main.py chat --prompt "I just started learning guitar. Any tips?"
 
 Run `python .\main.py chat --help` for generation options. To start the web interface from PowerShell instead, run `python .\main.py web`.
 
-The app requests an 8,192-token context and caps each turn at 512 generated tokens by default. This cap includes LFM reasoning. Ollama sends reasoning separately and the app streams only the answer text.
+The browser and terminal request an 8,192-token context and cap each generation at 2,048 tokens by default, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending reasoning without an answer, the shared client retries once with a clearer instruction to produce visible text.
 
 ## Tests and evaluation
 
 ```powershell
-python -m unittest -v test_local_chat
+python -B -m unittest -v test_local_chat
 ```
 
 With Ollama running, generate the fixed 24-case evaluation transcript:
@@ -50,7 +50,7 @@ python .\evaluate_chat.py
 
 The evaluation uses temperature 0 and a 512-token generation cap. Review the expected behavior and score each final answer for task fit, natural English and formatting, and avoiding unnecessary follow-up questions.
 
-On November 29, 2026, LFM completed all 33 replies in 24 cases at temperature 0 and a 512-token generation cap. The English-only case produced an English reply with an unnecessary follow-up. The run recorded generation success and did not assign an overall quality score.
+On November 29, 2026, LFM completed 33 of 33 replies across 24 cases with zero generation failures at temperature 0 and a 512-token cap. In case 11 ("remember a name"), the retry returned "Your name is Riley." The English-only case produced an English reply with an unnecessary follow-up. The reported result measures generation completion. The separate quality rubric is described above.
 
 ## Project notes
 

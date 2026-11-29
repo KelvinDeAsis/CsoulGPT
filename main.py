@@ -4,7 +4,7 @@ import argparse
 import math
 import sys
 
-from local_chat import ChatError, CONTEXT_LENGTH, DEFAULT_MODEL, chat, check_ollama
+from local_chat import ChatError, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, chat, check_ollama
 
 
 def main():
@@ -17,7 +17,7 @@ def main():
     for command in (conversation, browser):
         command.add_argument("--model", default=DEFAULT_MODEL)
         command.add_argument("--temperature", type=float, default=0.7)
-        command.add_argument("--max-tokens", type=int, default=512, help="Maximum reply tokens (default: 512).")
+        command.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="Maximum reply tokens (default: %(default)s).")
         command.add_argument("--check", action="store_true", help="Check whether Ollama and the model are ready.")
     args = parser.parse_args()
     if not args.model.strip():
