@@ -32,7 +32,7 @@ class LocalChatTests(unittest.TestCase):
         request = connection.request.call_args
         self.assertEqual(request.args, ("POST", "/api/chat"))
         self.assertEqual(json.loads(request.kwargs["body"]), {
-            "model": DEFAULT_MODEL, "messages": messages, "stream": True, "think": False,
+            "model": DEFAULT_MODEL, "messages": messages, "stream": True, "think": True,
             "options": {"num_ctx": CONTEXT_LENGTH, "num_predict": 256, "temperature": 0.7},
         })
         connection.close.assert_called_once()

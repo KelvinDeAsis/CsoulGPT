@@ -38,7 +38,7 @@ CASES = [
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    args = SimpleNamespace(model=parser.parse_args().model, max_tokens=256, temperature=0)
+    args = SimpleNamespace(model=parser.parse_args().model, max_tokens=512, temperature=0)
     try:
         check_ollama(args.model)
     except ChatError as error:

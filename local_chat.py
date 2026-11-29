@@ -9,7 +9,7 @@ from shutil import which
 import sys
 
 
-DEFAULT_MODEL = "qwen3.5:4b-q4_K_M"
+DEFAULT_MODEL = "lfm2.5:8b"
 CONTEXT_LENGTH = 8192
 SYSTEM_PROMPT = (
     "You are CsoulGPT, a friendly AI chatbot for casual conversation. "
@@ -95,7 +95,8 @@ def stream_reply(args, messages):
         "model": args.model,
         "messages": messages,
         "stream": True,
-        "think": False,
+        # Ollama separates LFM's reasoning from reply content in thinking mode.
+        "think": args.model == "lfm2.5:8b",
         "options": {
             "num_ctx": CONTEXT_LENGTH,
             "num_predict": args.max_tokens,
