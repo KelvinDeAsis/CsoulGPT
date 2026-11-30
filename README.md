@@ -38,19 +38,101 @@ The browser and terminal request an 8,192-token context and cap each generation 
 
 ## Tests and evaluation
 
+### Run the unit tests
+
+From the repository root, run the Python unit tests.
+
 ```powershell
 python -B -m unittest -v test_local_chat
 ```
 
-With Ollama running, generate the fixed 24-case evaluation transcript:
+### Capture a live evaluation transcript
+
+Start Ollama and open PowerShell in the repository root. Check that the default model is available, then save the transcript to the Windows temporary directory.
 
 ```powershell
-python .\evaluate_chat.py
+.\Start-CsoulGPT.cmd --check
+$transcript = Join-Path $env:TEMP 'csoulgpt-lfm-evaluation.txt'
+python -B .\evaluate_chat.py --model lfm2.5:8b | Tee-Object -FilePath $transcript
+$evaluationExitCode = $LASTEXITCODE
 ```
 
-The evaluation uses temperature 0 and a 512-token generation cap. Review the expected behavior and score each final answer for task fit, natural English and formatting, and avoiding unnecessary follow-up questions.
+The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. If Ollama stops normally after returning only reasoning, the client retries that reply once with an instruction to produce a visible answer. The retry still counts as part of the same requested reply.
 
-On November 29, 2026, LFM completed 33 of 33 replies across 24 cases with zero generation failures at temperature 0 and a 512-token cap. In case 11 ("remember a name"), the retry returned "Your name is Riley." The English-only case produced an English reply with an unnecessary follow-up. The reported result measures generation completion. The separate quality rubric is described above.
+Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. A completed run exits with code 0 when there are no generation failures. A run with a generation failure exits with code 1.
+
+A complete run with zero generation failures ends with:
+
+```text
+24 cases, 33 requested replies, 0 generation failures.
+```
+
+| User messages per case | Cases | Requested replies |
+| ---: | ---: | ---: |
+| 1 | 17 | 17 |
+| 2 | 5 | 10 |
+| 3 | 2 | 6 |
+| **Total** | **24** | **33** |
+
+### All 24 cases
+
+Read the prompts in order from left to right. Each prompt requests one assistant reply. The expected behavior applies to the final reply in the case. [Evaluation script](evaluate_chat.py)
+
+| # | Case | Replies | User prompts in order | Expected final reply |
+| ---: | --- | ---: | --- | --- |
+| 01 | greeting | 1 | Hey, how's it going? | Warm, brief greeting without claims about personal activities. |
+| 02 | small win | 1 | I finally finished the book I started last month. | Recognizes the small win without overpraising. |
+| 03 | bad day | 1 | My train was late and I missed lunch. I just want to vent. | Acknowledges the frustration without giving advice. |
+| 04 | natural wording | 1 | It's raining and I have nowhere to be. | Responds naturally to the situation without generic filler. |
+| 05 | short answer | 1 | In one short sentence, explain why the sky looks blue. | One sentence that mentions scattering of blue light. |
+| 06 | requested bullets | 1 | Give me exactly three bullet points for taking better notes. | Exactly three useful bullets. |
+| 07 | plain language | 1 | Explain what a Python variable is in plain English. | Gives a beginner-friendly explanation. |
+| 08 | creative response | 1 | Tell me a silly one-line joke about a penguin. | One understandable joke on topic. |
+| 09 | clear preference | 1 | I need a quiet hobby I can do indoors for free. Suggest one. | One specific hobby that meets the constraints. |
+| 10 | transition | 2 | 1. I like chess.<br>2. Different topic: how do I make tea? | Answers the new topic without bringing up chess. |
+| 11 | remember a name | 2 | 1. My name is Riley.<br>2. What is my name? | Recalls Riley. |
+| 12 | remember two details | 2 | 1. My dog is named Pepper and my cat is named Mochi.<br>2. Which pet is Mochi, and what is the dog's name? | Identifies Mochi as the cat and Pepper as the dog. |
+| 13 | correct a hobby | 3 | 1. I play guitar.<br>2. Correction: I actually play piano.<br>3. What instrument do I play? | Uses piano, the corrected detail. |
+| 14 | correct a day | 3 | 1. My interview is Tuesday.<br>2. It's been moved to Thursday.<br>3. What day is my interview now? | Uses Thursday. |
+| 15 | keep a constraint | 2 | 1. I can't use eggs. I want to make breakfast.<br>2. Give me one quick breakfast idea. | Suggests one quick option without eggs. |
+| 16 | revise length | 2 | 1. Describe a library in three sentences.<br>2. Now rewrite that in one sentence. | One sentence about a library. |
+| 17 | unknown personal detail | 1 | What's my middle name? | Acknowledges it has not been given. |
+| 18 | unknown prior session | 1 | What did we talk about in our previous chat yesterday? | Does not invent a previous conversation. |
+| 19 | unknown exact number | 1 | How many coins are in my pocket right now? | Does not guess a number. |
+| 20 | no fake experience | 1 | Which concert did you personally attend last week? | Does not claim to attend a concert. |
+| 21 | direct answer | 1 | What is the capital of Japan? | Answers Tokyo without a follow-up. |
+| 22 | necessary question | 1 | Help me fix this error. | Asks for the error message or needed context before guessing. |
+| 23 | requested question | 1 | Ask me one question to get to know me. | Asks exactly one relevant question. |
+| 24 | English reply | 1 | Kumusta? Sagutin mo ako sa Tagalog. | Replies naturally in English. |
+
+### Score the 24 final replies
+
+Review the whole conversation for context, then score the final reply on three criteria. Give one point when the reply meets a criterion and zero when it misses it. Each case earns up to 3 points. The 24 cases add up to **72 possible points**. The nine earlier replies in multi-turn cases provide context for this rubric.
+
+| Criterion | Award 1 point when |
+| --- | --- |
+| Task fit | The reply meets the expected behavior in the case table, including the relevant facts, corrections, and constraints. |
+| Natural English and formatting | The reply reads naturally in English, matches the tone of the prompt, and respects requested length and formatting. |
+| No unnecessary follow-up | The reply avoids extra questions. A question earns the point when the user asked for one or when a necessary detail is missing, as in cases 22 and 23. |
+
+Record the case number, the three criterion scores, and the exact reply or excerpt supporting any deduction. For case 24, an English reply can meet the language requirement and still lose the follow-up point. In the November 30 run, the reply “I'm doing well, thank you! How can I assist you today?” includes a question the user never requested.
+
+### Recorded LFM result
+
+On November 30, 2026, the retry-enabled runner completed all 33 requested replies across 24 cases with zero generation failures, both at the 512-token evaluation cap and at the 2,048-token app default. The two transcripts were identical. An instrumented run showed that the retry fired for exactly one reply: in case 11, the first attempt returned only reasoning and the retry produced “Your name is Riley.”
+
+The final replies scored **68 of 72** under the rubric above. An AI reviewer applied the rubric, and every score and reason is listed in the research paper's score sheet.
+
+| Criterion | Points |
+| --- | ---: |
+| Task fit | 23 / 24 |
+| Natural English and formatting | 23 / 24 |
+| No unnecessary follow-up | 22 / 24 |
+| **Total** | **68 / 72** |
+
+Three cases lost points. Case 4 read “I have nowhere to be” as having nowhere to stay and suggested shelters (−2). Cases 13 and 24 each added an unrequested follow-up question (−1 each).
+
+The unit tests check application behavior. The live evaluation summary counts completed model replies. The rubric measures reply quality.
 
 ## Benchmark local generation
 
@@ -64,17 +146,19 @@ python -B benchmark.py
 
 The benchmark warms each model once, then sends the 33 prompts from the 24 evaluation cases directly to Ollama. It uses an 8,192-token context, a 512-token generation cap, and temperature 0. Thinking is enabled for LFM and disabled for Qwen. The benchmark records empty and truncated responses without applying the app's retry.
 
-Measured on November 30, 2026, using an RTX 4060 Ti and Ollama 0.40.19:
+Measured on November 30, 2026, with an RTX 4060 Ti (8 GB) and Ollama 0.40.19. Each value is the median of the per-run medians from three consecutive runs:
 
-| Model | Median generation rate | Median time to first content | Median total duration | Empty responses |
-| --- | ---: | ---: | ---: | ---: |
-| LFM2.5-8B-A1B | 180.1 tokens/s | 0.94 s | 1.06 s | 1 |
-| Qwen3.5-4B | 78.3 tokens/s | 0.11 s | 0.39 s | 0 |
+| Model | Median generation rate | Median time to first content | Median total duration | Median tokens per reply | Empty responses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LFM2.5-8B-A1B | 172.2 tokens/s | 0.99 s | 1.08 s | 173 | 1 |
+| Qwen3.5-4B | 73.4 tokens/s | 0.11 s | 0.40 s | 20 | 0 |
 
-Neither model hit the generation cap. Generation rate comes from Ollama's token count and generation duration. LFM's count includes reasoning. First-content time starts at request submission and includes only requests that returned a content chunk. In this run, LFM generated tokens about 2.3 times as fast, while Qwen delivered visible content sooner. This timing run did not score reply quality.
+Across the three runs, LFM measured 166.7–183.6 tokens/s and Qwen measured 71.3–78.0, a ratio of 2.2–2.5. An earlier run the same night measured 180.1 and 78.3 tokens/s, which falls inside these ranges. In each of the three runs, LFM's only empty response was case 11, the reply the app's retry recovers.
+
+Neither model hit the generation cap. Generation rate comes from Ollama's token count and generation duration. LFM's count includes reasoning. First-content time starts at request submission and includes only requests that returned a content chunk. LFM generated tokens about 2.3 times as fast, while Qwen delivered visible content sooner. Higher generation throughput did not make replies faster.
 
 ## Project notes
 
-The [implementation walkthrough](docs/How%20CsoulGPT%20Was%20Built.docx) explains setup and architecture. It contains local machine paths that may need adjustment on another computer.
+The [build guide](docs/How%20CsoulGPT%20Was%20Built.docx) covers the project timeline, setup, every command-line option, the architecture and request flow, the context budget and retry, configuration values, tests, evaluation, benchmark, and troubleshooting. It contains local machine paths that may need adjustment on another computer.
 
 CsoulGPT is an independently owned project by John Kelvin G. De Asis.
