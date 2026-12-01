@@ -1,14 +1,18 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 import io
 import json
+import os
+import ssl
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from local_chat import (
-    ChatError, CONTEXT_LENGTH, CONTINUE_PROMPT, DEFAULT_MODEL, ReplyTruncated,
-    chat, chat_messages, check_ollama, stream_reply, supports_thinking,
+    ChatError, CONTEXT_LENGTH, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MODEL, ReplyTruncated,
+    chat, chat_messages, check_ollama, ollama_endpoint, stream_reply, supports_thinking,
 )
 
 
@@ -16,7 +20,30 @@ def arguments(prompt=None):
     return SimpleNamespace(prompt=prompt, model=DEFAULT_MODEL, max_tokens=256, temperature=0.7, think=True)
 
 
-class LocalChatTests(unittest.TestCase):
+def reply(body, status=200):
+    response = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+    response.status = status
+    return response
+
+
+@contextmanager
+def patched_connections():
+    """Patch both connection classes so no test can reach a real server."""
+    with patch("local_chat.HTTPConnection") as http, patch("local_chat.HTTPSConnection") as https:
+        yield http, https
+
+
+class IsolatedEnvironmentTests(unittest.TestCase):
+    """Run every test without the developer's own OLLAMA_HOST."""
+
+    def setUp(self):
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("OLLAMA_HOST", None)
+
+
+class LocalChatTests(IsolatedEnvironmentTests):
     def test_stream_request_and_reply_text(self):
         response = io.BytesIO(
             b'{"message":{"thinking":"hidden","content":"Hello"}}\n'
@@ -26,9 +53,11 @@ class LocalChatTests(unittest.TestCase):
         connection = Mock(spec=HTTPConnection)
         connection.getresponse.return_value = response
         messages = chat_messages([], "Hi", 256, model=DEFAULT_MODEL)
-        with patch("local_chat.HTTPConnection", return_value=connection) as factory:
+        with patched_connections() as (factory, secure_factory):
+            factory.return_value = connection
             self.assertEqual(list(stream_reply(arguments(), messages)), ["Hello", " there!"])
         factory.assert_called_once_with("127.0.0.1", 11434, timeout=120)
+        secure_factory.assert_not_called()
         request = connection.request.call_args
         self.assertEqual(request.args, ("POST", "/api/chat"))
         self.assertEqual(json.loads(request.kwargs["body"]), {
@@ -215,7 +244,299 @@ class LocalChatTests(unittest.TestCase):
                 self.assertIs(json.loads(factory.return_value.request.call_args.kwargs["body"])["think"], think)
 
 
-class CommandLineTests(unittest.TestCase):
+class EndpointTests(IsolatedEnvironmentTests):
+    def test_default_when_unset_empty_or_blank(self):
+        self.assertEqual(ollama_endpoint(), DEFAULT_ENDPOINT)
+        self.assertEqual(DEFAULT_ENDPOINT, ("http", "127.0.0.1", 11434))
+        for value in ("", "   ", "\t\n"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_HOST"] = value
+                self.assertEqual(ollama_endpoint(), DEFAULT_ENDPOINT)
+
+    def test_accepted_forms(self):
+        for value, expected in [
+            ("example", ("http", "example", 11434)),
+            ("box:8080", ("http", "box", 8080)),
+            (" box:8080 ", ("http", "box", 8080)),
+            ("box:65535", ("http", "box", 65535)),
+            (":8080", ("http", "127.0.0.1", 8080)),
+            ("127.0.0.1", ("http", "127.0.0.1", 11434)),
+            ("http://box", ("http", "box", 80)),
+            ("http://box:8080", ("http", "box", 8080)),
+            ("http://box:8080/", ("http", "box", 8080)),
+            ("https://box", ("https", "box", 443)),
+            ("https://box/", ("https", "box", 443)),
+            ("https://box:8443", ("https", "box", 8443)),
+            ("HTTPS://box", ("https", "box", 443)),
+            ("::1", ("http", "::1", 11434)),
+            ("[::1]", ("http", "::1", 11434)),
+            ("[::1]:8080", ("http", "::1", 8080)),
+            ("http://[::1]", ("http", "::1", 80)),
+            ("https://[2001:db8::1]:9", ("https", "2001:db8::1", 9)),
+            ("0.0.0.0", ("http", "127.0.0.1", 11434)),
+            ("0.0.0.0:8080", ("http", "127.0.0.1", 8080)),
+            ("http://0.0.0.0", ("http", "127.0.0.1", 80)),
+            ("::", ("http", "::1", 11434)),
+            ("[::]:8080", ("http", "::1", 8080)),
+        ]:
+            with self.subTest(value=value):
+                os.environ["OLLAMA_HOST"] = value
+                self.assertEqual(ollama_endpoint(), expected)
+                self.assertEqual(ollama_endpoint(value), expected)
+
+    def test_malformed_values_name_the_variable_and_value(self):
+        for value in [
+            "bad:port:x", "box:abc", "box:0", "box:65536", "box:-1", "box:", "box:1_0", "box:٣",
+            "box:" + "9" * 5000, "http://box:99999",
+            "ftp://box", "://box", "ssh://box:22",
+            "user:pass@box", "http://user@box", "http://user:pass@box:8080",
+            "http://box/api", "box/api", "https://box/v1/",
+            "http://box?x=1", "http://box/?x=1", "http://box#frag",
+            "http://", "https://", "https://:8080", "http://[::1]:", "[]:80",
+            "[::1", "[::1]x", "[box]", "[127.0.0.1]:80", "box name", "bo$x",
+        ]:
+            with self.subTest(value=value[:40]):
+                os.environ["OLLAMA_HOST"] = value
+                with self.assertRaises(ChatError) as caught:
+                    ollama_endpoint()
+                self.assertIn("OLLAMA_HOST", str(caught.exception))
+                self.assertIn(repr(value), str(caught.exception))
+
+    def test_environment_is_read_at_call_time(self):
+        self.assertEqual(ollama_endpoint(), DEFAULT_ENDPOINT)
+        os.environ["OLLAMA_HOST"] = "box:1"
+        self.assertEqual(ollama_endpoint(), ("http", "box", 1))
+        os.environ["OLLAMA_HOST"] = "https://other"
+        self.assertEqual(ollama_endpoint(), ("https", "other", 443))
+        del os.environ["OLLAMA_HOST"]
+        self.assertEqual(ollama_endpoint(), DEFAULT_ENDPOINT)
+
+    def check_connection(self, host, https_expected, name, port, timeout, run):
+        os.environ["OLLAMA_HOST"] = host
+        with patched_connections() as (http, https):
+            used, unused = (https, http) if https_expected else (http, https)
+            run(used.return_value)
+        used.assert_called_once_with(name, port, timeout=timeout)
+        unused.assert_not_called()
+        used.return_value.close.assert_called_once()
+
+    def test_every_client_uses_the_resolved_endpoint(self):
+        import benchmark
+
+        def tags(connection):
+            connection.getresponse.return_value = reply({"models": [{"name": DEFAULT_MODEL}]})
+            with patch("local_chat.supports_thinking", return_value=False):
+                check_ollama(DEFAULT_MODEL)
+
+        def show(connection):
+            connection.getresponse.return_value = reply({"capabilities": ["thinking"]})
+            self.assertTrue(supports_thinking(DEFAULT_MODEL))
+
+        def stream(connection):
+            connection.getresponse.return_value = reply(b'{"message":{"content":"Hi"},"done":true,"done_reason":"stop"}\n')
+            messages = chat_messages([], "Hi", 256, model=DEFAULT_MODEL)
+            self.assertEqual(list(stream_reply(arguments(), messages)), ["Hi"])
+
+        def measure(connection):
+            connection.getresponse.return_value = reply(
+                b'{"message":{"content":"Hi"},"done":true,"done_reason":"stop","eval_count":1,"eval_duration":1000000000}\n'
+            )
+            self.assertEqual(benchmark.measure(DEFAULT_MODEL, False, [{"role": "user", "content": "Hi"}])["answer"], "Hi")
+
+        for site, timeout, run in [("check_ollama", 4, tags), ("supports_thinking", 10, show),
+                                   ("stream", 120, stream), ("benchmark", 300, measure)]:
+            for host, https_expected, name, port in [
+                ("box:8080", False, "box", 8080),
+                ("http://box", False, "box", 80),
+                ("https://box", True, "box", 443),
+                ("https://box:8443", True, "box", 8443),
+                ("[::1]:9", False, "::1", 9),
+                ("0.0.0.0:7", False, "127.0.0.1", 7),
+            ]:
+                with self.subTest(site=site, host=host):
+                    self.check_connection(host, https_expected, name, port, timeout, run)
+
+    def test_default_endpoint_still_uses_plain_http_on_loopback(self):
+        with patched_connections() as (http, https):
+            http.return_value.getresponse.return_value = reply({"capabilities": []})
+            self.assertFalse(supports_thinking(DEFAULT_MODEL))
+        http.assert_called_once_with("127.0.0.1", 11434, timeout=10)
+        https.assert_not_called()
+
+    def test_remote_failures_name_the_resolved_address(self):
+        os.environ["OLLAMA_HOST"] = "https://box"
+        certificate = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        certificate.verify_message = "self-signed certificate"
+        args, messages = arguments(), chat_messages([], "Hi", 256, model=DEFAULT_MODEL)
+        for failure, expected in [
+            (ConnectionRefusedError(), "Could not connect to Ollama at https://box:443"),
+            (OSError("unreachable"), "Could not read the Ollama model list at https://box:443"),
+            (certificate, r"TLS certificate for Ollama at https://box:443 could not be verified \(self-signed certificate\)"),
+        ]:
+            with self.subTest(check=type(failure).__name__), patched_connections() as (http, https):
+                https.return_value.request.side_effect = failure
+                with self.assertRaisesRegex(ChatError, expected) as caught:
+                    check_ollama(DEFAULT_MODEL)
+                self.assertIn("OLLAMA_HOST", str(caught.exception))
+                https.return_value.close.assert_called_once()
+        for failure, expected in [
+            (ConnectionRefusedError(), "Ollama at https://box:443 is unavailable"),
+            (TimeoutError(), "Ollama at https://box:443 timed out"),
+            (OSError("reset"), "connection to Ollama at https://box:443 failed"),
+            (certificate, "TLS certificate for Ollama at https://box:443 could not be verified"),
+        ]:
+            with self.subTest(stream=type(failure).__name__), patched_connections() as (http, https):
+                https.return_value.request.side_effect = failure
+                with self.assertRaisesRegex(ChatError, expected) as caught:
+                    list(stream_reply(args, messages))
+                self.assertNotIn("invalid or incomplete", str(caught.exception))
+                https.return_value.close.assert_called_once()
+        for status, run, expected in [
+            (503, lambda: check_ollama(DEFAULT_MODEL), "Ollama at https://box:443 returned HTTP 503"),
+            (500, lambda: list(stream_reply(args, messages)), "Ollama at https://box:443 returned HTTP 500"),
+        ]:
+            with self.subTest(status=status), patched_connections() as (http, https):
+                https.return_value.getresponse.return_value = reply(b"", status)
+                with self.assertRaisesRegex(ChatError, expected):
+                    run()
+
+    def test_certificate_failure_without_details_still_names_the_address(self):
+        os.environ["OLLAMA_HOST"] = "https://box"
+        with patched_connections() as (http, https):
+            https.return_value.request.side_effect = ssl.SSLCertVerificationError()
+            with self.assertRaisesRegex(ChatError, "TLS certificate for Ollama at https://box:443"):
+                check_ollama(DEFAULT_MODEL)
+
+    def test_ipv6_address_is_bracketed_in_messages(self):
+        os.environ["OLLAMA_HOST"] = "[::1]:9"
+        with patched_connections() as (http, https):
+            http.return_value.request.side_effect = ConnectionRefusedError()
+            with self.assertRaisesRegex(ChatError, r"http://\[::1\]:9"):
+                check_ollama(DEFAULT_MODEL)
+
+    def test_default_host_keeps_existing_messages(self):
+        for explicit in (None, "127.0.0.1:11434", "http://127.0.0.1:11434", "0.0.0.0"):
+            if explicit:
+                os.environ["OLLAMA_HOST"] = explicit
+            for installed, expected in [(True, "Open Ollama from the Start menu"), (False, "Install Ollama for Windows")]:
+                with self.subTest(host=explicit, installed=installed), patched_connections() as (http, https):
+                    http.return_value.request.side_effect = ConnectionRefusedError()
+                    with patch("local_chat.which", return_value="ollama" if installed else None), \
+                            patch.dict(os.environ, {"LOCALAPPDATA": os.devnull}):
+                        with self.assertRaisesRegex(ChatError, expected) as caught:
+                            check_ollama(DEFAULT_MODEL)
+                    self.assertNotIn("OLLAMA_HOST", str(caught.exception))
+            with self.subTest(host=explicit, stream=True), patched_connections() as (http, https):
+                http.return_value.request.side_effect = ConnectionRefusedError()
+                with self.assertRaisesRegex(ChatError, "Ollama is unavailable. Open the Ollama app"):
+                    list(stream_reply(arguments(), chat_messages([], "Hi", 256, model=DEFAULT_MODEL)))
+            with self.subTest(host=explicit, read=True), patched_connections() as (http, https):
+                http.return_value.request.side_effect = OSError()
+                with self.assertRaisesRegex(ChatError, "Could not read the local Ollama model list"):
+                    check_ollama(DEFAULT_MODEL)
+
+
+class BrowserServerTests(IsolatedEnvironmentTests):
+    def test_non_default_ollama_host_does_not_change_the_browser_server(self):
+        import browser_chat
+
+        os.environ["OLLAMA_HOST"] = "https://ollama.example:8443"
+        servers = []
+        started = threading.Event()
+        bound = []
+
+        class RecordingServer(ThreadingHTTPServer):
+            def __init__(self, address, handler):
+                bound.append(address)
+                super().__init__(address, handler)
+                servers.append(self)
+                started.set()
+
+        args = SimpleNamespace(**{**vars(arguments()), "no_browser": True})
+        with patched_connections() as (http, https), patch("sys.stdout", io.StringIO()), \
+                patch("browser_chat.ThreadingHTTPServer", RecordingServer), \
+                patch("browser_chat.stream_reply", side_effect=lambda *_: (chunk for chunk in ["ok"])):
+            thread = threading.Thread(target=browser_chat.serve, args=(args,), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(5))
+                server = servers[0]
+                self.assertEqual(bound, [("127.0.0.1", 0)])
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+                host = f"127.0.0.1:{server.server_port}"
+                body = json.dumps({"prompt": "Hi", "history": []})
+
+                def post(headers):
+                    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    try:
+                        connection.request("POST", "/api/chat", body, {"Content-Type": "application/json", **headers})
+                        response = connection.getresponse()
+                        return response.status, response.read()
+                    finally:
+                        connection.close()
+
+                status, text = post({"Host": host, "Origin": f"http://{host}"})
+                self.assertEqual(status, 200)
+                self.assertIn(b'"text": "ok"', text)
+                for headers in [
+                    {"Host": "ollama.example:8443", "Origin": f"http://{host}"},
+                    {"Host": host, "Origin": "https://ollama.example:8443"},
+                    {"Host": host, "Origin": f"http://localhost:{server.server_port}"},
+                    {"Host": host},
+                ]:
+                    with self.subTest(headers=headers):
+                        self.assertEqual(post(headers)[0], 403)
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    connection.request("GET", "/", headers={"Host": "ollama.example:8443"})
+                    self.assertEqual(connection.getresponse().status, 403)
+                finally:
+                    connection.close()
+            finally:
+                for running in servers:
+                    running.shutdown()
+                thread.join(5)
+        http.assert_not_called()
+        https.assert_not_called()
+
+
+class CommandLineTests(IsolatedEnvironmentTests):
+    def test_invalid_ollama_host_fails_cleanly_in_every_path(self):
+        import main
+
+        for argv in [
+            ["chat", "--prompt", "Hi"], ["chat", "--prompt", "Hi", "--think", "auto"],
+            ["chat", "--prompt", "Hi", "--think", "on"], ["chat", "--prompt", "Hi", "--think", "off"],
+            ["chat"], ["chat", "--check"], ["chat", "--check", "--think", "on"],
+            ["web", "--no-browser"], ["web", "--check"],
+        ]:
+            with self.subTest(argv=argv), patched_connections() as (http, https), \
+                    patch.dict(os.environ, {"OLLAMA_HOST": "bad:port:x"}), \
+                    patch("sys.argv", ["main.py", *argv]), patch("builtins.input", side_effect=AssertionError), \
+                    patch("browser_chat.serve") as serve, patch("main.chat", side_effect=AssertionError) as chat_command, \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main.main(), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("OLLAMA_HOST", err.getvalue())
+                self.assertIn("'bad:port:x'", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                http.assert_not_called()
+                https.assert_not_called()
+                serve.assert_not_called()
+                chat_command.assert_not_called()
+
+    def test_valid_ollama_host_reaches_the_check(self):
+        import main
+
+        with patch.dict(os.environ, {"OLLAMA_HOST": "https://box"}), patch("sys.argv", ["main.py", "chat", "--check"]), \
+                patched_connections() as (http, https), patch("local_chat.supports_thinking", return_value=False), \
+                redirect_stdout(io.StringIO()) as out:
+            https.return_value.getresponse.return_value = reply({"models": [{"name": DEFAULT_MODEL}]})
+            self.assertEqual(main.main(), 0)
+        https.assert_called_once_with("box", 443, timeout=4)
+        http.assert_not_called()
+        self.assertIn("Ready", out.getvalue())
+
     def test_think_flag_overrides_reported_capability(self):
         import main
 

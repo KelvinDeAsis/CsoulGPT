@@ -1,5 +1,7 @@
 # CsoulGPT
 
+[![Tests](https://github.com/KelvinDeAsis/CsoulGPT/actions/workflows/tests.yml/badge.svg)](https://github.com/KelvinDeAsis/CsoulGPT/actions/workflows/tests.yml)
+
 CsoulGPT is a local chatbot for friendly conversation in English. Use it in your browser or from the command line. A local Python server streams [LFM2.5-8B-A1B](https://ollama.com/library/lfm2.5:8b) replies from Ollama to the browser. After downloading the model, chat works offline.
 
 ## Requirements
@@ -46,6 +48,27 @@ Both `chat` and `web` accept `--think auto|on|off`, which controls the model's t
 
 The browser and terminal request an 8,192-token context and cap each generation at 2,048 tokens by default, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending reasoning without an answer, the shared client retries once with a clearer instruction to produce visible text.
 
+### Use a different Ollama address
+
+By default, CsoulGPT connects to Ollama at `127.0.0.1:11434`. To connect to Ollama somewhere else, set the `OLLAMA_HOST` environment variable before you start the chatbot. For example, in PowerShell:
+
+```powershell
+$env:OLLAMA_HOST = '192.168.1.20:11434'
+python .\main.py chat
+```
+
+`OLLAMA_HOST` accepts these forms:
+
+- `host`, which uses port 11434
+- `host:port`, or `:port` to use `127.0.0.1` with that port
+- `http://host` (port 80 by default) or `http://host:port`
+- `https://host` (port 443 by default) or `https://host:port`
+- IPv6 addresses, such as `::1` or `[::1]:11434`
+
+The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `127.0.0.1` and `::1`. CsoulGPT is stricter than Ollama. It rejects URL paths, port 0, and invalid ports instead of falling back to a default, and it also rejects credentials, query strings, and fragments. If the value is invalid, the chatbot stops with an error that names `OLLAMA_HOST`.
+
+`OLLAMA_HOST` changes only where CsoulGPT sends requests to Ollama. The browser app still listens only on `127.0.0.1`.
+
 ## Tests and evaluation
 
 ### Run the unit tests
@@ -53,8 +76,10 @@ The browser and terminal request an 8,192-token context and cap each generation 
 From the repository root, run the Python unit tests.
 
 ```powershell
-python -B -m unittest -v test_local_chat
+python -B -m unittest discover -v
 ```
+
+GitHub Actions runs the same command on Windows and Ubuntu with Python 3.12. The tests do not need Ollama or a model.
 
 ### Capture a live evaluation transcript
 
@@ -71,7 +96,9 @@ The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context,
 
 Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. A completed run exits with code 0 when there are no generation failures. A run with a generation failure exits with code 1.
 
-A complete run with zero generation failures ends with:
+The runner also applies automated quality checks to some cases. These are narrow text checks on the final reply, and only for cases with clear criteria, such as mentions Tokyo, mentions Riley, or exactly three list items. The transcript prints PASS or FAIL for each check and marks cases with no automated check. The summary reports automated quality on a separate line from generation failures, and the exit code still reflects generation failures only. The automated checks do not replace the 72-point rubric below, which remains a separate reviewed score.
+
+A complete run with zero generation failures prints this generation summary, followed by the automated quality line and a note that the rubric is scored separately:
 
 ```text
 24 cases, 33 requested replies, 0 generation failures.
