@@ -11,6 +11,7 @@ from local_chat import CONTEXT_LENGTH, DEFAULT_MODEL, chat_messages, check_ollam
 
 MAX_TOKENS = 512
 TEMPERATURE = 0
+# Fixed think settings keep results comparable with the published run.
 MODELS = [(DEFAULT_MODEL, True), ("qwen3.5:4b-q4_K_M", False)]
 
 
@@ -70,7 +71,7 @@ def main():
         for index, (name, prompts, _) in enumerate(CASES, 1):
             history = []
             for prompt in prompts:
-                messages = chat_messages(history, prompt, MAX_TOKENS)
+                messages = chat_messages(history, prompt, MAX_TOKENS, model=model)
                 result = measure(model, think, messages)
                 samples.append(result)
                 if result["stop_reason"] == "length":

@@ -13,8 +13,10 @@ DEFAULT_MODEL = "lfm2.5:8b"
 EMPTY_REPLY = "The model returned no answer. Try again."
 CONTEXT_LENGTH = 8192
 DEFAULT_MAX_TOKENS = 2048
+# Friendly names for models the prompt mentions; other models appear by their Ollama tag.
+MODEL_NAMES = {"lfm2.5:8b": "Liquid AI's LFM 2.5 8B model"}
 SYSTEM_PROMPT = (
-    "You are CsoulGPT, a friendly AI chatbot for casual conversation, running on Liquid AI's LFM 2.5 8B model via Ollama. "
+    "You are CsoulGPT, a friendly AI chatbot for casual conversation, running on {model} via Ollama. "
     "Write every reply in English, including when the user requests another language. "
     "Give just the answer, with no extra offer or follow-up question. "
     "The only exceptions are when the user asks for a question or when you need a detail to do the task. "
@@ -47,8 +49,12 @@ def message_cost(message):
     return cost
 
 
-def chat_messages(history, prompt, max_tokens, partial=None):
-    system = {"role": "system", "content": SYSTEM_PROMPT}
+def system_prompt(model):
+    return SYSTEM_PROMPT.format(model=MODEL_NAMES.get(model, f"the {model} model"))
+
+
+def chat_messages(history, prompt, max_tokens, partial=None, *, model):
+    system = {"role": "system", "content": system_prompt(model)}
     latest = [{"role": "user", "content": prompt}]
     if partial is not None:
         latest.extend([
@@ -90,6 +96,25 @@ def check_ollama(model):
     requested_name = model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
     if model not in names and requested_name not in names:
         raise ChatError(f"Model {model} is missing. Run 'ollama pull {model}' in PowerShell, then try again.")
+    return supports_thinking(model)
+
+
+def supports_thinking(model):
+    """Report whether Ollama lists thinking among the model's capabilities."""
+    connection = HTTPConnection("127.0.0.1", 11434, timeout=10)
+    try:
+        body = json.dumps({"model": model}).encode("utf-8")
+        connection.request("POST", "/api/show", body=body, headers={"Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return False
+            capabilities = json.load(response).get("capabilities")
+    except (OSError, HTTPException, ValueError, AttributeError):
+        return False
+    finally:
+        connection.close()
+    # Older Ollama versions omit capabilities; leave thinking off for them.
+    return isinstance(capabilities, list) and "thinking" in capabilities
 
 
 def stream_reply(args, messages):
@@ -105,8 +130,8 @@ def _stream_attempt(args, messages):
         "model": args.model,
         "messages": messages,
         "stream": True,
-        # Ollama separates LFM's reasoning from reply content in thinking mode.
-        "think": args.model == "lfm2.5:8b",
+        # In thinking mode, Ollama separates reasoning from reply content.
+        "think": args.think,
         "options": {
             "num_ctx": CONTEXT_LENGTH,
             "num_predict": args.max_tokens,
@@ -160,7 +185,7 @@ def chat(args):
     history = []
     pending = None
     if not one_shot:
-        print(f"CsoulGPT | {args.model} via Ollama")
+        print(f"CsoulGPT | {args.model} via Ollama | thinking {'on' if args.think else 'off'}")
         print("Type /continue after a cut-off reply, /reset to clear the conversation, or /exit to quit.")
 
     while True:
@@ -190,7 +215,7 @@ def chat(args):
         try:
             if not prompt:
                 raise ChatError("Enter a nonempty prompt.")
-            messages = chat_messages(history, prompt, args.max_tokens, partial)
+            messages = chat_messages(history, prompt, args.max_tokens, partial, model=args.model)
             for chunk in stream_reply(args, messages):
                 if not chunks and not one_shot:
                     print("Bot> ", end="")
