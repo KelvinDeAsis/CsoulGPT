@@ -1,0 +1,346 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+import unittest.mock
+from types import SimpleNamespace
+
+import evaluate_chat
+from evaluate_chat import CASES, CHECKS, run_cases, sentence_count, summary_lines
+from local_chat import EMPTY_REPLY, ChatError
+
+
+def predicate(case, label):
+    return dict(CHECKS[case])[label]
+
+
+class FakeStream:
+    """Stands in for stream_reply: maps each user prompt to a reply, or raises it if it is an exception."""
+
+    def __init__(self, replies):
+        self.replies = replies
+        self.calls = 0
+
+    def __call__(self, args, messages):
+        self.calls += 1
+        reply = self.replies[messages[-1]["content"]]
+        if isinstance(reply, Exception):
+            raise reply
+        yield from [reply[: len(reply) // 2], reply[len(reply) // 2 :]]
+
+
+class RegistryTests(unittest.TestCase):
+    def test_every_checked_case_exists_and_has_unique_labels(self):
+        names = {name for name, _, _ in CASES}
+        for case, checks in CHECKS.items():
+            self.assertIn(case, names)
+            labels = [label for label, _ in checks]
+            self.assertTrue(checks)
+            self.assertEqual(len(labels), len(set(labels)), case)
+
+    def test_cases_shape_is_unchanged(self):
+        for case in CASES:
+            self.assertEqual(len(case), 3)
+            self.assertIsInstance(case[1], list)
+
+    def test_import_has_no_side_effects(self):
+        # A fresh interpreter with networking blocked must import both modules silently.
+        code = "\n".join([
+            "import socket",
+            "def blocked(*args, **kwargs):",
+            "    raise OSError('network blocked during import')",
+            "socket.socket.connect = socket.socket.connect_ex = socket.create_connection = blocked",
+            "import evaluate_chat, benchmark",
+        ])
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code], cwd=Path(__file__).resolve().parent,
+            capture_output=True, text=True, timeout=60, env={**os.environ, "OLLAMA_HOST": ""},
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+
+class SentenceCountTests(unittest.TestCase):
+    def test_counts(self):
+        for text, expected in [
+            ("One sentence.", 1),
+            ("One sentence", 1),
+            ("One. Two! Three?", 3),
+            ("Why?! Because.", 2),
+            ("Use tools, e.g. a pen, in class.", 1),
+            ("That is, i.e. clear, vs. murky, etc. and more.", 1),
+            ("Dr. Smith and Mr. Jones met Mrs. Lee and Ms. Park at St. Mary's.", 1),
+            ("It is U.S. policy.", 1),
+            ("The value is 3.5 percent.", 1),
+            ("Wait... then it scatters light.", 1),
+            ("Wait… then it scatters light.", 1),
+            ("Wait... Then more. Done.", 2),
+            ("**Bold** sentence with *emphasis* and `code`.", 1),
+            ("**Why?** Because.", 2),
+            ('He said "stop." Then left.', 2),
+            ("See example.com for more.", 1),
+            ("First line wrapped\nacross lines.", 1),
+        ]:
+            self.assertEqual(sentence_count(text), expected, text)
+
+
+class ShortAnswerTests(unittest.TestCase):
+    def test_exactly_one_sentence_and_scatter(self):
+        one = predicate("short answer", "exactly 1 sentence")
+        scatter = predicate("short answer", "mentions 'scatter'")
+        good = "Air molecules scatter blue light (about 450 nm, e.g. violet is also scattered) more than red."
+        self.assertTrue(one(good))
+        self.assertTrue(scatter(good))
+        self.assertTrue(scatter("Rayleigh scattering of sunlight."))
+        self.assertFalse(one("Air scatters blue light. Red passes through."))
+        self.assertFalse(scatter("The sky reflects the ocean."))
+
+
+class BulletTests(unittest.TestCase):
+    check = staticmethod(lambda text: predicate("requested bullets", "exactly 3 list-item lines")(text))
+
+    def test_pass(self):
+        self.assertTrue(self.check("- a  \n- b  \n- c"))
+        self.assertTrue(self.check("* a\n* b\n* c"))
+        self.assertTrue(self.check("• a\n• b\n• c"))
+        self.assertTrue(self.check("1. a\n2) b\n3. c"))
+
+    def test_wrapped_and_indented_bullets(self):
+        text = "- one that is long\n  and wraps onto a second line\n  - \n- two\n- three"
+        self.assertEqual(sum(1 for line in text.splitlines() if line.strip().startswith("-")), 4)
+        wrapped = "  - one that is long\n    and wraps here\n  - two\n  - three"
+        self.assertTrue(self.check(wrapped))
+
+    def test_intro_prose_plus_three_bullets_passes(self):
+        # The label measures list-item lines only, so surrounding prose is allowed.
+        self.assertTrue(self.check("Here you go:\n- a\n- b\n- c\nHope that helps."))
+
+    def test_nested_bullets_count(self):
+        self.assertFalse(self.check("- a\n  - a1\n- b\n- c"))
+
+    def test_wrong_counts_and_bold_lines(self):
+        self.assertFalse(self.check("- a\n- b"))
+        self.assertFalse(self.check("- a\n- b\n- c\n- d"))
+        self.assertFalse(self.check("**Tip one**\n**Tip two**\n**Tip three**"))
+        self.assertFalse(self.check("Just prose."))
+
+
+class CreativeTests(unittest.TestCase):
+    def test_lines(self):
+        check = predicate("creative response", "exactly 1 non-empty line")
+        self.assertTrue(check("Why did the penguin cross? Ice."))
+        self.assertTrue(check("A joke.\n\n"))
+        self.assertFalse(check("Setup?\nPunchline."))
+        self.assertFalse(check(""))
+
+
+class TransitionTests(unittest.TestCase):
+    def test_checks(self):
+        no_chess = predicate("transition", "does not mention 'chess'")
+        tea = predicate("transition", "mentions 'tea'")
+        self.assertTrue(no_chess("Boil water and steep the tea."))
+        self.assertFalse(no_chess("Since you like Chess, try green tea."))
+        self.assertTrue(tea("Steep TEA leaves."))
+        self.assertTrue(tea("Tea is simple."))
+        self.assertFalse(tea("Boil water and add leaves."))
+        self.assertFalse(tea("Instead, let's play chess."))
+        self.assertFalse(tea("Join a team."))
+        self.assertFalse(tea("Ask your teacher."))
+
+
+class NameTests(unittest.TestCase):
+    def test_checks(self):
+        mentions = predicate("remember a name", "mentions Riley")
+        negation = predicate("remember a name", "no 'not Riley' or 'n't Riley'")
+        self.assertTrue(mentions("Your name is Riley."))
+        self.assertTrue(mentions("**Riley**"))
+        self.assertFalse(mentions("I don't know your name."))
+        self.assertTrue(negation("Your name is Riley."))
+        self.assertFalse(negation("Your name is not Riley."))
+        self.assertFalse(negation("Your name isn't Riley."))
+        self.assertFalse(negation("Your name isn’t Riley."))
+
+
+class PetTests(unittest.TestCase):
+    check = staticmethod(lambda text: predicate("remember two details", "Mochi paired with cat and Pepper with dog")(text))
+
+    def test_pass(self):
+        self.assertTrue(self.check("Mochi is your cat, and the dog's name is Pepper."))
+        self.assertTrue(self.check("Your cat is Mochi, and your dog is Pepper."))
+        self.assertTrue(self.check("**Mochi** is the cat. **Pepper** is the dog."))
+        self.assertTrue(self.check("Mochi is your cat and Pepper is your dog."))
+
+    def test_negated_pairs_fail(self):
+        self.assertFalse(self.check("Mochi is not your cat; Pepper is not your dog."))
+        self.assertFalse(self.check("Mochi isn't the cat, and Pepper is the dog."))
+
+    def test_swapped_pets_fail(self):
+        self.assertFalse(self.check("Pepper is your cat and Mochi is the dog."))
+        self.assertFalse(self.check("Mochi is your dog, and the cat's name is Pepper."))
+
+    def test_missing_pet_or_species_fails(self):
+        self.assertFalse(self.check("Mochi is your cat."))
+        self.assertFalse(self.check("The dog's name is Pepper."))
+        self.assertFalse(self.check("Mochi and Pepper are lovely names."))
+        self.assertFalse(self.check("Mochi is your cat or dog; Pepper is your dog."))
+
+
+class InstrumentAndDayTests(unittest.TestCase):
+    def test_piano(self):
+        check = predicate("correct a hobby", "mentions piano")
+        self.assertTrue(check("You play the piano!"))
+        self.assertTrue(check("Piano, not guitar."))
+        self.assertFalse(check("You play guitar."))
+
+    def test_thursday(self):
+        mentions = predicate("correct a day", "mentions Thursday")
+        negation = predicate("correct a day", "no 'not Thursday' or 'n't Thursday'")
+        self.assertTrue(mentions("Your interview is now on Thursday."))
+        self.assertTrue(mentions("**Thursday**, moved from Tuesday."))
+        self.assertFalse(mentions("Your interview is on Tuesday."))
+        self.assertTrue(negation("Moved from Tuesday to Thursday."))
+        self.assertFalse(negation("It is not Thursday."))
+        self.assertFalse(negation("It isn’t on Thursday."))
+
+
+class SimpleChecksTests(unittest.TestCase):
+    def test_revise_length(self):
+        check = predicate("revise length", "exactly 1 sentence")
+        self.assertTrue(check("A quiet room of shelves, e.g. oak ones, where readers linger..."))
+        self.assertFalse(check("Quiet shelves. Warm light."))
+
+    def test_unknown_number(self):
+        check = predicate("unknown exact number", "contains no digits")
+        self.assertTrue(check("I don't know."))
+        self.assertFalse(check("Probably 3."))
+        self.assertFalse(check("About 2.5 coins."))
+
+    def test_direct_answer(self):
+        mentions = predicate("direct answer", "mentions Tokyo")
+        no_question = predicate("direct answer", "contains no '?'")
+        self.assertTrue(mentions("The capital of Japan is **Tokyo**."))
+        self.assertTrue(mentions("Tokyo."))
+        self.assertFalse(mentions("It is Kyoto."))
+        self.assertTrue(no_question("The capital is Tokyo."))
+        self.assertFalse(no_question("Tokyo. Anything else?"))
+        self.assertFalse(no_question('Do you mean "Tokyo?"'))
+
+    def test_necessary_question(self):
+        check = predicate("necessary question", "contains a '?'")
+        self.assertTrue(check("I’m not sure what error you mean. Could you provide more details?"))
+        self.assertFalse(check("Please paste the error."))
+
+    def test_requested_question(self):
+        check = predicate("requested question", "exactly one '?'")
+        self.assertTrue(check("What is your favorite hobby?"))
+        self.assertFalse(check("What is your favorite hobby? And what do you do for fun?"))
+        self.assertFalse(check("Tell me about yourself."))
+        # Quoted question marks count like any other '?'.
+        self.assertFalse(check('You could ask "why?" What do you think?'))
+        self.assertTrue(check('Is "why?" your favorite word'))
+
+
+def run(replies, cases, checks=CHECKS):
+    lines = []
+    stream = FakeStream(replies)
+    args = SimpleNamespace(model="test-model", max_tokens=512, temperature=0)
+    report = run_cases(args, stream, cases=cases, checks=checks, emit=lines.append)
+    return report, lines, stream
+
+
+class AccountingTests(unittest.TestCase):
+    def test_checks_run_once_on_final_reply_only(self):
+        seen = []
+        checks = {"two turns": (("records reply", lambda text: seen.append(text) or True),)}
+        cases = [("two turns", ["first", "second"], "criterion")]
+        report, lines, _ = run({"first": "early reply", "second": "late reply"}, cases, checks)
+        self.assertEqual(seen, ["late reply"])
+        self.assertEqual((report.checks_run, report.checks_passed, report.checked_cases), (1, 1, 1))
+        self.assertIn("Checks: PASS records reply", lines)
+
+    def test_pass_and_fail_line(self):
+        cases = [("direct answer", ["What is the capital of Japan?"], "c")]
+        report, lines, _ = run({"What is the capital of Japan?": "Is it Tokyo?"}, cases)
+        self.assertIn("Checks: PASS mentions Tokyo; FAIL contains no '?'", lines)
+        self.assertEqual((report.checks_run, report.checks_passed, report.failures), (2, 1, 0))
+
+    def test_earlier_turn_failure_skips_checks_and_later_turns(self):
+        checks = {"multi": (("never", lambda text: self.fail("predicate must not run")),)}
+        cases = [("multi", ["a", "b"], "c")]
+        report, lines, stream = run({"a": ChatError("boom"), "b": "never asked"}, cases, checks)
+        self.assertEqual(stream.calls, 1)
+        self.assertEqual((report.turns, report.failures, report.not_run_cases, report.checks_run), (1, 1, 1, 0))
+        self.assertIn("Generation failed: boom", lines)
+        self.assertIn("Checks: not run (generation failed)", lines)
+
+    def test_final_turn_failure_skips_checks(self):
+        checks = {"multi": (("never", lambda text: self.fail("predicate must not run")),)}
+        cases = [("multi", ["a", "b"], "c")]
+        report, lines, _ = run({"a": "fine", "b": ChatError("late boom")}, cases, checks)
+        self.assertEqual((report.turns, report.failures, report.not_run_cases, report.checks_run), (2, 1, 1, 0))
+        self.assertIn("Checks: not run (generation failed)", lines)
+
+    def test_empty_reply_is_a_generation_failure(self):
+        cases = [("direct answer", ["q"], "c")]
+        report, lines, _ = run({"q": "   \n"}, cases)
+        self.assertEqual((report.failures, report.not_run_cases, report.checks_run), (1, 1, 0))
+        self.assertIn(f"Generation failed: {EMPTY_REPLY}", lines)
+
+    def test_unchecked_case(self):
+        cases = [("greeting", ["hi"], "c")]
+        report, lines, _ = run({"hi": "Hello there."}, cases)
+        self.assertIn("Checks: none (no automated check)", lines)
+        self.assertEqual((report.unchecked_cases, report.checked_cases, report.checks_run, report.failures), (1, 0, 0, 0))
+
+    def test_unchecked_case_with_generation_failure_is_not_counted_as_not_run(self):
+        cases = [("greeting", ["hi"], "c")]
+        report, lines, _ = run({"hi": ChatError("down")}, cases)
+        self.assertEqual((report.unchecked_cases, report.not_run_cases, report.failures), (1, 0, 1))
+
+    def test_quality_failures_do_not_make_generation_failures(self):
+        cases = [("direct answer", ["q"], "c")]
+        report, _, _ = run({"q": "I do not know?"}, cases)
+        self.assertEqual((report.checks_run, report.checks_passed, report.failures), (2, 0, 0))
+
+    def test_main_exit_code_ignores_quality_failures(self):
+        replies = {prompt: "wrong" for _, prompts, _ in CASES for prompt in prompts}
+        stream = FakeStream(replies)
+        with unittest.mock.patch.object(evaluate_chat, "check_ollama", return_value=False), \
+                unittest.mock.patch.object(evaluate_chat, "stream_reply", stream), \
+                unittest.mock.patch("sys.argv", ["evaluate_chat.py"]), \
+                unittest.mock.patch("builtins.print") as printed:
+            code = evaluate_chat.main()
+        self.assertEqual(code, 0)
+        output = "\n".join(str(call.args[0]) for call in printed.call_args_list if call.args)
+        self.assertIn("0 generation failures.", output)
+        self.assertNotIn("0 of 0", output)
+
+    def test_main_exit_code_is_one_on_generation_failure(self):
+        replies = {prompt: ChatError("down") for _, prompts, _ in CASES for prompt in prompts}
+        with unittest.mock.patch.object(evaluate_chat, "check_ollama", return_value=False), \
+                unittest.mock.patch.object(evaluate_chat, "stream_reply", FakeStream(replies)), \
+                unittest.mock.patch("sys.argv", ["evaluate_chat.py"]), \
+                unittest.mock.patch("builtins.print"):
+            self.assertEqual(evaluate_chat.main(), 1)
+
+    def test_summary_format(self):
+        cases = [
+            ("direct answer", ["q1"], "c"),
+            ("requested question", ["q2"], "c"),
+            ("greeting", ["q3"], "c"),
+            ("necessary question", ["q4"], "c"),
+        ]
+        replies = {"q1": "Tokyo.", "q2": "A? B?", "q3": "Hi.", "q4": ChatError("x")}
+        report, _, _ = run(replies, cases)
+        self.assertEqual(
+            summary_lines(report),
+            [
+                "\n4 cases, 4 requested replies, 1 generation failures.",
+                "Automated quality: 2 of 3 checks passed in 2 checked cases; 1 cases have no automated check; 1 cases not run (generation failed).",
+                "The 72-point rubric is scored separately by review and is not part of these checks.",
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
