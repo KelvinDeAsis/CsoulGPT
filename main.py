@@ -4,7 +4,9 @@ import argparse
 import math
 import sys
 
-from local_chat import ChatError, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, chat, check_ollama, supports_thinking
+from local_chat import (
+    ChatError, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, chat, check_ollama, ollama_endpoint, supports_thinking,
+)
 
 
 def main():
@@ -30,14 +32,16 @@ def main():
         parser.error("--temperature must be a finite nonnegative number")
     if not 1 <= args.max_tokens <= CONTEXT_LENGTH - 1024:
         parser.error(f"--max-tokens must be between 1 and {CONTEXT_LENGTH - 1024}")
-    if args.check or args.command == "web":
-        try:
+    try:
+        # Reject a bad OLLAMA_HOST before any command runs, so no path shows a traceback.
+        ollama_endpoint()
+        if args.check or args.command == "web":
             supported = check_ollama(args.model)
-        except ChatError as error:
-            print(error, file=sys.stderr)
-            return 1
-    else:
-        supported = args.think == "auto" and supports_thinking(args.model)
+        else:
+            supported = args.think == "auto" and supports_thinking(args.model)
+    except ChatError as error:
+        print(error, file=sys.stderr)
+        return 1
     args.think = {"on": True, "off": False}.get(args.think, supported)
     if args.check:
         print(f"Ready: {args.model} via Ollama (thinking {'on' if args.think else 'off'}).")

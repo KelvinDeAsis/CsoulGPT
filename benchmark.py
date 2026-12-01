@@ -1,12 +1,11 @@
 """Compare raw Ollama generation on the CsoulGPT evaluation conversations."""
 
-from http.client import HTTPConnection
 import json
 from statistics import median
 from time import perf_counter
 
 from evaluate_chat import CASES
-from local_chat import CONTEXT_LENGTH, DEFAULT_MODEL, chat_messages, check_ollama
+from local_chat import CONTEXT_LENGTH, DEFAULT_MODEL, ChatError, chat_messages, check_ollama, ollama_connection
 
 
 MAX_TOKENS = 512
@@ -23,7 +22,7 @@ def measure(model, think, messages):
         "messages": messages,
         "options": {"num_ctx": CONTEXT_LENGTH, "num_predict": MAX_TOKENS, "temperature": TEMPERATURE},
     }).encode()
-    connection = HTTPConnection("127.0.0.1", 11434, timeout=300)
+    connection = ollama_connection(300)
     chunks = []
     first_content = None
     start = perf_counter()
@@ -59,8 +58,11 @@ def measure(model, think, messages):
 
 
 def main():
-    for model, _ in MODELS:
-        check_ollama(model)
+    try:
+        for model, _ in MODELS:
+            check_ollama(model)
+    except ChatError as error:
+        raise SystemExit(str(error)) from None
     print(f"{len(CASES)} cases, {MAX_TOKENS}-token cap, temperature {TEMPERATURE}", flush=True)
     for model, think in MODELS:
         print(f"Measuring {model} (think={think})...", flush=True)
