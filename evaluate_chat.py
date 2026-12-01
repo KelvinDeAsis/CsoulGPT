@@ -40,18 +40,18 @@ def main():
     parser.add_argument("--model", default=DEFAULT_MODEL)
     args = SimpleNamespace(model=parser.parse_args().model, max_tokens=512, temperature=0)
     try:
-        check_ollama(args.model)
+        args.think = check_ollama(args.model)
     except ChatError as error:
         parser.exit(1, f"{error}\n")
 
-    print(f"Model: {args.model}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
+    print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
     turn_count = 0
     failures = 0
     for index, (name, prompts, criterion) in enumerate(CASES, 1):
         print(f"\n### {index:02d} {name}\nExpected: {criterion}", flush=True)
         history = []
         for prompt in prompts:
-            messages = chat_messages(history, prompt, args.max_tokens)
+            messages = chat_messages(history, prompt, args.max_tokens, model=args.model)
             print(f"User: {prompt}", flush=True)
             turn_count += 1
             try:

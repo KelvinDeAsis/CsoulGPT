@@ -4,7 +4,7 @@ import argparse
 import math
 import sys
 
-from local_chat import ChatError, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, chat, check_ollama
+from local_chat import ChatError, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, chat, check_ollama, supports_thinking
 
 
 def main():
@@ -19,6 +19,10 @@ def main():
         command.add_argument("--temperature", type=float, default=0.7)
         command.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="Maximum reply tokens (default: %(default)s).")
         command.add_argument("--check", action="store_true", help="Check whether Ollama and the model are ready.")
+        command.add_argument(
+            "--think", choices=("auto", "on", "off"), default="auto",
+            help="Use the model's thinking mode: auto follows Ollama's reported capabilities (default: %(default)s).",
+        )
     args = parser.parse_args()
     if not args.model.strip():
         parser.error("--model must not be empty")
@@ -28,13 +32,17 @@ def main():
         parser.error(f"--max-tokens must be between 1 and {CONTEXT_LENGTH - 1024}")
     if args.check or args.command == "web":
         try:
-            check_ollama(args.model)
+            supported = check_ollama(args.model)
         except ChatError as error:
             print(error, file=sys.stderr)
             return 1
-        if args.check:
-            print(f"Ready: {args.model} via Ollama.")
-            return 0
+    else:
+        supported = args.think == "auto" and supports_thinking(args.model)
+    args.think = {"on": True, "off": False}.get(args.think, supported)
+    if args.check:
+        print(f"Ready: {args.model} via Ollama (thinking {'on' if args.think else 'off'}).")
+        return 0
+    if args.command == "web":
         from browser_chat import serve
 
         return serve(args)

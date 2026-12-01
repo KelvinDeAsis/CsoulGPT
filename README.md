@@ -34,6 +34,16 @@ python .\main.py chat --prompt "I just started learning guitar. Any tips?"
 
 Run `python .\main.py chat --help` for generation options. To start the web interface from PowerShell instead, run `python .\main.py web`.
 
+The system prompt names the model selected with `--model`, so the chatbot reports the model it is actually running on.
+
+Both `chat` and `web` accept `--think auto|on|off`, which controls the model's thinking mode:
+
+- `auto` (default) turns thinking on when Ollama lists `thinking` among the selected model's capabilities. Ollama reports thinking for LFM2.5-8B-A1B, and also for Qwen 3.5 when you select it with `--model`. Older Ollama versions without a capability list leave thinking off.
+- `on` always requests thinking. Ollama returns an error if the model does not support it.
+- `off` never requests thinking.
+
+`--check` prints whether thinking is on or off for the selected model. Only LFM is needed to run the chatbot. Qwen matters only if you select it or run the benchmark.
+
 The browser and terminal request an 8,192-token context and cap each generation at 2,048 tokens by default, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending reasoning without an answer, the shared client retries once with a clearer instruction to produce visible text.
 
 ## Tests and evaluation

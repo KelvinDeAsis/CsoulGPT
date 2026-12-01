@@ -77,7 +77,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 or not isinstance(message["content"], str)
             ):
                 raise ValueError
-        return chat_messages(history, prompt.strip(), self.args.max_tokens, incomplete)
+        return chat_messages(history, prompt.strip(), self.args.max_tokens, incomplete, model=self.args.model)
 
     def do_POST(self):
         host = self.local_host()
