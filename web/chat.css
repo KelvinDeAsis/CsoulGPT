@@ -31,6 +31,7 @@
   textarea::placeholder { color: #b0b0b0; }
   .send { height: 34px; width: 34px; flex: 0 0 34px; border-radius: 50%; display: grid; place-items: center; background: #efefef; color: #212121; font-size: 20px; font-weight: 600; }
   .send:disabled { background: #515151; color: #bdbdbd; cursor: default; }
+  .send.stop span { width: 12px; height: 12px; border-radius: 2px; background: currentColor; font-size: 0; }
   .note { padding-top: 8px; text-align: center; color: #a6a6a6; font-size: 12px; }
   .welcome { margin-top: 16vh; text-align: center; font-size: 28px; font-weight: 600; letter-spacing: -.5px; }
   [hidden] { display: none !important; }

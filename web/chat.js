@@ -14,7 +14,7 @@ const chats = [];
 let active = newChat();
 
 function newChat() {
-  return {turns: [], draft: '', busy: false};
+  return {turns: [], draft: '', busy: false, controller: null};
 }
 
 function hideSidebar() {
@@ -132,11 +132,11 @@ function renderThread() {
       reply.append(streaming);
     } else {
       formatReply(reply, text);
-      if (turn === last && (turn.truncated || turn.error)) {
+      if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'message-action';
-        button.textContent = turn.error ? 'Retry' : 'Continue';
+        button.textContent = turn.error || !turn.answer ? 'Retry' : 'Continue';
         button.addEventListener('click', () => requestReply(active, turn));
         reply.append(button);
       }
@@ -149,10 +149,13 @@ function renderThread() {
 function syncComposer() {
   input.style.height = 'auto';
   input.style.height = Math.min(input.scrollHeight + 1, 150) + 'px';
-  send.disabled = active.busy || !active.draft.trim();
+  send.disabled = !active.busy && !active.draft.trim();
+  send.classList.toggle('stop', active.busy);
+  send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
   const last = active.turns.at(-1);
-  status.textContent = active.busy ? 'CsoulGPT is replying…' :
-    last?.error || (last?.truncated ? 'Reply reached the token limit.' : '');
+  if (active.busy) status.textContent = 'CsoulGPT is replying…';
+  else if (last?.stopped) status.textContent = 'Reply stopped.';
+  else status.textContent = last?.error || (last?.truncated ? 'Reply reached the token limit.' : '');
 }
 
 function render() {
@@ -161,9 +164,17 @@ function render() {
   syncComposer();
 }
 
+function appendSegment(turn, segment) {
+  if (segment) turn.answer = turn.answer ? turn.answer + '\n' + segment : segment;
+}
+
 async function requestReply(chat, turn) {
   if (chat.busy) return;
   chat.busy = true;
+  const controller = new AbortController();
+  chat.controller = controller;
+  turn.stopped = false;
+  turn.truncated = false;
   turn.error = '';
   turn.stream = '';
   render();
@@ -178,6 +189,7 @@ async function requestReply(chat, turn) {
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
+      signal: controller.signal,
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({prompt: turn.prompt, history, partial: turn.answer || null}),
     });
@@ -199,7 +211,7 @@ async function requestReply(chat, turn) {
           if (event.done) {
             const segment = turn.stream.trim();
             if (!segment) throw new Error('The model returned no answer. Try again.');
-            turn.answer = turn.answer ? turn.answer + '\n' + segment : segment;
+            appendSegment(turn, segment);
             turn.truncated = Boolean(event.truncated);
             finished = true;
             break;
@@ -213,9 +225,15 @@ async function requestReply(chat, turn) {
     }
     if (!finished) throw new Error('The reply was interrupted. Try again.');
   } catch (error) {
-    turn.error = error.message === 'Failed to fetch' ? 'Could not connect to CsoulGPT. Try again.' : error.message;
+    if (controller.signal.aborted) {
+      turn.stopped = true;
+      appendSegment(turn, turn.stream.trim());
+    } else {
+      turn.error = error.message === 'Failed to fetch' ? 'Could not connect to CsoulGPT. Try again.' : error.message;
+    }
   } finally {
     turn.stream = '';
+    chat.controller = null;
     chat.busy = false;
     if (active === chat) {
       render();
@@ -232,20 +250,24 @@ input.addEventListener('input', () => {
 input.addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    if (!send.disabled) composer.requestSubmit();
+    if (!active.busy && !send.disabled) composer.requestSubmit();
   }
 });
 
 composer.addEventListener('submit', event => {
   event.preventDefault();
+  if (active.busy) {
+    active.controller.abort();
+    return;
+  }
   const prompt = active.draft.trim();
-  if (!prompt || active.busy) return;
+  if (!prompt) return;
   if (!active.turns.length) chats.unshift(active);
   const previousReply = active.turns.findLast(item => item.answer)?.answer;
   const letterCountRequest = prompt.match(/^(?:count (?:the )?(?:total |number of )?letters|how many letters(?: are(?: there)?)?)\b(.*?)[.!?]*$/i);
   const countTarget = letterCountRequest?.[1].trim();
   const previousReplyTarget = /^in (?:it|the whole thing|(?:your|the) (?:last |previous )?(?:answer|reply|response|essay))$/i;
-  const turn = {prompt, answer: '', stream: '', truncated: false, error: ''};
+  const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: ''};
   active.turns.push(turn);
   active.draft = input.value = '';
   if (previousReply && (countTarget === '' || previousReplyTarget.test(countTarget))) {

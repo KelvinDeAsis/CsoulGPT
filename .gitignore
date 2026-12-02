@@ -6,3 +6,6 @@ __pycache__/
 .env.*
 !.env.example
 ~$*.docx
+
+# Personal Claude Code settings
+.claude/settings.local.json
