@@ -170,7 +170,7 @@ async function requestReply(chat, turn) {
   scroll.scrollTop = scroll.scrollHeight;
 
   const history = chat.turns.slice(0, -1)
-    .filter(item => item.answer && !item.truncated && !item.error)
+    .filter(item => item.answer)
     .flatMap(item => [
       {role: 'user', content: item.prompt},
       {role: 'assistant', content: item.answer},
@@ -241,9 +241,21 @@ composer.addEventListener('submit', event => {
   const prompt = active.draft.trim();
   if (!prompt || active.busy) return;
   if (!active.turns.length) chats.unshift(active);
+  const previousReply = active.turns.findLast(item => item.answer)?.answer;
+  const letterCountRequest = prompt.match(/^(?:count (?:the )?(?:total |number of )?letters|how many letters(?: are(?: there)?)?)\b(.*?)[.!?]*$/i);
+  const countTarget = letterCountRequest?.[1].trim();
+  const previousReplyTarget = /^in (?:it|the whole thing|(?:your|the) (?:last |previous )?(?:answer|reply|response|essay))$/i;
   const turn = {prompt, answer: '', stream: '', truncated: false, error: ''};
   active.turns.push(turn);
   active.draft = input.value = '';
+  if (previousReply && (countTarget === '' || previousReplyTarget.test(countTarget))) {
+    const count = previousReply.match(/\p{L}/gu)?.length ?? 0;
+    turn.answer = `${count} ${count === 1 ? 'letter' : 'letters'}.`;
+    render();
+    scroll.scrollTop = scroll.scrollHeight;
+    input.focus();
+    return;
+  }
   requestReply(active, turn);
 });
 
