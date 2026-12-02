@@ -12,8 +12,8 @@ from unittest.mock import Mock, patch
 
 from local_chat import (
     ChatError, CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
-    MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyTruncated, chat, chat_messages, check_ollama, message_cost, ollama_endpoint,
-    stream_reply, supports_thinking,
+    LANGUAGE_REMINDER, MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyTruncated, chat, chat_messages, check_ollama, conversation,
+    message_cost, ollama_endpoint, stream_reply, supports_thinking,
 )
 
 
@@ -173,10 +173,10 @@ class LocalChatTests(IsolatedEnvironmentTests):
         with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=reply):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(chat(arguments()), 0)
-        self.assertEqual([message["content"] for message in sent[2][1:]], [
+        self.assertEqual([message["content"] for message in conversation(sent[2])], [
             "I'm Sam", "Complete", "What is my name?",
         ])
-        self.assertEqual(len(sent[3]), 2)
+        self.assertEqual(len(conversation(sent[3])), 1)
 
     def test_continuation_can_retry_and_saves_one_completed_exchange(self):
         sent = []
@@ -199,10 +199,10 @@ class LocalChatTests(IsolatedEnvironmentTests):
         self.assertIn("Reply reached the token limit.", output.getvalue())
         self.assertIn("There is no cut-off reply to continue.", output.getvalue())
         self.assertEqual(sent[1], sent[2])
-        self.assertEqual([item["content"] for item in sent[3][-3:]], [
+        self.assertEqual([item["content"] for item in conversation(sent[3])[-3:]], [
             "Tell a story", "Part one\nPart two", CONTINUE_PROMPT,
         ])
-        self.assertEqual([item["content"] for item in sent[4][1:]], [
+        self.assertEqual([item["content"] for item in conversation(sent[4])], [
             "Tell a story", "Part one\nPart two\nFinished", "What did you say?",
         ])
 
@@ -217,7 +217,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
         ]
         messages = chat_messages(old_exchange + recent_exchange, "What do I play?", 256, model=DEFAULT_MODEL)
         self.assertEqual(messages[0]["role"], "system")
-        self.assertEqual(messages[1:-1], recent_exchange)
+        self.assertEqual(conversation(messages)[:-1], recent_exchange)
         with self.assertRaisesRegex(ChatError, "too long"):
             chat_messages([], "x" * CONTEXT_LENGTH, 256, model=DEFAULT_MODEL)
 
@@ -226,7 +226,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
             {"role": "user", "content": "After school I usually practice piano for an hour. " * 96},
             {"role": "assistant", "content": "Regular practice helps you remember more of the music. " * 96},
         ]
-        self.assertEqual(chat_messages(history, "What do I practice?", 256, model=DEFAULT_MODEL)[1:-1], history)
+        self.assertEqual(conversation(chat_messages(history, "What do I practice?", 256, model=DEFAULT_MODEL))[:-1], history)
 
     def test_readiness_reports_missing_model(self):
         with patch("local_chat.HTTPConnection") as factory, patch("local_chat.supports_thinking", return_value=True) as thinking:
@@ -241,6 +241,62 @@ class LocalChatTests(IsolatedEnvironmentTests):
                         check_ollama(DEFAULT_MODEL)
             factory.return_value.request.assert_called_with("GET", "/api/tags")
             thinking.assert_called_once_with(DEFAULT_MODEL)
+
+    def test_language_reminder_sits_just_before_the_latest_user_message(self):
+        history = [
+            {"role": "user", "content": "Acabei de tomar café da manhã."},
+            {"role": "assistant", "content": "Bom! Parece que você teve um bom dia."},
+        ]
+        messages = chat_messages(history, "what did you just say?", 256, model=DEFAULT_MODEL)
+        self.assertEqual(messages[-2:], [LANGUAGE_REMINDER, {"role": "user", "content": "what did you just say?"}])
+        self.assertEqual(conversation(messages), [*history, messages[-1]])
+
+        continued = chat_messages(history, "Tell a story", 256, "Part one", model=DEFAULT_MODEL)
+        self.assertEqual([item["content"] for item in continued[-4:]], [
+            "Tell a story", "Part one", LANGUAGE_REMINDER["content"], CONTINUE_PROMPT,
+        ])
+        self.assertEqual(sum(item is LANGUAGE_REMINDER for item in continued), 1)
+
+    def test_language_reminder_follows_non_english_letters_anywhere_in_the_request(self):
+        english = [
+            {"role": "user", "content": "I play guitar — it's “fun”."},
+            {"role": "assistant", "content": "Nice… a fun hobby."},
+        ]
+        for history, prompt, partial in [
+            ([], "我刚吃过早饭。", None),
+            ([], "Привет", None),
+            ([], "Tell a story", "Era uma vez…  café"),
+            (english, "Olá", None),
+        ]:
+            with self.subTest(prompt=prompt):
+                messages = chat_messages(history, prompt, 256, partial, model=DEFAULT_MODEL)
+                self.assertEqual(sum(item is LANGUAGE_REMINDER for item in messages), 1)
+        for history, prompt in [(english, "What do I play?"), ([], "Kumusta? Sagutin mo ako sa Tagalog.")]:
+            with self.subTest(prompt=prompt):
+                messages = chat_messages(history, prompt, 256, model=DEFAULT_MODEL)
+                self.assertEqual(messages, [messages[0], *history, {"role": "user", "content": prompt}])
+
+    def test_language_reminder_counts_against_the_context_budget(self):
+        prompt_cost = message_cost({"role": "user", "content": "Olá"})
+        system_cost = message_cost(chat_messages([], "Olá", 256, model=DEFAULT_MODEL)[0])
+        fits = CONTEXT_LENGTH - CONTEXT_RESERVE - system_cost - prompt_cost - message_cost(LANGUAGE_REMINDER)
+        chat_messages([], "Olá", fits, model=DEFAULT_MODEL)
+        with self.assertRaisesRegex(ChatError, "too long"):
+            chat_messages([], "Olá", fits + 1, model=DEFAULT_MODEL)
+
+    def test_saved_history_leaves_out_the_language_reminder(self):
+        sent = []
+
+        def reply(args, messages):
+            sent.append(messages)
+            yield "Reply"
+
+        with patch("builtins.input", side_effect=["Olá", "What did you say?", "/exit"]):
+            with patch("local_chat.stream_reply", side_effect=reply), redirect_stdout(io.StringIO()):
+                self.assertEqual(chat(arguments()), 0)
+        self.assertEqual(sum(item is LANGUAGE_REMINDER for item in sent[1]), 1)
+        self.assertEqual(sent[1][-2:], [LANGUAGE_REMINDER, {"role": "user", "content": "What did you say?"}])
+        self.assertEqual([item["role"] for item in sent[1]], ["system", "user", "assistant", "system", "user"])
 
     def test_system_prompt_names_the_selected_model(self):
         lfm = chat_messages([], "Hi", 256, model=DEFAULT_MODEL)[0]["content"]
@@ -413,8 +469,8 @@ class ReplyLimitTests(IsolatedEnvironmentTests):
         sent = [sent_body(connection)["messages"] for connection in connections]
         self.assertEqual(sent[1], sent[3])
         for messages in sent[1:5]:
-            self.assertEqual([item["content"] for item in messages[1:]], ["Tell a story", "Part one", CONTINUE_PROMPT])
-        self.assertEqual([item["content"] for item in sent[5][1:]], [
+            self.assertEqual([item["content"] for item in conversation(messages)], ["Tell a story", "Part one", CONTINUE_PROMPT])
+        self.assertEqual([item["content"] for item in conversation(sent[5])], [
             "Tell a story", "Part one\nFinished", "What did you say?",
         ])
         self.assertNotIn("secret reasoning", json.dumps(sent))

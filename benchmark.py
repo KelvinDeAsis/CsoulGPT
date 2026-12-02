@@ -5,7 +5,7 @@ from statistics import median
 from time import perf_counter
 
 from evaluate_chat import CASES
-from local_chat import CONTEXT_LENGTH, DEFAULT_MODEL, ChatError, chat_messages, check_ollama, ollama_connection
+from local_chat import CONTEXT_LENGTH, DEFAULT_MODEL, ChatError, chat_messages, check_ollama, conversation, ollama_connection
 
 
 MAX_TOKENS = 512
@@ -80,7 +80,7 @@ def main():
                     truncated.append(f"{index:02d} {name}")
                 if not result["answer"]:
                     empty.append(f"{index:02d} {name}")
-                history = [*messages[1:], {"role": "assistant", "content": result["answer"]}]
+                history = [*conversation(messages), {"role": "assistant", "content": result["answer"]}]
 
         first = [row["first_content"] for row in samples if row["first_content"] is not None]
         totals = [row["total"] for row in samples]

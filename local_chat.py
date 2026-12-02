@@ -35,6 +35,14 @@ SYSTEM_PROMPT = (
     "Match the requested length and format. Keep earlier constraints and use the latest correction. "
     "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
 )
+# Sent just before the latest user message when the conversation has non-English letters.
+# Small models drift into the user's language (or keep the language of an earlier
+# off-language reply) unless the rule is restated there. English-only chats skip it,
+# because the extra message changes how the model reads ordinary requests.
+LANGUAGE_REMINDER = {
+    "role": "system",
+    "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
+}
 CONTINUE_PROMPT = "Continue your last answer from where it was cut off. Do not repeat the part already shown."
 DEFAULT_ENDPOINT = ("http", "127.0.0.1", 11434)
 HOST_NAME = re.compile(r"[A-Za-z0-9_.-]+")
@@ -64,6 +72,11 @@ def system_prompt(model):
     return SYSTEM_PROMPT.format(model=MODEL_NAMES.get(model, f"the {model} model"))
 
 
+def has_non_english_letters(text):
+    """Report letters outside ASCII, such as accented Latin, CJK, or Cyrillic."""
+    return any(not character.isascii() and character.isalpha() for character in text)
+
+
 def chat_messages(history, prompt, max_tokens, partial=None, *, model):
     system = {"role": "system", "content": system_prompt(model)}
     latest = [{"role": "user", "content": prompt}]
@@ -72,6 +85,8 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model):
             {"role": "assistant", "content": partial},
             {"role": "user", "content": CONTINUE_PROMPT},
         ])
+    if any(has_non_english_letters(message["content"]) for message in [*history, *latest]):
+        latest.insert(-1, LANGUAGE_REMINDER)
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
     if remaining < 0:
@@ -84,6 +99,11 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model):
         remaining -= exchange_cost
         start -= 2
     return [system, *history[start:], *latest]
+
+
+def conversation(messages):
+    """Return the user and assistant turns of a chat_messages() result, without system messages."""
+    return [message for message in messages if message["role"] != "system"]
 
 
 def ollama_endpoint(value=None):
@@ -405,8 +425,9 @@ def chat(args):
         print()
         if one_shot:
             return 0
+        turns = conversation(messages)
         if partial is not None:
-            messages = messages[:-2]
+            turns = turns[:-2]  # the cut-off part and the continue request
             answer = f"{partial}\n{answer}"
-        history = [*messages[1:], {"role": "assistant", "content": answer}]
+        history = [*turns, {"role": "assistant", "content": answer}]
         pending = None

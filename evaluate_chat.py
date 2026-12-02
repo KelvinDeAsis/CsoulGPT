@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from local_chat import EMPTY_REPLY, ChatError, DEFAULT_MODEL, chat_messages, check_ollama, stream_reply
+from local_chat import EMPTY_REPLY, ChatError, DEFAULT_MODEL, chat_messages, check_ollama, conversation, stream_reply
 
 
 # Score the final reply against the criterion. Earlier turns provide context.
@@ -176,7 +176,7 @@ def run_cases(args, stream, cases=CASES, checks=CHECKS, emit=lambda line: print(
                 failed = True
                 break
             emit(f"Bot: {answer}")
-            history = [*messages[1:], {"role": "assistant", "content": answer}]
+            history = [*conversation(messages), {"role": "assistant", "content": answer}]
             final_reply = answer
         case_checks = checks.get(name)
         if not case_checks:
