@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from local_chat import (
-    ChatError, CONTEXT_LENGTH, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MODEL, ReplyTruncated,
-    chat, chat_messages, check_ollama, ollama_endpoint, stream_reply, supports_thinking,
+    ChatError, CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
+    MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyTruncated, chat, chat_messages, check_ollama, message_cost, ollama_endpoint,
+    stream_reply, supports_thinking,
 )
 
 
@@ -31,6 +32,41 @@ def patched_connections():
     """Patch both connection classes so no test can reach a real server."""
     with patch("local_chat.HTTPConnection") as http, patch("local_chat.HTTPSConnection") as https:
         yield http, https
+
+
+def auto_arguments(prompt=None, max_tokens=DEFAULT_MAX_TOKENS):
+    return SimpleNamespace(**{**vars(arguments(prompt)), "max_tokens": max_tokens, "auto_max_tokens": True})
+
+
+def chat_stream(*chunks, thinking=None, reason="stop"):
+    """Build an Ollama chat response body from optional reasoning, content chunks, and a done reason."""
+    events = [{"message": {"thinking": thinking}}] if thinking else []
+    events += [{"message": {"content": chunk}} for chunk in chunks]
+    events.append({"done": True, "done_reason": reason})
+    return b"".join(json.dumps(event).encode() + b"\n" for event in events)
+
+
+def cap_no_text(*chunks):
+    return chat_stream(*chunks, thinking="secret reasoning", reason="length")
+
+
+def reasoning_only():
+    return chat_stream(thinking="secret reasoning")
+
+
+@contextmanager
+def ollama_replies(*bodies):
+    """Answer successive chat requests with the given bodies, one connection each."""
+    connections = [Mock(spec=HTTPConnection) for _ in bodies]
+    for connection, body in zip(connections, bodies):
+        connection.getresponse.return_value = reply(body)
+    with patched_connections() as (http, _):
+        http.side_effect = connections
+        yield http, connections
+
+
+def sent_body(connection):
+    return json.loads(connection.request.call_args.kwargs["body"])
 
 
 class IsolatedEnvironmentTests(unittest.TestCase):
@@ -242,6 +278,146 @@ class LocalChatTests(IsolatedEnvironmentTests):
                 args = SimpleNamespace(**{**vars(arguments()), "model": "other-model", "think": think})
                 list(stream_reply(args, chat_messages([], "Hi", 256, model="other-model")))
                 self.assertIs(json.loads(factory.return_value.request.call_args.kwargs["body"])["think"], think)
+
+
+class ReplyLimitTests(IsolatedEnvironmentTests):
+    SUFFIX = " Always put a visible answer after reasoning."
+
+    def collect(self, args, messages):
+        """Return the yielded chunks and whether the reply ended truncated."""
+        chunks = []
+        try:
+            for chunk in stream_reply(args, messages):
+                chunks.append(chunk)
+        except ReplyTruncated:
+            return chunks, True
+        return chunks, False
+
+    def test_cap_without_text_retries_once_with_a_larger_default_limit(self):
+        messages = chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        with ollama_replies(cap_no_text(), chat_stream("Hello")) as (http, connections):
+            self.assertEqual(self.collect(auto_arguments(), messages), (["Hello"], False))
+            self.assertEqual(http.call_count, 2)
+        first, retry = map(sent_body, connections)
+        self.assertEqual(first["options"]["num_predict"], DEFAULT_MAX_TOKENS)
+        self.assertEqual(first["messages"], messages)
+        estimate = CONTEXT_LENGTH - CONTEXT_RESERVE - sum(map(message_cost, retry["messages"]))
+        self.assertEqual(retry["options"]["num_predict"], min(MAX_REPLY_TOKENS, estimate))
+        self.assertEqual(retry["messages"][0]["content"], messages[0]["content"] + self.SUFFIX)
+        self.assertEqual(retry["messages"][1:], messages[1:])
+        self.assertNotIn("secret reasoning", json.dumps(retry))
+        for connection in connections:
+            connection.close.assert_called_once_with()
+
+    def test_retry_limit_is_capped_and_fits_beside_long_history(self):
+        self.assertEqual(MAX_REPLY_TOKENS, 7168)
+        long_history = [
+            {"role": "user", "content": "x" * 2000},
+            {"role": "assistant", "content": "y" * 1000},
+        ]
+        for name, history, partial in [
+            ("short", [], None), ("long", long_history, None), ("continue", long_history, "Part one"),
+        ]:
+            messages = chat_messages(history, "Hi", DEFAULT_MAX_TOKENS, partial, model=DEFAULT_MODEL)
+            with self.subTest(name=name), ollama_replies(cap_no_text(), chat_stream("Ok")) as (_, connections):
+                self.assertEqual(self.collect(auto_arguments(), messages), (["Ok"], False))
+                retry = sent_body(connections[1])
+                limit = retry["options"]["num_predict"]
+                self.assertEqual(retry["messages"][1:], messages[1:])
+                self.assertLessEqual(sum(map(message_cost, retry["messages"])) + limit, CONTEXT_LENGTH - CONTEXT_RESERVE)
+                if name == "short":
+                    self.assertEqual(limit, MAX_REPLY_TOKENS)
+                else:
+                    self.assertLess(limit, MAX_REPLY_TOKENS)
+                    self.assertGreater(limit, DEFAULT_MAX_TOKENS)
+
+    def test_explicit_limit_never_grows(self):
+        messages = chat_messages([], "Hi", 512, model=DEFAULT_MODEL)
+        for name, args in [
+            ("explicit", SimpleNamespace(**{**vars(arguments()), "auto_max_tokens": False})),
+            ("explicit default", SimpleNamespace(**{**vars(auto_arguments()), "auto_max_tokens": False})),
+            ("no attribute", SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7, think=True)),
+        ]:
+            with self.subTest(name=name), ollama_replies(cap_no_text()) as (http, _):
+                self.assertEqual(self.collect(args, messages), ([], True))
+                self.assertEqual(http.call_count, 1)
+
+    def test_no_retry_without_room_to_grow(self):
+        system = {"role": "system", "content": "Be brief."}
+        for name, args, prompt in [
+            ("huge prompt", auto_arguments(), "x" * 6000),
+            ("already at ceiling", auto_arguments(max_tokens=MAX_REPLY_TOKENS), "Hi"),
+        ]:
+            messages = [system, {"role": "user", "content": prompt}]
+            with self.subTest(name=name), ollama_replies(cap_no_text()) as (http, _):
+                self.assertEqual(self.collect(args, messages), ([], True))
+                self.assertEqual(http.call_count, 1)
+
+    def test_only_one_retry_for_mixed_outcomes(self):
+        messages = chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        for name, bodies, truncated in [
+            ("reasoning then cap", [reasoning_only(), cap_no_text()], True),
+            ("cap then reasoning", [cap_no_text(), reasoning_only()], False),
+            ("cap then cap", [cap_no_text(), cap_no_text("\n\n")], True),
+        ]:
+            with self.subTest(name=name), ollama_replies(*bodies) as (http, _):
+                self.assertEqual(self.collect(auto_arguments(), messages), ([], truncated))
+                self.assertEqual(http.call_count, 2)
+
+    def test_cap_after_visible_text_does_not_retry(self):
+        messages = chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        with ollama_replies(chat_stream("Part", " one", thinking="secret reasoning", reason="length")) as (http, _):
+            self.assertEqual(self.collect(auto_arguments(), messages), (["Part", " one"], True))
+            self.assertEqual(http.call_count, 1)
+
+    def test_reasoning_only_retry_keeps_the_limit(self):
+        messages = chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        with ollama_replies(reasoning_only(), chat_stream("Ok")) as (_, connections):
+            self.assertEqual(self.collect(auto_arguments(), messages), (["Ok"], False))
+        self.assertEqual(sent_body(connections[1])["options"]["num_predict"], DEFAULT_MAX_TOKENS)
+
+    def test_leading_whitespace_is_held_until_visible_text(self):
+        messages = chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        for name, bodies, expected in [
+            ("dropped before retry", [cap_no_text("\n\n"), chat_stream("    indented", "\n", "more")],
+             ["    indented", "\n", "more"]),
+            ("kept with text", [chat_stream("\n", "  ", "  code", " ")], ["\n    code", " "]),
+            ("dropped at stop", [chat_stream(" \n")], []),
+        ]:
+            with self.subTest(name=name), ollama_replies(*bodies):
+                self.assertEqual(self.collect(auto_arguments(), messages), (expected, False))
+
+    def test_single_prompt_reports_a_reply_without_text(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with ollama_replies(cap_no_text("\n\n"), cap_no_text()) as (http, _):
+            with redirect_stdout(output), redirect_stderr(errors):
+                self.assertEqual(chat(auto_arguments("Hi")), 1)
+            self.assertEqual(http.call_count, 2)
+        self.assertEqual(errors.getvalue().strip(), NO_TEXT_LIMIT)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_continue_survives_a_failed_retry_and_saves_one_exchange(self):
+        bodies = [
+            chat_stream("Part one", reason="length"),
+            cap_no_text(), cap_no_text(),
+            cap_no_text(), chat_stream("Finished"),
+            chat_stream("A story."),
+        ]
+        inputs = ["Tell a story", "/continue", "/continue", "What did you say?", "/exit"]
+        errors = io.StringIO()
+        with ollama_replies(*bodies) as (http, connections), patch("builtins.input", side_effect=inputs):
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                self.assertEqual(chat(auto_arguments()), 0)
+            self.assertEqual(http.call_count, len(bodies))
+        self.assertEqual(errors.getvalue().strip(), NO_TEXT_LIMIT)
+        sent = [sent_body(connection)["messages"] for connection in connections]
+        self.assertEqual(sent[1], sent[3])
+        for messages in sent[1:5]:
+            self.assertEqual([item["content"] for item in messages[1:]], ["Tell a story", "Part one", CONTINUE_PROMPT])
+        self.assertEqual([item["content"] for item in sent[5][1:]], [
+            "Tell a story", "Part one\nFinished", "What did you say?",
+        ])
+        self.assertNotIn("secret reasoning", json.dumps(sent))
 
 
 class EndpointTests(IsolatedEnvironmentTests):
@@ -488,7 +664,7 @@ class BrowserServerTests(IsolatedEnvironmentTests):
 
         for chunks, expected in [
             (["Hello"], [{"text": "Hello"}, {"done": True, "truncated": True}]),
-            ([], [{"error": "The reply reached the token limit before producing text."}]),
+            ([], [{"error": NO_TEXT_LIMIT}]),
         ]:
             with self.subTest(chunks=chunks), patch("browser_chat.stream_reply", return_value=truncated(chunks)):
                 self.assertEqual(self.post_events({"prompt": "Hi", "history": []}), expected)
@@ -511,6 +687,27 @@ class BrowserServerTests(IsolatedEnvironmentTests):
             self.assertEqual(events, [{"text": "first"}])
             http.return_value.close.assert_called_once_with()
             self.assertTrue(response.closed)
+
+    def test_disconnect_during_retry_closes_both_ollama_connections(self):
+        class DisconnectingClient(io.BytesIO):
+            def write(self, data):
+                if data.startswith(b"{") and json.loads(data) == {"text": "visible"}:
+                    raise BrokenPipeError
+                return super().write(data)
+
+        retry = b'{"message":{"content":"visible"}}\n{"message":{"content":"more"}}\n'
+        with ollama_replies(cap_no_text("\n"), retry) as (http, connections):
+            responses = [connection.getresponse.return_value for connection in connections]
+            # Retain the generator so garbage collection cannot close it for the handler.
+            stream = stream_reply(auto_arguments(), chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL))
+            self.addCleanup(stream.close)
+            with patch("browser_chat.stream_reply", return_value=stream):
+                events = self.post_events({"prompt": "Hi", "history": []}, output=DisconnectingClient())
+            self.assertEqual(events, [])
+            self.assertEqual(http.call_count, 2)
+            for connection, response in zip(connections, responses):
+                connection.close.assert_called_once_with()
+                self.assertTrue(response.closed)
 
     def test_non_default_ollama_host_does_not_change_the_browser_server(self):
         import browser_chat
@@ -611,6 +808,38 @@ class CommandLineTests(IsolatedEnvironmentTests):
         https.assert_called_once_with("box", 443, timeout=4)
         http.assert_not_called()
         self.assertIn("Ready", out.getvalue())
+
+    def test_max_tokens_default_is_told_apart_from_an_explicit_value(self):
+        import main
+
+        for command in ("chat", "web"):
+            for flags, expected, automatic in [
+                ([], DEFAULT_MAX_TOKENS, True),
+                (["--max-tokens", str(DEFAULT_MAX_TOKENS)], DEFAULT_MAX_TOKENS, False),
+                (["--max-tokens", "1"], 1, False),
+                (["--max-tokens", str(MAX_REPLY_TOKENS)], MAX_REPLY_TOKENS, False),
+            ]:
+                with self.subTest(command=command, flags=flags), patch("sys.argv", ["main.py", command, *flags]), \
+                        patch("main.supports_thinking", return_value=False), patch("main.check_ollama", return_value=False), \
+                        patch("main.chat", return_value=0) as chat_command, patch("browser_chat.serve", return_value=0) as serve:
+                    self.assertEqual(main.main(), 0)
+                    args = (chat_command if command == "chat" else serve).call_args.args[0]
+                    self.assertEqual(args.max_tokens, expected)
+                    self.assertIs(args.auto_max_tokens, automatic)
+
+    def test_max_tokens_out_of_range_is_rejected(self):
+        import main
+
+        for value in ("0", "-1", str(MAX_REPLY_TOKENS + 1)):
+            errors = io.StringIO()
+            with self.subTest(value=value), patch("sys.argv", ["main.py", "chat", "--max-tokens", value]), \
+                    patched_connections() as (http, https), redirect_stderr(errors):
+                with self.assertRaises(SystemExit) as caught:
+                    main.main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(f"--max-tokens must be between 1 and {MAX_REPLY_TOKENS}", errors.getvalue())
+                http.assert_not_called()
+                https.assert_not_called()
 
     def test_think_flag_overrides_reported_capability(self):
         import main

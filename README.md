@@ -27,9 +27,9 @@ Clone this repository and open PowerShell in the `CsoulGPT` folder.
 
 The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. Chats remain in the active browser tab and are cleared when it is refreshed or closed.
 
-If a reply hits the token limit, you can click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. Ask “How many letters are in your last reply?” to count Unicode letters in the previous reply directly in the browser. Spaces, digits, and punctuation are excluded.
+If a reply hits the token limit after showing text, click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. If you see “The reply reached the token limit before producing text. Try again.”, click **Retry**. Ask “How many letters are in your last reply?” to count Unicode letters in the previous reply directly in the browser. Spaces, digits, and punctuation are excluded.
 
-While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry.
+While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server detects Stop the next time it writes to the browser, so Ollama may still run one retry after you stop a reply during silent reasoning. This lasted up to about 50 seconds in testing.
 
 ## Command-line use
 
@@ -50,7 +50,9 @@ Both `chat` and `web` accept `--think auto|on|off`, which controls the model's t
 
 `--check` prints whether thinking is on or off for the selected model. Only LFM is needed to run the chatbot. Qwen matters only if you select it or run the benchmark.
 
-The browser and terminal request an 8,192-token context and cap each generation at 2,048 tokens by default, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending reasoning without an answer, the shared client retries once with a clearer instruction to produce visible text.
+The browser and terminal request an 8,192-token context and start with a 2,048-token reply limit, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending only reasoning, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space.
+
+Set `--max-tokens` to a value from 1 to 7,168 to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt`, either kind of token-limit failure exits with code 1.
 
 ### Use a different Ollama address
 
@@ -77,7 +79,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the Python unit tests.
+From the repository root, run the 77 Python unit tests.
 
 ```powershell
 python -B -m unittest discover -v
@@ -96,7 +98,7 @@ python -B .\evaluate_chat.py --model lfm2.5:8b | Tee-Object -FilePath $transcrip
 $evaluationExitCode = $LASTEXITCODE
 ```
 
-The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. If Ollama stops normally after returning only reasoning, the client retries that reply once with an instruction to produce a visible answer. The retry still counts as part of the same requested reply.
+The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a fixed 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. If Ollama stops normally after returning only reasoning, the client retries that reply once with an instruction to produce a visible answer. The retry still counts as part of the same requested reply.
 
 Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. A completed run exits with code 0 when there are no generation failures. A run with a generation failure exits with code 1.
 

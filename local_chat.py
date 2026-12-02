@@ -15,6 +15,13 @@ DEFAULT_MODEL = "lfm2.5:8b"
 EMPTY_REPLY = "The model returned no answer. Try again."
 CONTEXT_LENGTH = 8192
 DEFAULT_MAX_TOKENS = 2048
+# Context tokens held back from both history trimming and the retry budget.
+CONTEXT_RESERVE = 384
+MAX_REPLY_TOKENS = CONTEXT_LENGTH - 1024
+NO_TEXT_LIMIT = "The reply reached the token limit before producing text. Try again."
+# Outcomes of an attempt that ended without visible text and may be retried.
+REASONING_ONLY = "reasoning_only"
+CAP_NO_TEXT = "cap_no_text"
 # Friendly names for models the prompt mentions; other models appear by their Ollama tag.
 MODEL_NAMES = {"lfm2.5:8b": "Liquid AI's LFM 2.5 8B model"}
 SYSTEM_PROMPT = (
@@ -65,7 +72,7 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model):
             {"role": "assistant", "content": partial},
             {"role": "user", "content": CONTINUE_PROMPT},
         ])
-    remaining = CONTEXT_LENGTH - max_tokens - 384 - message_cost(system)
+    remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
     if remaining < 0:
         raise ChatError("That message is too long for the chat context. Shorten it and try again.")
@@ -222,15 +229,38 @@ def supports_thinking(model):
     return isinstance(capabilities, list) and "thinking" in capabilities
 
 
+def retry_budget(messages):
+    """Return the largest reply limit that should still fit beside these messages."""
+    # message_cost() is the same conservative estimate chat_messages() uses, not a token count.
+    prompt_estimate = sum(message_cost(message) for message in messages)
+    return min(MAX_REPLY_TOKENS, CONTEXT_LENGTH - CONTEXT_RESERVE - prompt_estimate)
+
+
 def stream_reply(args, messages):
-    if (yield from _stream_attempt(args, messages)):
-        system, *conversation = messages
-        retry_system = {**system, "content": system["content"] + " Always put a visible answer after reasoning."}
-        yield from _stream_attempt(args, [retry_system, *conversation])
+    """Stream the answer, retrying at most once when an attempt ends without visible text."""
+    outcome = yield from _stream_attempt(args, messages, args.max_tokens)
+    if outcome is None:
+        return
+    system, *conversation = messages
+    retry_system = {**system, "content": system["content"] + " Always put a visible answer after reasoning."}
+    retry_messages = [retry_system, *conversation]
+    num_predict = args.max_tokens
+    if outcome == CAP_NO_TEXT:
+        # Only a default limit may grow; the same limit would likely just run out again.
+        if getattr(args, "auto_max_tokens", False):
+            num_predict = retry_budget(retry_messages)
+        if num_predict <= args.max_tokens:
+            raise ReplyTruncated(NO_TEXT_LIMIT)
+    if (yield from _stream_attempt(args, retry_messages, num_predict)) == CAP_NO_TEXT:
+        raise ReplyTruncated(NO_TEXT_LIMIT)
 
 
-def _stream_attempt(args, messages):
-    """Stream answer content and report a normal stop with only reasoning."""
+def _stream_attempt(args, messages, num_predict):
+    """Stream visible answer content and report how an attempt without any ended.
+
+    Return REASONING_ONLY or CAP_NO_TEXT for those outcomes and None otherwise.
+    Raise ReplyTruncated when the limit is reached after visible text.
+    """
     body = json.dumps({
         "model": args.model,
         "messages": messages,
@@ -239,7 +269,7 @@ def _stream_attempt(args, messages):
         "think": args.think,
         "options": {
             "num_ctx": CONTEXT_LENGTH,
-            "num_predict": args.max_tokens,
+            "num_predict": num_predict,
             "temperature": args.temperature,
         },
     }).encode("utf-8")
@@ -254,6 +284,7 @@ def _stream_attempt(args, messages):
             if response.status != 200:
                 raise ChatError(f"Ollama{where} returned HTTP {response.status}. Check the Ollama server logs.")
             has_answer = has_reasoning = False
+            leading = []  # whitespace held until visible text follows it
             for line in response:
                 if not line.strip():
                     continue
@@ -267,13 +298,23 @@ def _stream_attempt(args, messages):
                     raise ChatError("Ollama sent invalid reply text. Check the Ollama server logs.")
                 has_reasoning = has_reasoning or bool(message.get("thinking"))
                 content = message.get("content", "")
-                if content:
-                    has_answer = has_answer or bool(content.strip())
-                    yield content
+                if has_answer:
+                    if content:
+                        yield content
+                elif content.strip():
+                    has_answer = True
+                    yield "".join(leading) + content
+                else:
+                    leading.append(content)
                 if event.get("done") is True:
-                    if event.get("done_reason") == "length":
-                        raise ReplyTruncated("Reply reached the token limit.")
-                    return event.get("done_reason") == "stop" and has_reasoning and not has_answer
+                    reason = event.get("done_reason")
+                    if reason == "length":
+                        if has_answer:
+                            raise ReplyTruncated("Reply reached the token limit.")
+                        return CAP_NO_TEXT
+                    if reason == "stop" and has_reasoning and not has_answer:
+                        return REASONING_ONLY
+                    return None
             raise ChatError("Ollama disconnected before finishing the reply. Try again.")
     except ssl.SSLCertVerificationError as error:  # also a ValueError, so it must come first
         raise certificate_error(error, where) from error
@@ -341,14 +382,16 @@ def chat(args):
             if chunks:
                 print()
             segment = "".join(chunks).strip()
+            if not segment:
+                print(NO_TEXT_LIMIT, file=sys.stderr)
+                if one_shot:
+                    return 1
+                continue
             if one_shot:
                 print("Reply reached the token limit. Rerun with a larger --max-tokens value.", file=sys.stderr)
                 return 1
-            if segment:
-                pending = prompt, f"{partial}\n{segment}" if partial is not None else segment
-                print("Reply reached the token limit. Type /continue to keep going.")
-            else:
-                print("Reply reached the token limit without new text.", file=sys.stderr)
+            pending = prompt, f"{partial}\n{segment}" if partial is not None else segment
+            print("Reply reached the token limit. Type /continue to keep going.")
             continue
         except (ChatError, KeyboardInterrupt) as error:
             if chunks:
