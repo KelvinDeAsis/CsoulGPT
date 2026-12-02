@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import webbrowser
 
-from local_chat import EMPTY_REPLY, ChatError, ReplyTruncated, chat_messages, stream_reply
+from local_chat import EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyTruncated, chat_messages, stream_reply
 
 
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -107,7 +107,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 if has_text:
                     event(done=True, truncated=True)
                 else:
-                    event(error="The reply reached the token limit before producing text.")
+                    event(error=NO_TEXT_LIMIT)
             except ChatError as error:
                 event(error=str(error))
             except (KeyError, TypeError, ValueError):
