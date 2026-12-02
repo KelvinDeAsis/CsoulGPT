@@ -27,6 +27,8 @@ Clone this repository and open PowerShell in the `CsoulGPT` folder.
 
 The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. Chats remain in the active browser tab and are cleared when it is refreshed or closed.
 
+While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry.
+
 ## Command-line use
 
 ```powershell

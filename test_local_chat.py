@@ -437,6 +437,81 @@ class EndpointTests(IsolatedEnvironmentTests):
 
 
 class BrowserServerTests(IsolatedEnvironmentTests):
+    def post_events(self, payload, content_type="application/json", output=None):
+        from browser_chat import ChatHandler
+
+        body = json.dumps(payload).encode()
+        headers = (
+            "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n"
+            "Origin: http://127.0.0.1:8000\r\n"
+            f"Content-Type: {content_type}\r\nContent-Length: {len(body)}\r\n\r\n"
+        )
+        client = Mock()
+        client.makefile.return_value = io.BytesIO(headers.encode() + body)
+        if output is None:
+            output = io.BytesIO()
+        client.sendall.side_effect = output.write
+        ChatHandler(client, ("127.0.0.1", 1234), SimpleNamespace(server_port=8000), args=arguments())
+        headers, events = output.getvalue().split(b"\r\n\r\n", 1)
+        self.assertIn(b"200 OK", headers)
+        return [json.loads(line) for line in events.splitlines()]
+
+    def test_invalid_messages_return_generic_error(self):
+        from browser_chat import MAX_REQUEST_BYTES
+
+        user = {"role": "user", "content": "Hi"}
+        assistant = {"role": "assistant", "content": "Hello"}
+        valid = {"prompt": "Hi", "history": []}
+        cases = [
+            ("odd history", {"history": [user]}),
+            ("wrong role order", {"history": [assistant, user]}),
+            ("extra message key", {"history": [{**user, "extra": 1}, assistant]}),
+            ("non-string content", {"history": [user, {**assistant, "content": 1}]}),
+            ("blank prompt", {"prompt": "  "}),
+            ("blank partial", {"partial": "  "}),
+            ("non-string partial", {"partial": 1}),
+            ("oversized body", {"prompt": "a" * MAX_REQUEST_BYTES}),
+        ]
+        error = [{"error": "The message could not be read or was too large. Try a shorter message."}]
+        with patch("browser_chat.stream_reply") as stream:
+            for name, changes in cases:
+                with self.subTest(name=name):
+                    self.assertEqual(self.post_events({**valid, **changes}), error)
+            with self.subTest(name="wrong content type"):
+                self.assertEqual(self.post_events(valid, content_type="text/plain"), error)
+            stream.assert_not_called()
+
+    def test_truncated_reply_events(self):
+        def truncated(chunks):
+            yield from chunks
+            raise ReplyTruncated("Reply reached the token limit.")
+
+        for chunks, expected in [
+            (["Hello"], [{"text": "Hello"}, {"done": True, "truncated": True}]),
+            ([], [{"error": "The reply reached the token limit before producing text."}]),
+        ]:
+            with self.subTest(chunks=chunks), patch("browser_chat.stream_reply", return_value=truncated(chunks)):
+                self.assertEqual(self.post_events({"prompt": "Hi", "history": []}), expected)
+
+    def test_disconnect_mid_reply_closes_ollama_connection(self):
+        class DisconnectingClient(io.BytesIO):
+            def write(self, data):
+                if data.startswith(b"{") and json.loads(data) == {"text": "second"}:
+                    raise BrokenPipeError
+                return super().write(data)
+
+        response = reply(b'{"message":{"content":"first"}}\n{"message":{"content":"second"}}\n')
+        with patched_connections() as (http, _):
+            http.return_value.getresponse.return_value = response
+            # Retain the generator so garbage collection cannot close it for the handler.
+            stream = stream_reply(arguments(), [])
+            self.addCleanup(stream.close)
+            with patch("browser_chat.stream_reply", return_value=stream):
+                events = self.post_events({"prompt": "Hi", "history": []}, output=DisconnectingClient())
+            self.assertEqual(events, [{"text": "first"}])
+            http.return_value.close.assert_called_once_with()
+            self.assertTrue(response.closed)
+
     def test_non_default_ollama_host_does_not_change_the_browser_server(self):
         import browser_chat
 
