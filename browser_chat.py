@@ -12,7 +12,7 @@ import webbrowser
 
 from local_chat import (
     APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated, chat_messages,
-    stream_reply, suggested_language,
+    letter_count_reply, stream_reply, suggested_language,
 )
 
 
@@ -69,7 +69,11 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_request(self):
-        """Return the messages to send and the language to suggest for a new prompt, or None."""
+        """Return (answer, messages, suggestion).
+
+        answer is set when the request is answered without the model; otherwise messages are
+        what to send, and suggestion is the language to offer for a new prompt, or None.
+        """
         if self.headers.get_content_type() != "application/json":
             raise ValueError
         size = int(self.headers.get("Content-Length", "0"))
@@ -100,10 +104,14 @@ class ChatHandler(BaseHTTPRequestHandler):
             ):
                 raise ValueError
         prompt = prompt.strip()
+        if incomplete is None and history:
+            answer = letter_count_reply(prompt, history[-1]["content"], language)
+            if answer is not None:
+                return answer, None, None
         messages = chat_messages(
             history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
         )
-        return messages, suggested_language(prompt, language) if incomplete is None else None
+        return None, messages, suggested_language(prompt, language) if incomplete is None else None
 
     def do_POST(self):
         host = self.local_host()
@@ -120,7 +128,11 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                messages, suggestion = self.read_request()
+                answer, messages, suggestion = self.read_request()
+                if answer is not None:
+                    event(text=answer)
+                    event(done=True)
+                    return
                 offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
                 with closing(stream_reply(self.args, messages, cancelled=self.client_gone)) as reply:

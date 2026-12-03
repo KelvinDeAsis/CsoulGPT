@@ -129,6 +129,34 @@ def detect_language(text):
     return best
 
 
+# "Count the letters" questions about the previous reply, answered without the model,
+# which miscounts. re.ASCII keeps \b and case matching to ASCII.
+_LETTER_COUNT = re.compile(
+    r"(?:count (?:the )?(?:total |number of )?letters|how many letters(?: are(?: there)?)?)\b(.*?)[.!?]*",
+    re.IGNORECASE | re.ASCII,
+)
+_PREVIOUS_REPLY = re.compile(
+    r"in (?:it|the whole thing|(?:your|the) (?:last |previous )?(?:answer|reply|response|essay))",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def letter_count_reply(prompt, previous, language="en"):
+    """Answer a request to count the letters of the previous reply, or return None for anything else."""
+    request = _LETTER_COUNT.fullmatch(prompt.strip())
+    if not request or not previous:
+        return None
+    target = request[1].strip()
+    if target and not _PREVIOUS_REPLY.fullmatch(target):
+        return None
+    count = sum(character.isalpha() for character in previous)
+    if language == "zh":
+        return f"共 {count} 个字母或汉字。"
+    if language == "es":
+        return f"{count} {'letra' if count == 1 else 'letras'}."
+    return f"{count} {'letter' if count == 1 else 'letters'}."
+
+
 class ChatError(Exception):
     """A request could not produce a complete reply."""
 
@@ -583,6 +611,14 @@ def chat(args):
                 prompt, partial, turn_language = pending
             if not prompt:
                 continue
+            if partial is None:
+                previous = pending[1] if pending else history[-1]["content"] if history else None
+                counted = letter_count_reply(prompt, previous, language)
+                if counted is not None:
+                    print(f"Bot> {counted}")
+                    history = [*history, {"role": "user", "content": prompt}, {"role": "assistant", "content": counted}]
+                    pending = None
+                    continue
 
         chunks = []
         try:

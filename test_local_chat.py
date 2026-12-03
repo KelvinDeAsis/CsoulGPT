@@ -17,7 +17,7 @@ from local_chat import (
     check_ollama, conversation, message_cost, ollama_endpoint, retry_budget, stream_reply, supports_thinking,
 )
 from local_chat import APPROVED_LANGUAGES, LANGUAGES, NATIVE_REMINDERS, language_reminder, system_prompt
-from local_chat import detect_language, has_tagalog_words, needs_reminder, suggested_language
+from local_chat import detect_language, has_tagalog_words, letter_count_reply, needs_reminder, suggested_language
 
 
 def arguments(prompt=None):
@@ -982,6 +982,112 @@ class CancelTests(IsolatedEnvironmentTests):
         with ollama_replies(chat_stream("Hello")) as (_, (connection,)):
             self.assertEqual(self.post_events({"prompt": "Hi", "history": []}, output=AbortingClient()), [])
         connection.close.assert_called_once_with()
+
+
+class LetterCountTests(IsolatedEnvironmentTests):
+    post_events = BrowserServerTests.post_events
+    HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
+
+    def test_accepted_wordings(self):
+        for prompt in [
+            "count letters", "Count the letters", "count total letters", "count the total letters",
+            "count number of letters", "COUNT THE NUMBER OF LETTERS!", "how many letters", "How many letters?",
+            "how many letters are?", "How many letters are there?!", "  how many letters are there...  ",
+            "how many letters in it?", "count the letters in the whole thing.", "How many letters are in your last reply?",
+            "how many letters in your answer", "count the letters in the previous response",
+            "Count the letters in the last essay.", "how many letters are there in the reply?",
+            "HOW MANY LETTERS ARE THERE IN YOUR PREVIOUS ANSWER",
+        ]:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(letter_count_reply(prompt, "abc", "en"), "3 letters.")
+
+    def test_other_requests_are_left_to_the_model(self):
+        for prompt in [
+            "how many letters in the word banana?", "count the letters in banana", "how many lettersin it",
+            "how many letters are in my last reply", "how many letters in your first answer",
+            "count letters, then stop", "please count the letters", "how many words?", "how many letters\nin it",
+            "count the letters in it and explain", "",
+        ]:
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(letter_count_reply(prompt, "abc", "en"))
+        for previous in (None, ""):
+            self.assertIsNone(letter_count_reply("count letters", previous, "en"))
+
+    def test_only_letters_are_counted(self):
+        for previous, expected in [
+            ("Hi there, 42 times!\n- ok_", "14 letters."), ("café naïve Ñ", "10 letters."), ("东京很大。Tokyo 3", "9 letters."),
+            ("123 ... !", "0 letters."),
+        ]:
+            with self.subTest(previous=previous):
+                self.assertEqual(letter_count_reply("count letters", previous, "en"), expected)
+
+    def test_wording_per_language(self):
+        for language, one, two in [
+            ("en", "1 letter.", "2 letters."), ("es", "1 letra.", "2 letras."),
+            ("zh", "共 1 个字母或汉字。", "共 2 个字母或汉字。"), ("pt", "1 letter.", "2 letters."),
+        ]:
+            with self.subTest(language=language):
+                self.assertEqual(letter_count_reply("count letters", "a", language), one)
+                self.assertEqual(letter_count_reply("count letters", "ab", language), two)
+
+    def test_browser_answers_without_ollama(self):
+        for extra, expected in [({}, "7 letters."), ({"language": "es"}, "7 letras.")]:
+            with self.subTest(extra=extra), patched_connections() as (http, https), \
+                    patch("browser_chat.stream_reply") as stream:
+                events = self.post_events({"prompt": " How many letters? ", "history": self.HISTORY, **extra})
+                self.assertEqual(events, [{"text": expected}, {"done": True}])
+                stream.assert_not_called()
+                http.assert_not_called()
+                https.assert_not_called()
+
+    def test_browser_continue_and_first_message_go_to_the_model(self):
+        for payload in [
+            {"prompt": "How many letters?", "history": self.HISTORY, "partial": "Part one"},
+            {"prompt": "How many letters?", "history": []},
+        ]:
+            with self.subTest(payload=payload), \
+                    patch("browser_chat.stream_reply", side_effect=lambda *_, **__: (chunk for chunk in ["ok"])) as stream:
+                self.assertEqual(self.post_events(payload), [{"text": "ok"}, {"done": True}])
+                stream.assert_called_once()
+
+    def run_chat(self, inputs, replies):
+        """Run chat(); each reply is text, or None for a cut-off one."""
+        sent = []
+        replies = iter(replies)
+
+        def stream(args, messages, **_):
+            sent.append(messages)
+            text = next(replies)
+            yield text or "Cut off"
+            if text is None:
+                raise ReplyTruncated()
+
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=[*inputs, "/exit"]), patch("local_chat.stream_reply", side_effect=stream):
+            with redirect_stdout(output):
+                self.assertEqual(chat(arguments()), 0)
+        return sent, output.getvalue()
+
+    def test_interactive_chat_counts_the_last_reply_and_saves_the_exchange(self):
+        sent, output = self.run_chat(["Say hi.", "How many letters?", "Thanks"], ["Hi there!", "Sure."])
+        self.assertIn("Bot> 7 letters.\n", output)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual([item["content"] for item in conversation(sent[1])], [
+            "Say hi.", "Hi there!", "How many letters?", "7 letters.", "Thanks",
+        ])
+
+    def test_interactive_chat_counts_a_cut_off_reply_and_drops_continue(self):
+        sent, output = self.run_chat(["Tell a story", "count the letters in it", "/continue"], [None])
+        self.assertIn("Bot> 6 letters.\n", output)
+        self.assertIn("There is no cut-off reply to continue.", output)
+        self.assertEqual(len(sent), 1)
+
+    def test_first_message_goes_to_the_model(self):
+        sent, _ = self.run_chat(["How many letters?"], ["None yet."])
+        self.assertEqual(len(sent), 1)
+        with patch("local_chat.stream_reply", return_value=iter(["ok"])) as stream, redirect_stdout(io.StringIO()):
+            self.assertEqual(chat(arguments("count letters")), 0)
+        stream.assert_called_once()
 
 
 class ClientGoneTests(unittest.TestCase):
