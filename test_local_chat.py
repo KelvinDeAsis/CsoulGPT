@@ -1078,10 +1078,14 @@ class LetterCountTests(IsolatedEnvironmentTests):
         ])
 
     def test_interactive_chat_counts_a_cut_off_reply_and_drops_continue(self):
-        sent, output = self.run_chat(["Tell a story", "count the letters in it", "/continue"], [None])
+        sent, output = self.run_chat(["Tell a story", "count the letters in it", "/continue", "Thanks"], [None, "Bye."])
         self.assertIn("Bot> 6 letters.\n", output)
         self.assertIn("There is no cut-off reply to continue.", output)
-        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(sent), 2)
+        # The counted cut-off text stays in the conversation sent next.
+        self.assertEqual([item["content"] for item in conversation(sent[1])], [
+            "Tell a story", "Cut off", "count the letters in it", "6 letters.", "Thanks",
+        ])
 
     def test_first_message_goes_to_the_model(self):
         sent, _ = self.run_chat(["How many letters?"], ["None yet."])
@@ -1224,14 +1228,24 @@ class RepeatRetryTests(IsolatedEnvironmentTests):
                 chunks, truncated, sent, _ = self.collect([chat_stream(piece, reason="length")])
                 self.assertEqual((chunks, truncated, len(sent)), ([piece], True, 1))
 
-    def test_a_failure_while_held_drops_the_buffer(self):
+    def test_a_failure_while_held_releases_the_text_first(self):
         body = json.dumps({"message": {"content": "I'm doing"}}).encode() + b"\n"
         chunks = []
         with ollama_replies(body) as (_, (connection,)):
             with self.assertRaisesRegex(ChatError, "before finishing"):
-                chunks.extend(stream_reply(arguments(), [], previous=PREVIOUS))
-        self.assertEqual(chunks, [])
+                for chunk in stream_reply(arguments(), [], previous=PREVIOUS):
+                    chunks.append(chunk)
+        self.assertEqual(chunks, ["I'm doing"])
         connection.close.assert_called_once_with()
+
+    def test_an_ollama_error_while_held_reaches_the_browser_after_the_text(self):
+        body = b"".join(json.dumps(event).encode() + b"\n" for event in (
+            {"message": {"content": "I'm doing"}}, {"error": "boom"},
+        ))
+        history = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": PREVIOUS}]
+        with ollama_replies(body):
+            events = BrowserServerTests.post_events(self, {"prompt": "How are you?", "history": history})
+        self.assertEqual(events, [{"text": "I'm doing"}, {"error": "Ollama stopped generation: boom"}])
 
     def test_cancelling_covers_the_held_attempt_and_the_repeat_retry(self):
         # Each attempt asks before its request, then before its content and done lines.

@@ -487,8 +487,9 @@ def _unless_repeat(attempt, previous):
             except StopIteration as finished:
                 outcome = finished.value
                 break
-            except ReplyTruncated:
-                yield from held  # keep the partial reply so it can be continued
+            except ChatError:
+                # Show what arrived, as without the check; after a cut-off it can be continued.
+                yield from held
                 raise
             # Past 11/9 of the previous length, the similarity ratio stays below 0.90.
             if 9 * len(normalize("".join(held))) > 11 * length:
@@ -677,6 +678,8 @@ def chat(args):
                 counted = letter_count_reply(prompt, last, language)
                 if counted is not None:
                     print(f"Bot> {counted}")
+                    if pending:  # keep the counted cut-off text in the conversation
+                        history = [*history, {"role": "user", "content": pending[0]}, {"role": "assistant", "content": pending[1]}]
                     history = [*history, {"role": "user", "content": prompt}, {"role": "assistant", "content": counted}]
                     pending = None
                     continue
