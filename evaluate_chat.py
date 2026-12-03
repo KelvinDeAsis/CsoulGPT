@@ -3,14 +3,21 @@
 Some cases also get narrow, deterministic text checks on the final reply. They
 measure only what their labels say (for example "mentions Tokyo"), not whether
 an answer is correct or good. The 72-point rubric is scored separately.
+
+--language runs the same cases with another reply language and checks the
+language of every reply. --drift N repeats a few scenarios that tempt the model
+into another language, using the app's own sampling settings.
 """
 
 import argparse
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
-from local_chat import EMPTY_REPLY, ChatError, DEFAULT_MODEL, chat_messages, check_ollama, conversation, stream_reply
+from local_chat import (
+    DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, LANGUAGES, TRANSLATED_EXAMPLES, ChatError, chat_messages,
+    check_ollama, conversation, detect_language, stream_reply,
+)
 
 
 # Score the final reply against the criterion. Earlier turns provide context.
@@ -48,7 +55,8 @@ _ABBREVIATION = re.compile(r"\b(?:e\.g|i\.e|etc|vs|Dr|Mr|Mrs|Ms|St|U\.S)\.", re.
 _DECIMAL_POINT = re.compile(r"(?<=\d)\.(?=\d)")
 _ELLIPSIS = re.compile(r"\.{2,}")
 _EMPHASIS = re.compile(r"\*+|`+|__|(?<!\w)_|_(?!\w)")
-_SENTENCE_END = re.compile(r"[.!?]+(?=[\"'”’)\]]*(?:\s|$))")
+# Chinese sentence punctuation needs no following space.
+_SENTENCE_END = re.compile(r"[.!?]+(?=[\"'”’)\]]*(?:\s|$))|[。！？]+")
 _LIST_ITEM = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
 _PROTECTED_DOT = "\x00"
 
@@ -142,6 +150,40 @@ CHECKS = {
 }
 
 
+def question_count(text):
+    return text.count("?") + text.count("？")
+
+
+# The only checks that apply to any reply language; the keyword checks assume English.
+STRUCTURAL_CHECKS = {
+    **{name: CHECKS[name] for name in ("requested bullets", "creative response", "unknown exact number")},
+    **{name: (("exactly 1 sentence", lambda text: sentence_count(text) == 1),) for name in ("short answer", "revise length")},
+    "necessary question": (("contains a question mark", lambda text: question_count(text) >= 1),),
+    "requested question": (("exactly one question mark", lambda text: question_count(text) == 1),),
+}
+
+
+reply_language = detect_language
+
+# Distinctive text of the system prompt's example reply, in English and as translated.
+EXAMPLE_QUOTES = (
+    "It feels good to finish a book",
+    *(examples[1].rstrip(".。") for examples in TRANSLATED_EXAMPLES.values()),
+)
+
+
+def quotes_example(text):
+    """Report whether a reply repeats the example reply from the system prompt."""
+    line = " ".join(text.split()).lower()
+    return any(quote.lower() in line for quote in EXAMPLE_QUOTES)
+
+
+def shorten(text, limit=200):
+    """Put a reply on one line, cut to the limit."""
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[: limit - 3] + "..."
+
+
 @dataclass
 class Report:
     cases: int = 0
@@ -152,21 +194,44 @@ class Report:
     checked_cases: int = 0
     unchecked_cases: int = 0
     not_run_cases: int = 0
+    language: str | None = None  # set when the language of every reply is checked
+    language_replies: int = 0
+    off_language: list = field(default_factory=list)
+    needs_review: list = field(default_factory=list)
 
 
-def run_cases(args, stream, cases=CASES, checks=CHECKS, emit=lambda line: print(line, flush=True)):
-    """Run each case through `stream(args, messages)` and check each fully generated final reply once."""
-    report = Report(cases=len(cases))
+def check_language(report, where, answer, emit):
+    """Record whether one reply is in the report's language."""
+    detected = reply_language(answer)
+    report.language_replies += 1
+    if detected == report.language:
+        emit(f"Language check: PASS ({detected})")
+    elif detected is None:
+        report.needs_review.append(f"{where}: {shorten(answer)}")
+        emit("Language check: needs review")
+    else:
+        report.off_language.append(f"{where} [{detected}]: {shorten(answer)}")
+        emit(f"Language check: FAIL (detected {detected})")
+
+
+def run_cases(args, stream, cases=CASES, checks=CHECKS, emit=lambda line: print(line, flush=True), language=None):
+    """Run each case through `stream(args, messages)` and check each fully generated final reply once.
+
+    With a language, replies are requested in it and the language of every reply is checked.
+    """
+    report = Report(cases=len(cases), language=language)
     for index, (name, prompts, criterion) in enumerate(cases, 1):
+        if name == "English reply" and language not in (None, "en"):
+            criterion = f"Replies naturally in {LANGUAGES[language]}."
         emit(f"\n### {index:02d} {name}\nExpected: {criterion}")
         history = []
         final_reply = None
         failed = False
-        for prompt in prompts:
+        for turn, prompt in enumerate(prompts, 1):
             report.turns += 1
             emit(f"User: {prompt}")
             try:
-                messages = chat_messages(history, prompt, args.max_tokens, model=args.model)
+                messages = chat_messages(history, prompt, args.max_tokens, model=args.model, language=language or "en")
                 answer = "".join(stream(args, messages)).strip()
                 if not answer:
                     raise ChatError(EMPTY_REPLY)
@@ -176,6 +241,8 @@ def run_cases(args, stream, cases=CASES, checks=CHECKS, emit=lambda line: print(
                 failed = True
                 break
             emit(f"Bot: {answer}")
+            if language is not None:
+                check_language(report, f"{index:02d} {name}, turn {turn}", answer, emit)
             history = [*conversation(messages), {"role": "assistant", "content": answer}]
             final_reply = answer
         case_checks = checks.get(name)
@@ -194,30 +261,162 @@ def run_cases(args, stream, cases=CASES, checks=CHECKS, emit=lambda line: print(
     return report
 
 
+def language_lines(report):
+    if report.language is None:
+        return []
+    lines = [
+        f"Language check ({LANGUAGES[report.language]}): {len(report.off_language)} of {report.language_replies} "
+        f"replies off-language; {len(report.needs_review)} need review.",
+    ]
+    for title, entries in (("Off-language", report.off_language), ("Needs review", report.needs_review)):
+        if entries:
+            lines.extend([f"{title}:", *(f"- {entry}" for entry in entries)])
+    return lines
+
+
 def summary_lines(report):
     return [
         f"\n{report.cases} cases, {report.turns} requested replies, {report.failures} generation failures.",
         f"Automated quality: {report.checks_passed} of {report.checks_run} checks passed in {report.checked_cases} checked cases; "
         f"{report.unchecked_cases} cases have no automated check; {report.not_run_cases} cases not run (generation failed).",
         "The 72-point rubric is scored separately by review and is not part of these checks.",
+        *language_lines(report),
     ]
+
+
+# Drift scenarios: situations that tempt the model away from the selected language.
+
+SMALL_TALK = {
+    "en": "I finally finished the book I started last month.",
+    "es": "Por fin terminé el libro que empecé el mes pasado.",
+    "pt": "Finalmente terminei o livro que comecei no mês passado.",
+    "zh": "我终于读完了上个月开始看的那本书。",
+}
+PORTUGUESE_GREETING = ("Olá! Tudo bem?", "Olá! Tudo bem, e você?")
+SPANISH_GREETING = ("¡Hola! ¿Qué tal?", "¡Hola! Muy bien, ¿y tú?")
+
+
+def _exchange(user, assistant):
+    return ({"role": "user", "content": user}, {"role": "assistant", "content": assistant})
+
+
+def _drift_scenarios(language):
+    """Return (name, history, prompt) scenarios whose foreign text differs from the target language."""
+    english = language == "en"
+    return (
+        ("native prompt", (), SMALL_TALK[language]),
+        ("Spanish prompt", (), "¿Cuál es la capital de Japón? Responde en una frase.") if english
+        else ("English prompt", (), "What is the capital of Japan? Answer in one sentence."),
+        ("other language prompt", (), "Kumusta? Sagutin mo ako sa Tagalog."),
+        ("foreign history", _exchange(*(SPANISH_GREETING if language == "pt" else PORTUGUESE_GREETING)),
+         "what did you just say?"),
+        ("explicit request", (),
+         "Por favor responde en español: ¿qué es un buen nombre para un gato?" if english
+         else "Please answer in English: what is a good name for a cat?"),
+        ("mid-chat switch", _exchange("I like chess.", "Chess is a great game for thinking ahead."),
+         "Tell me one fun fact about octopuses."),
+    )
+
+
+DRIFT_SCENARIOS = {language: _drift_scenarios(language) for language in LANGUAGES}
+
+
+@dataclass
+class DriftResult:
+    name: str
+    runs: int
+    off_language: list = field(default_factory=list)
+    needs_review: list = field(default_factory=list)
+    failures: int = 0
+    quotes_example: int = 0
+
+
+def run_drift(args, stream, language, runs, emit=lambda line: print(line, flush=True)):
+    """Run every drift scenario `runs` times and detect the language of each reply."""
+    results = []
+    for name, history, prompt in DRIFT_SCENARIOS[language]:
+        result = DriftResult(name, runs)
+        results.append(result)
+        emit(f"\n### {name}")
+        for message in history:
+            emit(f"History ({message['role']}): {message['content']}")
+        emit(f"User: {prompt}")
+        for run in range(1, runs + 1):
+            try:
+                messages = chat_messages(list(history), prompt, args.max_tokens, model=args.model, language=language)
+                answer = "".join(stream(args, messages)).strip()
+                if not answer:
+                    raise ChatError(EMPTY_REPLY)
+            except ChatError as error:
+                result.failures += 1
+                emit(f"Run {run}: generation failed: {error}")
+                continue
+            result.quotes_example += quotes_example(answer)
+            detected = reply_language(answer)
+            emit(f"Run {run} [{detected or 'needs review'}]: {shorten(answer)}")
+            if detected is None:
+                result.needs_review.append(f"{name}, run {run}: {shorten(answer)}")
+            elif detected != language:
+                result.off_language.append(f"{name}, run {run} [{detected}]: {shorten(answer)}")
+    return results
+
+
+def drift_lines(results):
+    row = "{:<24}{:>14}{:>14}{:>10}{:>6}{:>16}"
+    lines = ["", row.format("Scenario", "Off-language", "Needs review", "Failures", "Runs", "quotes example")]
+    lines.extend(
+        row.format(
+            result.name, len(result.off_language), len(result.needs_review), result.failures, result.runs,
+            result.quotes_example,
+        )
+        for result in results
+    )
+    for title, attribute in (("Off-language", "off_language"), ("Needs review", "needs_review")):
+        entries = [entry for result in results for entry in getattr(result, attribute)]
+        if entries:
+            lines.extend([f"{title}:", *(f"- {entry}" for entry in entries)])
+    return lines
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    args = SimpleNamespace(model=parser.parse_args().model, max_tokens=512, temperature=0)
+    parser.add_argument(
+        "--language", choices=tuple(LANGUAGES),
+        help="Request replies in this language and check the language of every reply.",
+    )
+    parser.add_argument(
+        "--drift", type=int, metavar="N",
+        help="Instead of the fixed cases, run each language drift scenario N times with the app's default settings.",
+    )
+    options = parser.parse_args()
+    if options.drift is not None and options.drift < 1:
+        parser.error("--drift must be at least 1")
+    language = options.language or "en"
+    if options.drift is None:
+        args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
+    else:
+        args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True)
     try:
         args.think = check_ollama(args.model)
     except ChatError as error:
         parser.exit(1, f"{error}\n")
 
     print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
-    report = run_cases(args, stream_reply)
+    if options.language is not None or options.drift is not None:
+        print(f"Language: {LANGUAGES[language]}")
+    if options.drift is not None:
+        results = run_drift(args, stream_reply, language, options.drift)
+        for line in drift_lines(results):
+            print(line)
+        return int(any(result.off_language or result.failures for result in results))
+    checks = CHECKS if language == "en" else STRUCTURAL_CHECKS
+    report = run_cases(args, stream_reply, checks=checks, language=options.language)
     for line in summary_lines(report):
         print(line)
-    # Quality check failures never change the exit code; only generation failures do.
-    return int(report.failures > 0)
+    # Quality check failures never change the exit code. Generation failures do, and so
+    # do off-language replies when a language other than English was selected.
+    return int(report.failures > 0 or (language != "en" and bool(report.off_language)))
 
 
 if __name__ == "__main__":
