@@ -397,12 +397,6 @@ input.addEventListener('keydown', event => {
   }
 });
 
-function formatLetterCount(count, language) {
-  if (language === 'zh') return `共 ${count} 个字母或汉字。`;
-  if (language === 'es') return `${count} ${count === 1 ? 'letra' : 'letras'}.`;
-  return `${count} ${count === 1 ? 'letter' : 'letters'}.`;
-}
-
 composer.addEventListener('submit', event => {
   event.preventDefault();
   if (active.busy) {
@@ -412,21 +406,9 @@ composer.addEventListener('submit', event => {
   const prompt = active.draft.trim();
   if (!prompt) return;
   if (!active.turns.length) chats.unshift(active);
-  const previousReply = active.turns.findLast(item => item.answer)?.answer;
-  const letterCountRequest = prompt.match(/^(?:count (?:the )?(?:total |number of )?letters|how many letters(?: are(?: there)?)?)\b(.*?)[.!?]*$/i);
-  const countTarget = letterCountRequest?.[1].trim();
-  const previousReplyTarget = /^in (?:it|the whole thing|(?:your|the) (?:last |previous )?(?:answer|reply|response|essay))$/i;
   const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language};
   active.turns.push(turn);
   active.draft = input.value = '';
-  if (previousReply && (countTarget === '' || previousReplyTarget.test(countTarget))) {
-    const count = previousReply.match(/\p{L}/gu)?.length ?? 0;
-    turn.answer = formatLetterCount(count, turn.language);
-    render();
-    scroll.scrollTop = scroll.scrollHeight;
-    input.focus();
-    return;
-  }
   requestReply(active, turn, {allowSuggestion: true});
 });
 
