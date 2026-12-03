@@ -1,11 +1,12 @@
-"""Local English conversation through Ollama."""
+"""Local conversation through Ollama, in English unless another reply language is chosen."""
 
 import argparse
 import math
 import sys
 
 from local_chat import (
-    ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, chat, check_ollama, ollama_endpoint, supports_thinking,
+    APPROVED_LANGUAGES, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, chat, check_ollama,
+    ollama_endpoint, supports_thinking,
 )
 
 
@@ -14,8 +15,12 @@ def main():
     subcommands = parser.add_subparsers(dest="command", required=True)
     conversation = subcommands.add_parser("chat", help="Chat with a local Ollama model.")
     conversation.add_argument("--prompt")
+    conversation.add_argument(
+        "--language", choices=APPROVED_LANGUAGES, default="en", help="Reply language (default: %(default)s).",
+    )
     browser = subcommands.add_parser("web", help="Open CsoulGPT in a local browser.")
     browser.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser.")
+    browser.set_defaults(language="en")  # the browser sends its own language with each request
     for command in (conversation, browser):
         command.add_argument("--model", default=DEFAULT_MODEL)
         command.add_argument("--temperature", type=float, default=0.7)

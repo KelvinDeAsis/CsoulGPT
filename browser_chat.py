@@ -8,7 +8,10 @@ from pathlib import Path
 import sys
 import webbrowser
 
-from local_chat import EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyTruncated, chat_messages, stream_reply
+from local_chat import (
+    APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyTruncated, chat_messages, stream_reply,
+    suggested_language,
+)
 
 
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -52,7 +55,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.begin_response(content_type, len(body))
         self.wfile.write(body)
 
-    def read_messages(self):
+    def read_request(self):
+        """Return the messages to send and the language to suggest for a new prompt, or None."""
         if self.headers.get_content_type() != "application/json":
             raise ValueError
         size = int(self.headers.get("Content-Length", "0"))
@@ -62,6 +66,11 @@ class ChatHandler(BaseHTTPRequestHandler):
         prompt = request["prompt"]
         history = request["history"]
         incomplete = request.get("partial")
+        language = request.get("language")
+        if language is None:
+            language = "en"
+        if not isinstance(language, str) or language not in APPROVED_LANGUAGES:
+            raise ValueError
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError
         if incomplete is not None and (not isinstance(incomplete, str) or not incomplete.strip()):
@@ -77,7 +86,11 @@ class ChatHandler(BaseHTTPRequestHandler):
                 or not isinstance(message["content"], str)
             ):
                 raise ValueError
-        return chat_messages(history, prompt.strip(), self.args.max_tokens, incomplete, model=self.args.model)
+        prompt = prompt.strip()
+        messages = chat_messages(
+            history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
+        )
+        return messages, suggested_language(prompt, language) if incomplete is None else None
 
     def do_POST(self):
         host = self.local_host()
@@ -94,7 +107,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                messages = self.read_messages()
+                messages, suggestion = self.read_request()
+                offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
                 with closing(stream_reply(self.args, messages)) as reply:
                     for chunk in reply:
@@ -102,10 +116,10 @@ class ChatHandler(BaseHTTPRequestHandler):
                         event(text=chunk)
                 if not has_text:
                     raise ChatError(EMPTY_REPLY)
-                event(done=True)
+                event(done=True, **offer)
             except ReplyTruncated:
                 if has_text:
-                    event(done=True, truncated=True)
+                    event(done=True, truncated=True, **offer)
                 else:
                     event(error=NO_TEXT_LIMIT)
             except ChatError as error:
