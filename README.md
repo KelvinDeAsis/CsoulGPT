@@ -27,9 +27,9 @@ Clone this repository and open PowerShell in the `CsoulGPT` folder.
 
 The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. Chats remain in the active browser tab and are cleared when it is refreshed or closed.
 
-If a reply hits the token limit after showing text, click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. If you see “The reply reached the token limit before producing text. Try again.”, click **Retry**. Ask “How many letters are in your last reply?” to count Unicode letters in the previous reply directly in the browser. Spaces, digits, and punctuation are excluded.
+If a reply hits the token limit after showing text, click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. If you see “The reply reached the token limit before producing text. Try again.”, click **Retry**. In the browser or terminal, ask “How many letters are in your last reply?” to count Unicode letters without calling Ollama. Spaces, digits, and punctuation are excluded. In the terminal, the count uses a pending cut-off reply when there is one.
 
-While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server detects Stop the next time it writes to the browser, so Ollama may still run one retry after you stop a reply during silent reasoning. This lasted up to about 50 seconds in testing.
+While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server checks for a browser disconnect before each Ollama request and on every streamed line, including reasoning, and closes the Ollama connection when it detects Stop. In December 4 tests with an abort at 2 s, Ollama’s request time fell from 12.34–12.52 s to 2.02–2.06 s, with the GPU idle within 0.6 s of the abort. A browser Stop click at 2.02 s ended the Ollama request in 2.01 s and showed “Reply stopped.” with Retry.
 
 ### Reply language
 
@@ -57,6 +57,8 @@ Both `chat` and `web` accept `--think auto|on|off`, which controls the model's t
 `--check` prints whether thinking is on or off for the selected model. Only LFM is needed to run the chatbot. Qwen matters only if you select it or run the benchmark.
 
 The browser and terminal request an 8,192-token context and start with a 2,048-token reply limit, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending only reasoning, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space.
+
+A normal follow-up after a reply of at most 600 normalized characters also gets checked for repetition. The client lowercases both replies and collapses whitespace, then checks for equality or at least 90% similarity. It holds text while it checks and replaces a completed repeat with one retry that asks the model to answer the latest message directly. This shares the single retry with the two no-text cases. Continue skips the repeat check.
 
 Set `--max-tokens` to a value from 1 to 7,168 to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt`, either kind of token-limit failure exits with code 1.
 
@@ -97,7 +99,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 128 Python unit tests.
+From the repository root, run the 176 Python unit tests. All passed on December 4, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -116,7 +118,7 @@ python -B .\evaluate_chat.py --model lfm2.5:8b | Tee-Object -FilePath $transcrip
 $evaluationExitCode = $LASTEXITCODE
 ```
 
-The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a fixed 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. If Ollama stops normally after returning only reasoning, the client retries that reply once with an instruction to produce a visible answer. The retry still counts as part of the same requested reply.
+The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a fixed 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. A reasoning-only stop or a completed repeat can use the single retry, which counts as part of the same requested reply.
 
 Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. The default evaluation exits with code 0 when there are no generation failures and code 1 otherwise.
 
@@ -145,6 +147,17 @@ python -B .\evaluate_chat.py --language zh --drift 20
 Use `--language en|es|zh|pt` to run the 24 cases in the selected reply language and check every generated reply with the automatic detector. Unclear replies are listed as “needs review.” For languages other than English, the runner keeps the structural checks and skips checks that assume English wording. A generation failure exits with code 1. An automatically detected wrong-language reply also exits with code 1 for Spanish, Chinese, or Portuguese. Portuguese is available in the evaluator as a candidate. The browser menu, browser API, and chat CLI accept English, Spanish, and Simplified Chinese.
 
 `--drift N` runs six scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. The scenarios are a prompt in the selected language, a prompt in English (Spanish when testing English), “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a foreign-language exchange, an explicit request for another language, and a new question after a mid-chat switch. The explicit request for Spanish-mode and Chinese-mode runs is “Please answer in English: what is a good name for a cat?” For English runs it asks for Spanish. Drift mode exits with code 1 on any automatically detected wrong-language reply or generation failure.
+
+### Evaluate repeated replies
+
+```powershell
+python -B .\evaluate_chat.py --repeats 10
+python -B .\evaluate_chat.py --repeats 10 --no-repeat-retry
+```
+
+`--repeats N` runs eight short live chats N times each in English mode at temperature 0.7 and an initial 2,048-token limit with the default retry path. It counts follow-up replies that repeat the previous reply. `--no-repeat-retry` disables only the repeat retry for comparison. `--repeats` cannot be combined with `--drift` or `--language`.
+
+On December 4, 2026, with `lfm2.5:8b` on Windows and an RTX 4060 Ti, each run compared 170 follow-ups. With the repeat retry disabled, 5 were exact repeats and 4 were near repeats. With it enabled, 1 was exact and 0 were near. The enabled run recorded 10 repeat retries, 1 reasoning-only retry, and 0 generation failures. Median time to first visible text rose from 1.13 s to 1.26 s, and the maximum rose from 3.55 s to 6.54 s. The remaining repeat was the same one-word cat name after a retry. Counts vary between runs.
 
 ### All 24 cases
 
@@ -220,6 +233,8 @@ The December 3 evaluation used the same model with thinking on, temperature 0, a
 
 The unit tests check application behavior. The live evaluation summary counts completed model replies. The rubric measures reply quality.
 
+The December 4 branch run completed the same 24 cases with 0 generation failures and passed all 18 automated checks across 13 checked cases. All 33 replies matched `main` word for word, so the 68/72 rubric score still applies.
+
 ### Language gate (December 3, 2026)
 
 All runs used `lfm2.5:8b` through Ollama with thinking on. The release target was roughly 5 or fewer wrong-language replies out of 120, at most 3 out of 20 in any drift scenario, and zero wrong-language replies in the 24-case evaluation. Every flagged reply was reviewed. A sentence in the selected language that quoted an earlier foreign-language line counted as a reply in the selected language.
@@ -263,6 +278,8 @@ A Chinese-language reminder yielded 12–16 wrong-language replies out of 20 in 
 - Spanish can miss details given earlier in English. After an English correction from guitar to piano, two of three replies said they had no information and one said “Yo toco el piano.” Cross-language detail recall needs more testing.
 - English still quotes the system prompt's example about 6 of 20 times after “what did you just say?” This also occurs on `main`.
 - Portuguese remains a candidate for a retest.
+- The server can only detect Stop before an Ollama request or once Ollama sends a line. Model loading and long prompt processing can delay detection.
+- A repeat retry adds one generation of delay and can still return the same reply.
 
 ## Benchmark local generation
 

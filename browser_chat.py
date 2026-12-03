@@ -5,12 +5,14 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import select
+import socket
 import sys
 import webbrowser
 
 from local_chat import (
-    APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyTruncated, chat_messages, stream_reply,
-    suggested_language,
+    APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated, chat_messages,
+    letter_count_reply, stream_reply, suggested_language,
 )
 
 
@@ -32,6 +34,17 @@ class ChatHandler(BaseHTTPRequestHandler):
 
     def local_host(self):
         return f"127.0.0.1:{self.server.server_port}"
+
+    def client_gone(self):
+        """Report whether the browser has closed its connection, without consuming any data."""
+        if not select.select([self.connection], [], [], 0)[0]:
+            return False
+        try:
+            return not self.connection.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            return False  # inconclusive
+        except OSError:  # includes ConnectionError
+            return True
 
     def begin_response(self, content_type, length=None):
         self.send_response(200)
@@ -56,7 +69,12 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_request(self):
-        """Return the messages to send and the language to suggest for a new prompt, or None."""
+        """Return (answer, messages, previous, suggestion).
+
+        answer is set when the request is answered without the model. Otherwise messages are
+        what to send; for a new prompt, previous is the last reply in the history and
+        suggestion is the language to offer, each possibly None.
+        """
         if self.headers.get_content_type() != "application/json":
             raise ValueError
         size = int(self.headers.get("Content-Length", "0"))
@@ -87,10 +105,15 @@ class ChatHandler(BaseHTTPRequestHandler):
             ):
                 raise ValueError
         prompt = prompt.strip()
+        previous = history[-1]["content"] if incomplete is None and history else None
+        if previous is not None:
+            answer = letter_count_reply(prompt, previous, language)
+            if answer is not None:
+                return answer, None, None, None
         messages = chat_messages(
             history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
         )
-        return messages, suggested_language(prompt, language) if incomplete is None else None
+        return None, messages, previous, suggested_language(prompt, language) if incomplete is None else None
 
     def do_POST(self):
         host = self.local_host()
@@ -107,16 +130,22 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                messages, suggestion = self.read_request()
+                answer, messages, previous, suggestion = self.read_request()
+                if answer is not None:
+                    event(text=answer)
+                    event(done=True)
+                    return
                 offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
-                with closing(stream_reply(self.args, messages)) as reply:
+                with closing(stream_reply(self.args, messages, cancelled=self.client_gone, previous=previous)) as reply:
                     for chunk in reply:
                         has_text = has_text or bool(chunk.strip())
                         event(text=chunk)
                 if not has_text:
                     raise ChatError(EMPTY_REPLY)
                 event(done=True, **offer)
+            except ReplyCancelled:
+                pass  # the browser stopped the reply, so there is nothing to tell it
             except ReplyTruncated:
                 if has_text:
                     event(done=True, truncated=True, **offer)
@@ -126,7 +155,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 event(error=str(error))
             except (KeyError, TypeError, ValueError):
                 event(error="The message could not be read or was too large. Try a shorter message.")
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
 
 

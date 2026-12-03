@@ -1,5 +1,7 @@
 """Stream conversation from a local Ollama model, replying in the selected language."""
 
+from contextlib import closing
+from difflib import SequenceMatcher
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import ipaddress
 import json
@@ -22,6 +24,13 @@ NO_TEXT_LIMIT = "The reply reached the token limit before producing text. Try ag
 # Outcomes of an attempt that ended without visible text and may be retried.
 REASONING_ONLY = "reasoning_only"
 CAP_NO_TEXT = "cap_no_text"
+# A reply that repeats the previous one is also retried.
+REPEAT = "repeat"
+REPEAT_RATIO = 0.90
+# Replies after a longer previous reply are not checked, which bounds how long text is held back.
+REPEAT_CHECK_LIMIT = 600
+VISIBLE_ANSWER_RULE = " Always put a visible answer after reasoning."
+NO_REPEAT_RULE = " Answer the latest message directly. Do not repeat your previous reply."
 # Friendly names for models the prompt mentions; other models appear by their Ollama tag.
 MODEL_NAMES = {"lfm2.5:8b": "Liquid AI's LFM 2.5 8B model"}
 # Reply languages the code can build prompts for; evaluate_chat.py can test any of them.
@@ -129,12 +138,44 @@ def detect_language(text):
     return best
 
 
+# "Count the letters" questions about the previous reply, answered without the model,
+# which miscounts. re.ASCII keeps \b and case matching to ASCII.
+_LETTER_COUNT = re.compile(
+    r"(?:count (?:the )?(?:total |number of )?letters|how many letters(?: are(?: there)?)?)\b(.*?)[.!?]*",
+    re.IGNORECASE | re.ASCII,
+)
+_PREVIOUS_REPLY = re.compile(
+    r"in (?:it|the whole thing|(?:your|the) (?:last |previous )?(?:answer|reply|response|essay))",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def letter_count_reply(prompt, previous, language="en"):
+    """Answer a request to count the letters of the previous reply, or return None for anything else."""
+    request = _LETTER_COUNT.fullmatch(prompt.strip())
+    if not request or not previous:
+        return None
+    target = request[1].strip()
+    if target and not _PREVIOUS_REPLY.fullmatch(target):
+        return None
+    count = sum(character.isalpha() for character in previous)
+    if language == "zh":
+        return f"共 {count} 个字母或汉字。"
+    if language == "es":
+        return f"{count} {'letra' if count == 1 else 'letras'}."
+    return f"{count} {'letter' if count == 1 else 'letters'}."
+
+
 class ChatError(Exception):
     """A request could not produce a complete reply."""
 
 
 class ReplyTruncated(ChatError):
     """Generation stopped at the reply limit."""
+
+
+class ReplyCancelled(Exception):
+    """The caller no longer wants the reply."""
 
 
 def message_cost(message):
@@ -415,13 +456,68 @@ def retry_budget(messages):
     return min(MAX_REPLY_TOKENS, CONTEXT_LENGTH - CONTEXT_RESERVE - prompt_estimate)
 
 
-def stream_reply(args, messages):
-    """Stream the answer, retrying at most once when an attempt ends without visible text."""
-    outcome = yield from _stream_attempt(args, messages, args.max_tokens)
+def normalize(text):
+    """Lowercase text and collapse its whitespace, for comparing replies."""
+    return " ".join(text.lower().split())
+
+
+def repeat_kind(reply, previous):
+    """Return "exact" or "near" when reply repeats the previous reply, otherwise None."""
+    reply, previous = normalize(reply), normalize(previous)
+    if reply == previous:
+        return "exact"
+    # autojunk would ignore common characters once the previous reply passes 200 characters.
+    if SequenceMatcher(None, reply, previous, autojunk=False).ratio() >= REPEAT_RATIO:
+        return "near"
+    return None
+
+
+def _unless_repeat(attempt, previous):
+    """Hold back an attempt's text while it could still repeat the previous reply.
+
+    Return REPEAT, without yielding anything, when the finished text is a repeat;
+    otherwise yield the text and return the attempt's own outcome.
+    """
+    length = len(normalize(previous))
+    held = []
+    with closing(attempt):
+        while True:
+            try:
+                held.append(next(attempt))
+            except StopIteration as finished:
+                outcome = finished.value
+                break
+            except ChatError:
+                # Show what arrived, as without the check; after a cut-off it can be continued.
+                yield from held
+                raise
+            # Past 11/9 of the previous length, the similarity ratio stays below 0.90.
+            if 9 * len(normalize("".join(held))) > 11 * length:
+                yield from held
+                return (yield from attempt)
+    if held and repeat_kind("".join(held), previous):
+        return REPEAT
+    yield from held
+    return outcome
+
+
+def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None):
+    """Stream the answer, retrying at most once when an attempt has no visible text or repeats.
+
+    cancelled, when given, is asked before each request and each line of a reply;
+    once it returns True the stream raises ReplyCancelled. previous is the assistant
+    reply a normal follow-up comes after; with it, a repeat of that reply is held back
+    and retried. on_retry is called with the reason when a retry starts.
+    """
+    attempt = _stream_attempt(args, messages, args.max_tokens, cancelled)
+    if previous is not None and len(normalize(previous)) <= REPEAT_CHECK_LIMIT:
+        attempt = _unless_repeat(attempt, previous)
+    outcome = yield from attempt
     if outcome is None:
         return
     system, *conversation = messages
-    retry_system = {**system, "content": system["content"] + " Always put a visible answer after reasoning."}
+    rule = NO_REPEAT_RULE if outcome == REPEAT else VISIBLE_ANSWER_RULE
+    retry_system = {**system, "content": system["content"] + rule}
     retry_messages = [retry_system, *conversation]
     num_predict = args.max_tokens
     if outcome == CAP_NO_TEXT:
@@ -430,11 +526,18 @@ def stream_reply(args, messages):
             num_predict = retry_budget(retry_messages)
         if num_predict <= args.max_tokens:
             raise ReplyTruncated(NO_TEXT_LIMIT)
-    if (yield from _stream_attempt(args, retry_messages, num_predict)) == CAP_NO_TEXT:
+    if on_retry is not None:
+        on_retry(outcome)
+    if (yield from _stream_attempt(args, retry_messages, num_predict, cancelled)) == CAP_NO_TEXT:
         raise ReplyTruncated(NO_TEXT_LIMIT)
 
 
-def _stream_attempt(args, messages, num_predict):
+def _check_cancelled(cancelled):
+    if cancelled is not None and cancelled():
+        raise ReplyCancelled
+
+
+def _stream_attempt(args, messages, num_predict, cancelled=None):
     """Stream visible answer content and report how an attempt without any ended.
 
     Return REASONING_ONLY or CAP_NO_TEXT for those outcomes and None otherwise.
@@ -456,6 +559,7 @@ def _stream_attempt(args, messages, num_predict):
     where = ollama_location(endpoint)
     connection = ollama_connection(120, endpoint)
     try:
+        _check_cancelled(cancelled)
         connection.request("POST", "/api/chat", body=body, headers={"Content-Type": "application/json"})
         with connection.getresponse() as response:
             if response.status == 404:
@@ -465,6 +569,7 @@ def _stream_attempt(args, messages, num_predict):
             has_answer = has_reasoning = False
             leading = []  # whitespace held until visible text follows it
             for line in response:
+                _check_cancelled(cancelled)
                 if not line.strip():
                     continue
                 event = json.loads(line)
@@ -568,15 +673,26 @@ def chat(args):
                 prompt, partial, turn_language = pending
             if not prompt:
                 continue
+            if partial is None:
+                last = pending[1] if pending else history[-1]["content"] if history else None
+                counted = letter_count_reply(prompt, last, language)
+                if counted is not None:
+                    print(f"Bot> {counted}")
+                    if pending:  # keep the counted cut-off text in the conversation
+                        history = [*history, {"role": "user", "content": pending[0]}, {"role": "assistant", "content": pending[1]}]
+                    history = [*history, {"role": "user", "content": prompt}, {"role": "assistant", "content": counted}]
+                    pending = None
+                    continue
 
         chunks = []
+        previous = history[-1]["content"] if history and partial is None else None
         try:
             if not prompt:
                 raise ChatError("Enter a nonempty prompt.")
             messages = chat_messages(
                 history, prompt, args.max_tokens, partial, model=args.model, language=turn_language,
             )
-            for chunk in stream_reply(args, messages):
+            for chunk in stream_reply(args, messages, previous=previous):
                 if not chunks and not one_shot:
                     print("Bot> ", end="")
                 print(chunk, end="", flush=True)

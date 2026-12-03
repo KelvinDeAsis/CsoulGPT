@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import evaluate_chat
 from evaluate_chat import CASES, CHECKS, run_cases, sentence_count, summary_lines
 from evaluate_chat import DRIFT_SCENARIOS, STRUCTURAL_CHECKS, drift_lines, reply_language, run_drift
-from local_chat import EMPTY_REPLY, ChatError
+from evaluate_chat import REPEAT_CHATS, repeat_lines, run_repeats
+from local_chat import CAP_NO_TEXT, EMPTY_REPLY, REASONING_ONLY, REPEAT, ChatError, ReplyTruncated, conversation
 from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_reminder, system_prompt
 
 
@@ -24,7 +25,7 @@ class FakeStream:
         self.replies = replies
         self.calls = 0
 
-    def __call__(self, args, messages):
+    def __call__(self, args, messages, previous=None):
         self.calls += 1
         reply = self.replies[messages[-1]["content"]]
         if isinstance(reply, Exception):
@@ -359,7 +360,7 @@ def run_main(argv, stream):
 
 
 def always(text):
-    return lambda args, messages: [text]
+    return lambda args, messages, **_: [text]
 
 
 class DetectorTests(unittest.TestCase):
@@ -404,10 +405,21 @@ class LanguageGateTests(unittest.TestCase):
         self.assertIn(f"1 of {turns} replies off-language", output)
         self.assertIn("13 correct a hobby, turn 1 [en]", output)
 
+    def test_follow_up_cases_pass_the_previous_reply(self):
+        seen = []
+
+        def stream(args, messages, previous=None):
+            seen.append(previous)
+            return [f"Reply {len(seen)}"]
+
+        args = SimpleNamespace(model="test-model", max_tokens=512, temperature=0)
+        run_cases(args, stream, cases=[("a", ["one", "two"], "c"), ("b", ["three"], "c")], emit=lambda line: None)
+        self.assertEqual(seen, [None, "Reply 1", None])
+
     def test_non_english_run_requests_the_language_and_keeps_only_structural_checks(self):
         sent = []
 
-        def stream(args, messages):
+        def stream(args, messages, **_):
             sent.append(messages)
             return ["Riley."]
 
@@ -463,7 +475,7 @@ class DriftTests(unittest.TestCase):
         self.assertNotIn("Off-language:", output)
 
     def test_generation_failure_fails(self):
-        def stream(args, messages):
+        def stream(args, messages, **_):
             raise ChatError("down")
 
         self.assertEqual(run_main(["--drift", "1"], stream)[0], 1)
@@ -471,8 +483,10 @@ class DriftTests(unittest.TestCase):
     def test_uses_app_defaults(self):
         calls = []
 
-        def stream(args, messages):
+        def stream(args, messages, previous=None):
             calls.append((args, messages))
+            history = conversation(messages)[:-1]
+            self.assertEqual(previous, history[-1]["content"] if history else None)
             return [ENGLISH]
 
         self.assertEqual(run_main(["--drift", "3"], stream)[0], 0)
@@ -492,7 +506,7 @@ class DriftTests(unittest.TestCase):
             "8.",
         ])
         args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
-        results = run_drift(args, lambda args, messages: [next(replies, "8.")], "es", 6, emit=lambda line: None)
+        results = run_drift(args, lambda args, messages, **_: [next(replies, "8.")], "es", 6, emit=lambda line: None)
         self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0])
         lines = drift_lines(results)
         self.assertTrue(lines[1].endswith("quotes example"))
@@ -516,6 +530,134 @@ class DriftTests(unittest.TestCase):
                 self.assertEqual(len(scenarios), 6)
                 self.assertIn(reply_language(scenarios["native prompt"][1]), (code, None))
                 self.assertNotEqual(reply_language(scenarios["foreign history"][0][1]["content"]), code)
+
+
+TURNS = sum(len(prompts) for _, prompts in REPEAT_CHATS)
+FOLLOW_UPS = TURNS - len(REPEAT_CHATS)
+
+
+class RepeatRunnerTests(unittest.TestCase):
+    args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
+
+    def run_with(self, stream, runs=1, **options):
+        results = run_repeats(self.args, stream, runs, emit=lambda line: None, **options)
+        return {result.name: result for result in results}
+
+    def test_counts_repeats_retries_and_waits(self):
+        replies = {
+            "Hey, how's it going?": "Doing well, thanks for asking.",
+            "Not bad. Just got home from work.": "doing well,  thanks for asking.",  # exact once normalized
+            "Yeah, long day.": "Doing well, thanks for asking!",  # near
+            "I think I'll cook pasta tonight.": "Pasta sounds like a good plan.",
+        }
+        ticks = iter(range(1000))
+        unique = iter(range(1, 1000))
+
+        def stream(args, messages, previous=None, on_retry=None):
+            prompt = messages[-1]["content"]
+            if prompt == "Yeah, long day.":
+                on_retry(REPEAT)
+            if prompt == "Hey, how's it going?":
+                on_retry(REASONING_ONLY)
+            yield "\n"
+            yield replies.get(prompt) or "abcdefghij"[next(unique) % 10] * 20
+
+        results = self.run_with(stream, runs=2, clock=lambda: next(ticks))
+        talk = results["small talk"]
+        self.assertEqual((talk.comparisons, talk.exact, talk.near, talk.failures), (6, 2, 2, 0))
+        self.assertEqual(dict(talk.retries), {REPEAT: 2, REASONING_ONLY: 2})
+        self.assertEqual(talk.waits, [1] * 6)
+        self.assertEqual(sum(result.comparisons for result in results.values()), 2 * FOLLOW_UPS)
+        lines = repeat_lines(list(results.values()))
+        self.assertEqual(sum(line.startswith("total") for line in lines), 1)
+        self.assertIn("Repeated replies:", lines)
+        self.assertIn("- small talk, run 1, turn 2 [exact]: doing well, thanks for asking.", lines)
+
+    def test_replies_feed_the_next_turn(self):
+        sent = []
+
+        def stream(args, messages, previous=None, on_retry=None):
+            sent.append((messages, previous))
+            return [f"Answer {len(sent)}"]
+
+        self.run_with(stream)
+        messages, previous = sent[1]
+        self.assertEqual(previous, "Answer 1")
+        self.assertEqual([item["content"] for item in conversation(messages)], [
+            REPEAT_CHATS[0][1][0], "Answer 1", REPEAT_CHATS[0][1][1],
+        ])
+        self.assertIsNone(sent[len(REPEAT_CHATS[0][1])][1])  # a new chat starts over
+
+    def test_without_the_retry_no_previous_reply_is_passed(self):
+        seen = []
+
+        def stream(args, messages, previous=None, on_retry=None):
+            seen.append(previous)
+            return ["Same."]
+
+        results = self.run_with(stream, retry_repeats=False)
+        self.assertEqual(seen, [None] * TURNS)
+        self.assertEqual(sum(result.exact for result in results.values()), FOLLOW_UPS)
+
+    def test_a_failed_turn_ends_that_chat_run(self):
+        calls = []
+
+        def stream(args, messages, previous=None, on_retry=None):
+            prompt = messages[-1]["content"]
+            calls.append(prompt)
+            if prompt == "Cool.":
+                raise ChatError("down")
+            if prompt == "Another one.":
+                on_retry(CAP_NO_TEXT)
+                raise ReplyTruncated("limit")
+            if prompt == "What's a good name for a cat?":
+                return ["  "]
+            return [f"Reply {len(calls)}"]
+
+        results = self.run_with(stream, runs=2)
+        for name in ("short acknowledgements", "asks for more", "same message twice"):
+            self.assertEqual((results[name].failures, results[name].comparisons), (2, 0), name)
+        self.assertEqual(results["asks for more"].retries[CAP_NO_TEXT], 2)
+        self.assertNotIn("Ok.", calls)
+        self.assertNotIn("And another.", calls)
+        row = next(line for line in repeat_lines(list(results.values())) if line.startswith("same message twice"))
+        self.assertTrue(row.endswith("-       -"))
+
+    def test_main_uses_app_defaults_and_fails_only_on_generation_failures(self):
+        calls = []
+
+        def stream(args, messages, previous=None, on_retry=None):
+            calls.append((args, previous))
+            return ["Same."]
+
+        code, output = run_main(["--repeats", "2"], stream)
+        self.assertEqual(code, 0)  # repeats alone do not fail
+        self.assertEqual(len(calls), 2 * TURNS)
+        for args, _ in calls:
+            self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, DEFAULT_MAX_TOKENS, True))
+        self.assertIn("Repeat retry: on", output)
+        self.assertIn("Repeated replies:", output)
+
+        calls.clear()
+        code, output = run_main(["--repeats", "1", "--no-repeat-retry"], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual({previous for _, previous in calls}, {None})
+        self.assertIn("Repeat retry: off", output)
+
+        def failing(args, messages, **_):
+            raise ChatError("down")
+
+        self.assertEqual(run_main(["--repeats", "1"], failing)[0], 1)
+
+    def test_invalid_options(self):
+        for argv in (
+            ["--repeats", "0"], ["--repeats", "1", "--drift", "1"], ["--repeats", "1", "--language", "en"],
+            ["--repeats", "1", "--language", "es"], ["--no-repeat-retry"],
+        ):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as caught:
+                    run_main(argv, always("unused"))
+                self.assertEqual(caught.exception.code, 2)
 
 
 if __name__ == "__main__":
