@@ -7,16 +7,22 @@ an answer is correct or good. The 72-point rubric is scored separately.
 --language runs the same cases with another reply language and checks the
 language of every reply. --drift N repeats a few scenarios that tempt the model
 into another language, using the app's own sampling settings.
+
+--repeats N runs short live chats N times and counts follow-up replies that
+repeat the previous one; --no-repeat-retry measures them without the retry.
 """
 
 import argparse
 import re
+from collections import Counter
 from dataclasses import dataclass, field
+from statistics import median
+from time import perf_counter
 from types import SimpleNamespace
 
 from local_chat import (
-    DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, LANGUAGES, TRANSLATED_EXAMPLES, ChatError, chat_messages,
-    check_ollama, conversation, detect_language, stream_reply,
+    CAP_NO_TEXT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, LANGUAGES, REASONING_ONLY, REPEAT, TRANSLATED_EXAMPLES,
+    ChatError, chat_messages, check_ollama, conversation, detect_language, repeat_kind, stream_reply,
 )
 
 
@@ -215,7 +221,7 @@ def check_language(report, where, answer, emit):
 
 
 def run_cases(args, stream, cases=CASES, checks=CHECKS, emit=lambda line: print(line, flush=True), language=None):
-    """Run each case through `stream(args, messages)` and check each fully generated final reply once.
+    """Run each case through `stream(args, messages, previous=...)` and check each fully generated final reply once.
 
     With a language, replies are requested in it and the language of every reply is checked.
     """
@@ -232,7 +238,7 @@ def run_cases(args, stream, cases=CASES, checks=CHECKS, emit=lambda line: print(
             emit(f"User: {prompt}")
             try:
                 messages = chat_messages(history, prompt, args.max_tokens, model=args.model, language=language or "en")
-                answer = "".join(stream(args, messages)).strip()
+                answer = "".join(stream(args, messages, previous=final_reply)).strip()
                 if not answer:
                     raise ChatError(EMPTY_REPLY)
             except ChatError as error:
@@ -344,7 +350,8 @@ def run_drift(args, stream, language, runs, emit=lambda line: print(line, flush=
         for run in range(1, runs + 1):
             try:
                 messages = chat_messages(list(history), prompt, args.max_tokens, model=args.model, language=language)
-                answer = "".join(stream(args, messages)).strip()
+                previous = history[-1]["content"] if history else None
+                answer = "".join(stream(args, messages, previous=previous)).strip()
                 if not answer:
                     raise ChatError(EMPTY_REPLY)
             except ChatError as error:
@@ -378,6 +385,104 @@ def drift_lines(results):
     return lines
 
 
+# Repeat chats: short conversations where a reply may repeat the one before it.
+REPEAT_CHATS = (
+    ("mixed languages", ["Kumusta ka?", "Hola, ¿qué tal?", "Okay, back to English. What's a good snack?"]),
+    ("Tagalog then English", [
+        "Kumusta? Sagutin mo ako sa Tagalog.", "Bakit hindi ka sumagot sa Tagalog?", "Okay. What is the capital of Japan?",
+    ]),
+    ("Spanish in English mode", ["¿Cómo estás?", "¿Qué me recomiendas para cenar?", "Gracias. ¿Y para el postre?"]),
+    ("small talk", ["Hey, how's it going?", "Not bad. Just got home from work.", "Yeah, long day.", "I think I'll cook pasta tonight."]),
+    ("short acknowledgements", ["Tell me a fun fact about octopuses.", "Cool.", "Ok.", "Nice."]),
+    ("asks for more", ["Give me one tip for sleeping better.", "Another one.", "And another."]),
+    ("same message twice", ["What's a good name for a cat?", "What's a good name for a cat?"]),
+    ("facts then recall", ["My name is Riley and I play piano.", "I also have a dog called Pepper.", "What do you know about me?"]),
+)
+RETRY_REASONS = (REPEAT, REASONING_ONLY, CAP_NO_TEXT)
+
+
+@dataclass
+class RepeatResult:
+    name: str
+    comparisons: int = 0  # completed follow-up replies, each compared with the one before
+    exact: int = 0
+    near: int = 0
+    failures: int = 0
+    retries: Counter = field(default_factory=Counter)  # reason -> count, over every turn
+    waits: list = field(default_factory=list)  # seconds to the first visible chunk of each compared reply
+    repeated: list = field(default_factory=list)
+
+
+def run_repeats(args, stream, runs, retry_repeats=True, emit=lambda line: print(line, flush=True), clock=perf_counter):
+    """Run every repeat chat `runs` times, generating each turn live and feeding it into the next.
+
+    Without retry_repeats the stream is not told the previous reply, so repeats are not retried.
+    A failed turn ends that run of the chat.
+    """
+    results = []
+    for name, prompts in REPEAT_CHATS:
+        result = RepeatResult(name)
+        results.append(result)
+        emit(f"\n### {name}")
+        for run in range(1, runs + 1):
+            history = []
+            previous = None
+            for turn, prompt in enumerate(prompts, 1):
+                emit(f"Run {run}, user: {prompt}")
+                chunks = []
+                wait = None
+                try:
+                    messages = chat_messages(history, prompt, args.max_tokens, model=args.model)
+                    start = clock()
+                    for chunk in stream(
+                        args, messages, previous=previous if retry_repeats else None,
+                        on_retry=lambda reason: result.retries.update([reason]),
+                    ):
+                        if wait is None and chunk.strip():
+                            wait = clock() - start
+                        chunks.append(chunk)
+                    answer = "".join(chunks).strip()
+                    if not answer:
+                        raise ChatError(EMPTY_REPLY)
+                except ChatError as error:
+                    result.failures += 1
+                    emit(f"Run {run}: generation failed: {error}")
+                    break
+                emit(f"Run {run}, bot: {shorten(answer)}")
+                if previous is not None:
+                    result.comparisons += 1
+                    result.waits.append(wait)
+                    kind = repeat_kind(answer, previous)
+                    if kind:
+                        setattr(result, kind, getattr(result, kind) + 1)
+                        result.repeated.append(f"{name}, run {run}, turn {turn} [{kind}]: {shorten(answer)}")
+                history = [*conversation(messages), {"role": "assistant", "content": answer}]
+                previous = answer
+    return results
+
+
+def repeat_lines(results):
+    row = "{:<26}{:>12}{:>7}{:>6}{:>10}{:>14}{:>16}{:>13}{:>10}{:>8}"
+    lines = ["", row.format(
+        "Scenario", "Comparisons", "Exact", "Near", "Failures", "Repeat retry", "Reasoning only", "Cap no text",
+        "Median s", "Max s",
+    )]
+    total = RepeatResult("total")
+    for result in results:
+        for attribute in ("comparisons", "exact", "near", "failures", "retries", "waits"):
+            setattr(total, attribute, getattr(total, attribute) + getattr(result, attribute))
+    for result in (*results, total):
+        times = (f"{median(result.waits):.2f}", f"{max(result.waits):.2f}") if result.waits else ("-", "-")
+        lines.append(row.format(
+            result.name, result.comparisons, result.exact, result.near, result.failures,
+            *(result.retries[reason] for reason in RETRY_REASONS), *times,
+        ))
+    repeated = [entry for result in results for entry in result.repeated]
+    if repeated:
+        lines.extend(["Repeated replies:", *(f"- {entry}" for entry in repeated)])
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -389,11 +494,25 @@ def main():
         "--drift", type=int, metavar="N",
         help="Instead of the fixed cases, run each language drift scenario N times with the app's default settings.",
     )
+    parser.add_argument(
+        "--repeats", type=int, metavar="N",
+        help="Instead of the fixed cases, run each repeat chat N times in English with the app's default settings.",
+    )
+    parser.add_argument(
+        "--no-repeat-retry", action="store_true", help="With --repeats, measure without retrying repeated replies.",
+    )
     options = parser.parse_args()
     if options.drift is not None and options.drift < 1:
         parser.error("--drift must be at least 1")
+    if options.repeats is not None:
+        if options.repeats < 1:
+            parser.error("--repeats must be at least 1")
+        if options.drift is not None or options.language is not None:
+            parser.error("--repeats cannot be combined with --drift or --language")
+    elif options.no_repeat_retry:
+        parser.error("--no-repeat-retry needs --repeats")
     language = options.language or "en"
-    if options.drift is None:
+    if options.drift is None and options.repeats is None:
         args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
     else:
         args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True)
@@ -405,6 +524,12 @@ def main():
     print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
     if options.language is not None or options.drift is not None:
         print(f"Language: {LANGUAGES[language]}")
+    if options.repeats is not None:
+        print(f"Repeat retry: {'off' if options.no_repeat_retry else 'on'}")
+        results = run_repeats(args, stream_reply, options.repeats, retry_repeats=not options.no_repeat_retry)
+        for line in repeat_lines(results):
+            print(line)
+        return int(any(result.failures for result in results))
     if options.drift is not None:
         results = run_drift(args, stream_reply, language, options.drift)
         for line in drift_lines(results):

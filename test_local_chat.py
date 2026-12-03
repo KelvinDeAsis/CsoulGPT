@@ -18,6 +18,7 @@ from local_chat import (
 )
 from local_chat import APPROVED_LANGUAGES, LANGUAGES, NATIVE_REMINDERS, language_reminder, system_prompt
 from local_chat import detect_language, has_tagalog_words, letter_count_reply, needs_reminder, suggested_language
+from local_chat import CAP_NO_TEXT, REASONING_ONLY, REPEAT, REPEAT_CHECK_LIMIT, normalize, repeat_kind
 
 
 def arguments(prompt=None):
@@ -165,7 +166,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
     def test_successful_history_reset_and_recovery_after_partial_reply(self):
         sent = []
 
-        def reply(args, messages):
+        def reply(args, messages, **_):
             sent.append(messages)
             if messages[-1]["content"] == "Fail":
                 yield "Partial"
@@ -184,7 +185,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
     def test_continuation_can_retry_and_saves_one_completed_exchange(self):
         sent = []
 
-        def reply(args, messages):
+        def reply(args, messages, **_):
             sent.append(messages)
             if len(sent) in (1, 3):
                 yield "Part one" if len(sent) == 1 else "Part two"
@@ -322,7 +323,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
     def test_continuing_a_non_english_partial_sends_one_reminder_and_saves_clean_history(self):
         sent = []
 
-        def reply(args, messages):
+        def reply(args, messages, **_):
             sent.append(messages)
             if len(sent) == 1:
                 yield "Era uma vez um café"
@@ -347,7 +348,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
     def test_saved_history_leaves_out_the_language_reminder(self):
         sent = []
 
-        def reply(args, messages):
+        def reply(args, messages, **_):
             sent.append(messages)
             yield "Reply"
 
@@ -1090,6 +1091,237 @@ class LetterCountTests(IsolatedEnvironmentTests):
         stream.assert_called_once()
 
 
+class RepeatRuleTests(unittest.TestCase):
+    def test_exact_after_normalizing_case_and_whitespace(self):
+        self.assertEqual(normalize("  Hello\n\tTHERE  "), "hello there")
+        self.assertEqual(repeat_kind("Hello  there.\n", "hello there."), "exact")
+
+    def test_ratio_boundary(self):
+        previous = "abcdefghij"
+        self.assertEqual(repeat_kind("abcdefghiX", previous), "near")  # 18/20 = 0.90
+        self.assertEqual(repeat_kind("abcdefghijkl", previous), "near")  # 20/22
+        self.assertIsNone(repeat_kind("abcdefghXY", previous))  # 16/20 = 0.80
+        self.assertIsNone(repeat_kind("abcdefghijklm", previous))  # 20/23 = 0.87
+
+    def test_small_changes_to_a_reply(self):
+        previous = "I'm doing well, thank you for asking. How can I help you today?"
+        self.assertEqual(repeat_kind(f"Hello! {previous}", previous), "near")
+        swapped = "I'm doing well, thank you for asking. How can I help today you?"
+        self.assertEqual(repeat_kind(swapped, previous), "near")
+        self.assertIsNone(repeat_kind("Pasta is a comforting dinner after a long day.", previous))
+
+    def test_a_shorter_prefix_is_not_a_repeat(self):
+        previous = "Sleep at the same time every night. Keep the room dark and cool."
+        self.assertIsNone(repeat_kind("Sleep at the same time every night.", previous))
+
+    def test_chinese_text(self):
+        previous = "我很好，谢谢你的关心。今天过得怎么样？"
+        self.assertEqual(repeat_kind(previous, previous), "exact")
+        self.assertEqual(repeat_kind("我很好，谢谢你的关心。今天过得怎么样呀？", previous), "near")
+        self.assertIsNone(repeat_kind("东京是日本的首都。", previous))
+
+
+PREVIOUS = "I'm doing well, thank you for asking."
+
+
+class RepeatRetryTests(IsolatedEnvironmentTests):
+    post_events = BrowserServerTests.post_events
+
+    def collect(self, bodies, previous=PREVIOUS, messages=None, args=None):
+        """Return the chunks, whether the reply ended truncated, the sent bodies and the retry reasons."""
+        messages = messages or chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        chunks, reasons, truncated = [], [], False
+        with ollama_replies(*bodies) as (http, connections):
+            try:
+                for chunk in stream_reply(args or auto_arguments(), messages, previous=previous, on_retry=reasons.append):
+                    chunks.append(chunk)
+            except ReplyTruncated:
+                truncated = True
+            used = connections[:http.call_count]
+            for connection in used:
+                connection.close.assert_called_once_with()
+        return chunks, truncated, [sent_body(connection) for connection in used], reasons
+
+    def test_a_repeat_is_discarded_and_retried_with_the_same_limit(self):
+        messages = chat_messages([], "Olá", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        for name, repeated in [("exact", chat_stream("I'm doing well, ", "thank you for asking.")),
+                               ("near", chat_stream("Hi! " + PREVIOUS))]:
+            with self.subTest(name=name):
+                chunks, truncated, sent, reasons = self.collect(
+                    [repeated, chat_stream("Something ", "new.")], messages=messages,
+                )
+                self.assertEqual((chunks, truncated, reasons), (["Something ", "new."], False, [REPEAT]))
+                first, retry = sent
+                self.assertEqual(retry["options"], first["options"])
+                self.assertEqual(
+                    retry["messages"][0]["content"],
+                    messages[0]["content"] + " Answer the latest message directly. Do not repeat your previous reply.",
+                )
+                self.assertEqual(retry["messages"][1:], messages[1:])
+                self.assertEqual(retry["messages"][-2], LANGUAGE_REMINDER)
+
+    def test_the_retry_is_not_checked_again(self):
+        chunks, _, sent, reasons = self.collect([chat_stream(PREVIOUS), chat_stream(PREVIOUS)])
+        self.assertEqual((chunks, len(sent), reasons), ([PREVIOUS], 2, [REPEAT]))
+
+    def test_at_most_one_retry_in_any_order(self):
+        repeated = chat_stream(PREVIOUS)
+        for name, bodies, expected, truncated, reasons in [
+            ("repeat then reasoning", [repeated, reasoning_only()], [], False, [REPEAT]),
+            ("repeat then cap", [repeated, cap_no_text()], [], True, [REPEAT]),
+            ("reasoning then repeat", [reasoning_only(), repeated], [PREVIOUS], False, [REASONING_ONLY]),
+            ("cap then repeat", [cap_no_text(), repeated], [PREVIOUS], False, [CAP_NO_TEXT]),
+            ("reasoning then cap", [reasoning_only(), cap_no_text()], [], True, [REASONING_ONLY]),
+        ]:
+            with self.subTest(name=name):
+                chunks, cut, sent, seen = self.collect([*bodies, chat_stream("Third")])
+                self.assertEqual((chunks, cut, len(sent), seen), (expected, truncated, 2, reasons))
+
+    def test_no_retry_reason_when_no_retry_starts(self):
+        args = SimpleNamespace(**{**vars(auto_arguments()), "auto_max_tokens": False})
+        chunks, truncated, sent, reasons = self.collect([cap_no_text()], args=args)
+        self.assertEqual((chunks, truncated, len(sent), reasons), ([], True, 1, []))
+
+    def test_text_is_released_once_a_repeat_is_impossible(self):
+        pieces = ["a" * 4, "b" * 4, "c" * 5, "d", "e"]  # previous is 10 long; 13 > 11 * 10 / 9
+        response = reply(chat_stream(*pieces))
+        total = len(response.getvalue())
+        with patched_connections() as (http, _):
+            http.return_value.getresponse.return_value = response
+            stream = stream_reply(arguments(), chat_messages([], "Hi", 256, model=DEFAULT_MODEL), previous="x" * 10)
+            self.assertEqual(next(stream), pieces[0])
+            consumed = response.tell()
+            self.assertLess(consumed, total)  # the done event has not been read
+            self.assertEqual([next(stream), next(stream)], pieces[1:3])
+            self.assertEqual(response.tell(), consumed)  # released from the buffer
+            self.assertEqual(next(stream), "d")
+            self.assertLess(response.tell(), total)
+            self.assertEqual(list(stream), ["e"])
+
+    def test_extra_whitespace_does_not_release_a_repeat(self):
+        padded = ["I'm  doing", " " * 40, "\n\nwell, thank you ", "for asking.", "\n" * 20]
+        chunks, _, sent, _ = self.collect([chat_stream(*padded), chat_stream("New.")])
+        self.assertEqual((chunks, len(sent)), (["New."], 2))
+
+    def test_a_held_reply_that_is_not_a_repeat_is_yielded_unchanged(self):
+        chunks, _, sent, reasons = self.collect([chat_stream("\n", "Sure", " thing.")])
+        self.assertEqual((chunks, len(sent), reasons), (["\nSure", " thing."], 1, []))
+
+    def test_truncation_while_held_keeps_the_partial_reply(self):
+        for name, piece in [("short", "I'm doing"), ("repeat so far", PREVIOUS)]:
+            with self.subTest(name=name):
+                chunks, truncated, sent, _ = self.collect([chat_stream(piece, reason="length")])
+                self.assertEqual((chunks, truncated, len(sent)), ([piece], True, 1))
+
+    def test_a_failure_while_held_drops_the_buffer(self):
+        body = json.dumps({"message": {"content": "I'm doing"}}).encode() + b"\n"
+        chunks = []
+        with ollama_replies(body) as (_, (connection,)):
+            with self.assertRaisesRegex(ChatError, "before finishing"):
+                chunks.extend(stream_reply(arguments(), [], previous=PREVIOUS))
+        self.assertEqual(chunks, [])
+        connection.close.assert_called_once_with()
+
+    def test_cancelling_covers_the_held_attempt_and_the_repeat_retry(self):
+        # Each attempt asks before its request, then before its content and done lines.
+        for name, answers, requests in [
+            ("while held", [False, False, True], 1),
+            ("before the retry", [False, False, False, True], 1),
+            ("during the retry", [False, False, False, False, True], 2),
+        ]:
+            chunks = []
+            with self.subTest(name=name), ollama_replies(chat_stream(PREVIOUS), chat_stream("New.")) as (_, connections):
+                with self.assertRaises(ReplyCancelled):
+                    chunks.extend(stream_reply(
+                        arguments(), chat_messages([], "Hi", 256, model=DEFAULT_MODEL),
+                        cancelled=Mock(side_effect=answers), previous=PREVIOUS,
+                    ))
+                self.assertEqual(chunks, [])
+                self.assertEqual(sum(connection.request.call_count for connection in connections), requests)
+                connections[0].close.assert_called_once_with()
+
+    def test_closing_during_release_closes_ollama(self):
+        response = reply(chat_stream("a" * 50, "more"))
+        with patched_connections() as (http, _):
+            http.return_value.getresponse.return_value = response
+            stream = stream_reply(arguments(), chat_messages([], "Hi", 256, model=DEFAULT_MODEL), previous="short")
+            next(stream)
+            stream.close()
+            http.return_value.close.assert_called_once_with()
+            self.assertTrue(response.closed)
+
+    def test_a_long_previous_reply_is_not_checked(self):
+        for length, expected_requests in [(REPEAT_CHECK_LIMIT, 2), (REPEAT_CHECK_LIMIT + 1, 1)]:
+            previous = "y" * length
+            with self.subTest(length=length):
+                chunks, _, sent, _ = self.collect([chat_stream(previous), chat_stream("New.")], previous=previous)
+                self.assertEqual(len(sent), expected_requests)
+                self.assertEqual(chunks, ["New."] if expected_requests == 2 else [previous])
+        # An unchecked reply streams without holding; the limit counts normalized text.
+        for previous, held in [("y" * 601, False), ("y" + " " * 700 + "z", True)]:
+            response = reply(chat_stream("y", "q"))
+            first_line = response.getvalue().index(b"\n") + 1
+            response.close = Mock()  # keep the position readable after a finished attempt
+            with self.subTest(held=held), patched_connections() as (http, _):
+                http.return_value.getresponse.return_value = response
+                stream = stream_reply(arguments(), chat_messages([], "Hi", 256, model=DEFAULT_MODEL), previous=previous)
+                next(stream)
+                self.assertEqual(response.tell() > first_line, held)
+                stream.close()
+
+    def test_without_a_previous_reply_nothing_is_checked(self):
+        chunks, _, sent, _ = self.collect([chat_stream(PREVIOUS)], previous=None)
+        self.assertEqual((chunks, len(sent)), ([PREVIOUS], 1))
+
+    HISTORY = [
+        {"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Older reply."},
+        {"role": "user", "content": "How are you?"}, {"role": "assistant", "content": PREVIOUS},
+    ]
+
+    def test_browser_checks_follow_ups_but_not_continue(self):
+        for name, extra, text, requests in [
+            ("follow-up", {"history": self.HISTORY}, "New.", 2),
+            ("continue", {"history": self.HISTORY, "partial": "Part one"}, PREVIOUS, 1),
+            ("first message", {"history": []}, PREVIOUS, 1),
+        ]:
+            with self.subTest(name=name), ollama_replies(chat_stream(PREVIOUS), chat_stream("New.")) as (http, _):
+                events = self.post_events({"prompt": "Thanks", **extra})
+                self.assertEqual(events, [{"text": text}, {"done": True}])
+                self.assertEqual(http.call_count, requests)
+
+    def test_interactive_chat_checks_follow_ups_but_not_continue(self):
+        bodies = [
+            chat_stream(PREVIOUS),
+            chat_stream(PREVIOUS), chat_stream("New.", reason="length"),
+            chat_stream(PREVIOUS),
+        ]
+        inputs = ["How are you?", "Thanks", "/continue", "/exit"]
+        output = io.StringIO()
+        with ollama_replies(*bodies) as (http, _), patch("builtins.input", side_effect=inputs):
+            with redirect_stdout(output):
+                self.assertEqual(chat(arguments()), 0)
+            self.assertEqual(http.call_count, len(bodies))
+        # Shown for the first message and again by Continue, never for the discarded attempt.
+        self.assertEqual(output.getvalue().count(PREVIOUS), 2)
+
+    def test_interactive_chat_passes_the_last_reply_in_history(self):
+        seen = []
+        replies = iter(["First", None, "Done", "Last"])
+
+        def stream(args, messages, previous=None):
+            seen.append(previous)
+            text = next(replies)
+            yield text or "Part"
+            if text is None:
+                raise ReplyTruncated()
+
+        inputs = ["One", "Two", "/continue", "Three", "/exit"]
+        with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=stream):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(chat(arguments()), 0)
+        self.assertEqual(seen, [None, "First", None, "Part\nDone"])
+
+
 class ClientGoneTests(unittest.TestCase):
     def setUp(self):
         from browser_chat import ChatHandler
@@ -1293,7 +1525,7 @@ class ReplyLanguageTests(IsolatedEnvironmentTests):
         sent = []
         replies = iter(replies)
 
-        def reply(args, messages):
+        def reply(args, messages, **_):
             sent.append(messages)
             text = next(replies, "Reply")
             yield text or "Part"
@@ -1462,7 +1694,7 @@ class SuggestionTests(IsolatedEnvironmentTests):
         """Run chat(); each reply is text, None for a cut-off one, or an exception."""
         replies = iter(replies)
 
-        def stream(*_):
+        def stream(*_, **__):
             text = next(replies, "Reply")
             if isinstance(text, BaseException):
                 raise text
@@ -1537,7 +1769,7 @@ class BrowserLanguageTests(IsolatedEnvironmentTests):
             self.assertIn("error", events[0])
             stream.assert_not_called()
             run_cases(
-                arguments(), lambda args, messages: sent.append(messages) or ["Hola."],
+                arguments(), lambda args, messages, **_: sent.append(messages) or ["Hola."],
                 cases=[("greeting", ["Hi"], "c")], emit=lambda line: None, language="es",
             )
         self.assertEqual(sent[0][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
