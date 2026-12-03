@@ -466,7 +466,8 @@ def repeat_kind(reply, previous):
     reply, previous = normalize(reply), normalize(previous)
     if reply == previous:
         return "exact"
-    if SequenceMatcher(None, reply, previous).ratio() >= REPEAT_RATIO:
+    # autojunk would ignore common characters once the previous reply passes 200 characters.
+    if SequenceMatcher(None, reply, previous, autojunk=False).ratio() >= REPEAT_RATIO:
         return "near"
     return None
 

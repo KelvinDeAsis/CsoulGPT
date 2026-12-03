@@ -1110,6 +1110,17 @@ class RepeatRuleTests(unittest.TestCase):
         self.assertEqual(repeat_kind(swapped, previous), "near")
         self.assertIsNone(repeat_kind("Pasta is a comforting dinner after a long day.", previous))
 
+    def test_a_long_reply_with_two_changed_words_is_a_near_repeat(self):
+        import random
+
+        words = "the cat sat on a warm mat while the dog ran past the old red barn and back again".split()
+        chooser = random.Random(1)  # a seed where difflib's default autojunk scores this pair 0.17
+        previous = " ".join(chooser.choice(words) for _ in range(110))
+        self.assertGreater(len(previous), 200)  # past the length where autojunk would skip common characters
+        changed = previous.split()
+        changed[20], changed[80] = "zebra", "violin"
+        self.assertEqual(repeat_kind(" ".join(changed), previous), "near")
+
     def test_a_shorter_prefix_is_not_a_repeat(self):
         previous = "Sleep at the same time every night. Keep the room dark and cool."
         self.assertIsNone(repeat_kind("Sleep at the same time every night.", previous))
