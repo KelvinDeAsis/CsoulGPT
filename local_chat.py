@@ -35,6 +35,16 @@ SYSTEM_PROMPT = (
     "Match the requested length and format. Keep earlier constraints and use the latest correction. "
     "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
 )
+# Sent just before the latest user message when the messages actually sent contain any
+# non-ASCII letter, so an English message with a name like "José" also triggers it, and
+# ASCII-only text in other languages relies on the system prompt. Small models drift into
+# the user's language (or keep the language of an earlier off-language reply) unless the
+# rule is restated there. It is conditional because an always-on reminder changed how the
+# model read ordinary English requests.
+LANGUAGE_REMINDER = {
+    "role": "system",
+    "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
+}
 CONTINUE_PROMPT = "Continue your last answer from where it was cut off. Do not repeat the part already shown."
 DEFAULT_ENDPOINT = ("http", "127.0.0.1", 11434)
 HOST_NAME = re.compile(r"[A-Za-z0-9_.-]+")
@@ -64,6 +74,11 @@ def system_prompt(model):
     return SYSTEM_PROMPT.format(model=MODEL_NAMES.get(model, f"the {model} model"))
 
 
+def has_non_english_letters(text):
+    """Report letters outside ASCII, such as accented Latin, CJK, or Cyrillic."""
+    return any(not character.isascii() and character.isalpha() for character in text)
+
+
 def chat_messages(history, prompt, max_tokens, partial=None, *, model):
     system = {"role": "system", "content": system_prompt(model)}
     latest = [{"role": "user", "content": prompt}]
@@ -74,16 +89,32 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model):
         ])
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
+    reminded = any(has_non_english_letters(message["content"]) for message in latest)
+    if reminded:
+        remaining -= message_cost(LANGUAGE_REMINDER)
     if remaining < 0:
         raise ChatError("That message is too long for the chat context. Shorten it and try again.")
     start = len(history)
     while start:
-        exchange_cost = message_cost(history[start - 2]) + message_cost(history[start - 1])
+        exchange = history[start - 2], history[start - 1]
+        exchange_cost = sum(message_cost(message) for message in exchange)
+        # The first kept exchange that needs the reminder must also make room for it.
+        triggers = not reminded and any(has_non_english_letters(message["content"]) for message in exchange)
+        if triggers:
+            exchange_cost += message_cost(LANGUAGE_REMINDER)
         if exchange_cost > remaining:
             break
         remaining -= exchange_cost
+        reminded = reminded or triggers
         start -= 2
+    if reminded:
+        latest.insert(-1, LANGUAGE_REMINDER)
     return [system, *history[start:], *latest]
+
+
+def conversation(messages):
+    """Return the user and assistant turns of a chat_messages() result, without system messages."""
+    return [message for message in messages if message["role"] != "system"]
 
 
 def ollama_endpoint(value=None):
@@ -405,8 +436,9 @@ def chat(args):
         print()
         if one_shot:
             return 0
+        turns = conversation(messages)
         if partial is not None:
-            messages = messages[:-2]
+            turns = turns[:-2]  # the cut-off part and the continue request
             answer = f"{partial}\n{answer}"
-        history = [*messages[1:], {"role": "assistant", "content": answer}]
+        history = [*turns, {"role": "assistant", "content": answer}]
         pending = None
