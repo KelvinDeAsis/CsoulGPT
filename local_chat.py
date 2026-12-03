@@ -137,6 +137,10 @@ class ReplyTruncated(ChatError):
     """Generation stopped at the reply limit."""
 
 
+class ReplyCancelled(Exception):
+    """The caller no longer wants the reply."""
+
+
 def message_cost(message):
     # Allow roughly three letters per token in English words. Keep a byte
     # estimate for other text and reserve room for the model's chat template.
@@ -415,9 +419,13 @@ def retry_budget(messages):
     return min(MAX_REPLY_TOKENS, CONTEXT_LENGTH - CONTEXT_RESERVE - prompt_estimate)
 
 
-def stream_reply(args, messages):
-    """Stream the answer, retrying at most once when an attempt ends without visible text."""
-    outcome = yield from _stream_attempt(args, messages, args.max_tokens)
+def stream_reply(args, messages, cancelled=None):
+    """Stream the answer, retrying at most once when an attempt ends without visible text.
+
+    cancelled, when given, is asked before each request and each line of a reply;
+    once it returns True the stream raises ReplyCancelled.
+    """
+    outcome = yield from _stream_attempt(args, messages, args.max_tokens, cancelled)
     if outcome is None:
         return
     system, *conversation = messages
@@ -430,11 +438,16 @@ def stream_reply(args, messages):
             num_predict = retry_budget(retry_messages)
         if num_predict <= args.max_tokens:
             raise ReplyTruncated(NO_TEXT_LIMIT)
-    if (yield from _stream_attempt(args, retry_messages, num_predict)) == CAP_NO_TEXT:
+    if (yield from _stream_attempt(args, retry_messages, num_predict, cancelled)) == CAP_NO_TEXT:
         raise ReplyTruncated(NO_TEXT_LIMIT)
 
 
-def _stream_attempt(args, messages, num_predict):
+def _check_cancelled(cancelled):
+    if cancelled is not None and cancelled():
+        raise ReplyCancelled
+
+
+def _stream_attempt(args, messages, num_predict, cancelled=None):
     """Stream visible answer content and report how an attempt without any ended.
 
     Return REASONING_ONLY or CAP_NO_TEXT for those outcomes and None otherwise.
@@ -456,6 +469,7 @@ def _stream_attempt(args, messages, num_predict):
     where = ollama_location(endpoint)
     connection = ollama_connection(120, endpoint)
     try:
+        _check_cancelled(cancelled)
         connection.request("POST", "/api/chat", body=body, headers={"Content-Type": "application/json"})
         with connection.getresponse() as response:
             if response.status == 404:
@@ -465,6 +479,7 @@ def _stream_attempt(args, messages, num_predict):
             has_answer = has_reasoning = False
             leading = []  # whitespace held until visible text follows it
             for line in response:
+                _check_cancelled(cancelled)
                 if not line.strip():
                     continue
                 event = json.loads(line)

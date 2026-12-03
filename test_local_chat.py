@@ -4,6 +4,7 @@ from http.server import ThreadingHTTPServer
 import io
 import json
 import os
+import socket
 import ssl
 import threading
 from types import SimpleNamespace
@@ -12,8 +13,8 @@ from unittest.mock import Mock, patch
 
 from local_chat import (
     ChatError, CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
-    LANGUAGE_REMINDER, MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyTruncated, chat, chat_messages, check_ollama, conversation,
-    message_cost, ollama_endpoint, retry_budget, stream_reply, supports_thinking,
+    LANGUAGE_REMINDER, MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyCancelled, ReplyTruncated, chat, chat_messages,
+    check_ollama, conversation, message_cost, ollama_endpoint, retry_budget, stream_reply, supports_thinking,
 )
 from local_chat import APPROVED_LANGUAGES, LANGUAGES, NATIVE_REMINDERS, language_reminder, system_prompt
 from local_chat import detect_language, has_tagalog_words, needs_reminder, suggested_language
@@ -754,7 +755,7 @@ class EndpointTests(IsolatedEnvironmentTests):
 
 
 class BrowserServerTests(IsolatedEnvironmentTests):
-    def post_events(self, payload, content_type="application/json", output=None):
+    def post_events(self, payload, content_type="application/json", output=None, gone=None):
         from browser_chat import ChatHandler
 
         body = json.dumps(payload).encode()
@@ -768,7 +769,9 @@ class BrowserServerTests(IsolatedEnvironmentTests):
         if output is None:
             output = io.BytesIO()
         client.sendall.side_effect = output.write
-        ChatHandler(client, ("127.0.0.1", 1234), SimpleNamespace(server_port=8000), args=arguments())
+        # The mock socket cannot be selected on; ClientGoneTests covers the real check.
+        with patch.object(ChatHandler, "client_gone", gone or Mock(return_value=False)):
+            ChatHandler(client, ("127.0.0.1", 1234), SimpleNamespace(server_port=8000), args=arguments())
         headers, events = output.getvalue().split(b"\r\n\r\n", 1)
         self.assertIn(b"200 OK", headers)
         return [json.loads(line) for line in events.splitlines()]
@@ -868,7 +871,7 @@ class BrowserServerTests(IsolatedEnvironmentTests):
         args = SimpleNamespace(**{**vars(arguments()), "no_browser": True})
         with patched_connections() as (http, https), patch("sys.stdout", io.StringIO()), \
                 patch("browser_chat.ThreadingHTTPServer", RecordingServer), \
-                patch("browser_chat.stream_reply", side_effect=lambda *_: (chunk for chunk in ["ok"])):
+                patch("browser_chat.stream_reply", side_effect=lambda *_, **__: (chunk for chunk in ["ok"])):
             thread = threading.Thread(target=browser_chat.serve, args=(args,), daemon=True)
             thread.start()
             try:
@@ -911,6 +914,109 @@ class BrowserServerTests(IsolatedEnvironmentTests):
                 thread.join(5)
         http.assert_not_called()
         https.assert_not_called()
+
+
+def thinking_stream(lines=4):
+    """An Ollama reply that is still reasoning, with no done event yet."""
+    return b'{"message":{"thinking":"hmm"}}\n' * lines
+
+
+class CancelTests(IsolatedEnvironmentTests):
+    post_events = BrowserServerTests.post_events
+
+    def stop_during_reasoning(self, bodies, answers):
+        """Post one browser request while client_gone() gives the answers in turn."""
+        gone = Mock(side_effect=answers)
+        with ollama_replies(*bodies) as (http, connections):
+            responses = [connection.getresponse.return_value for connection in connections]
+            events = self.post_events({"prompt": "Hi", "history": []}, gone=gone)
+        self.assertEqual(gone.call_count, len(answers))
+        return events, http, connections, responses
+
+    def test_disconnect_during_reasoning_closes_ollama_and_sends_nothing(self):
+        # Asked before the request, then before each line.
+        events, http, (connection,), (response,) = self.stop_during_reasoning([thinking_stream()], [False, False, True])
+        self.assertEqual(events, [])
+        self.assertEqual(http.call_count, 1)
+        connection.request.assert_called_once()
+        connection.close.assert_called_once_with()
+        self.assertTrue(response.closed)
+
+    def test_disconnect_during_the_retry_closes_both_connections(self):
+        # First attempt: the request and its two lines. Retry: the request, one line, then gone.
+        events, http, connections, responses = self.stop_during_reasoning(
+            [reasoning_only(), thinking_stream()], [False, False, False, False, False, True],
+        )
+        self.assertEqual(events, [])
+        self.assertEqual(http.call_count, 2)
+        for connection, response in zip(connections, responses):
+            connection.request.assert_called_once()
+            connection.close.assert_called_once_with()
+            self.assertTrue(response.closed)
+
+    def test_client_gone_before_the_retry_sends_no_second_request(self):
+        events, _, (first, retry), _ = self.stop_during_reasoning(
+            [reasoning_only(), chat_stream("Never")], [False, False, False, True],
+        )
+        self.assertEqual(events, [])
+        first.request.assert_called_once()
+        retry.request.assert_not_called()
+        retry.close.assert_called_once_with()
+
+    def test_cancelled_is_checked_before_the_done_event_is_used(self):
+        with ollama_replies(chat_stream("Hello")) as (_, (connection,)):
+            stream = stream_reply(arguments(), [], cancelled=Mock(side_effect=[False, False, True]))
+            self.assertEqual(next(stream), "Hello")
+            with self.assertRaises(ReplyCancelled):
+                next(stream)
+        connection.close.assert_called_once_with()
+        self.assertFalse(issubclass(ReplyCancelled, (ChatError, OSError)))
+
+    def test_aborted_connection_while_writing_is_ignored(self):
+        class AbortingClient(io.BytesIO):
+            def write(self, data):
+                if data.startswith(b"{"):
+                    raise ConnectionAbortedError(10053, "aborted")
+                return super().write(data)
+
+        with ollama_replies(chat_stream("Hello")) as (_, (connection,)):
+            self.assertEqual(self.post_events({"prompt": "Hi", "history": []}, output=AbortingClient()), [])
+        connection.close.assert_called_once_with()
+
+
+class ClientGoneTests(unittest.TestCase):
+    def setUp(self):
+        from browser_chat import ChatHandler
+
+        server_side, self.browser = socket.socketpair()
+        self.addCleanup(server_side.close)
+        self.addCleanup(self.browser.close)
+        self.handler = object.__new__(ChatHandler)
+        self.handler.connection = server_side
+
+    def test_open_connection_is_not_gone(self):
+        self.assertFalse(self.handler.client_gone())
+
+    def test_closed_peer_is_gone(self):
+        self.browser.close()
+        self.assertTrue(self.handler.client_gone())
+
+    def test_unread_data_is_left_in_place(self):
+        self.browser.sendall(b"xy")
+        self.assertFalse(self.handler.client_gone())
+        self.assertFalse(self.handler.client_gone())
+        self.assertEqual(self.handler.connection.recv(2), b"xy")
+
+    def test_receive_errors(self):
+        self.browser.sendall(b"x")
+        for error, expected in [
+            (ConnectionResetError(), True), (OSError(), True), (BlockingIOError(), False), (InterruptedError(), False),
+        ]:
+            fake = Mock()
+            fake.recv.side_effect = error
+            self.handler.connection = fake
+            with self.subTest(error=error), patch("browser_chat.select.select", return_value=([fake], [], [])):
+                self.assertIs(self.handler.client_gone(), expected)
 
 
 ALL_LANGUAGES = ("en", "es", "zh", "pt")
@@ -1207,7 +1313,7 @@ class SuggestionTests(IsolatedEnvironmentTests):
                 self.assertEqual(suggested_language(prompt, language), expected)
 
     def events(self, payload, chunks=("ok",), error=None):
-        def stream(*_):
+        def stream(*_, **__):
             yield from chunks
             if error:
                 raise error
@@ -1296,7 +1402,7 @@ class BrowserLanguageTests(IsolatedEnvironmentTests):
     post_events = BrowserServerTests.post_events
 
     def post_language(self, **extra):
-        with patch("browser_chat.stream_reply", side_effect=lambda *_: (chunk for chunk in ["ok"])) as stream:
+        with patch("browser_chat.stream_reply", side_effect=lambda *_, **__: (chunk for chunk in ["ok"])) as stream:
             events = self.post_events({"prompt": "Hi", "history": [], **extra})
         return events, stream
 

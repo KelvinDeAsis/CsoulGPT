@@ -5,12 +5,14 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import select
+import socket
 import sys
 import webbrowser
 
 from local_chat import (
-    APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyTruncated, chat_messages, stream_reply,
-    suggested_language,
+    APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated, chat_messages,
+    stream_reply, suggested_language,
 )
 
 
@@ -32,6 +34,17 @@ class ChatHandler(BaseHTTPRequestHandler):
 
     def local_host(self):
         return f"127.0.0.1:{self.server.server_port}"
+
+    def client_gone(self):
+        """Report whether the browser has closed its connection, without consuming any data."""
+        if not select.select([self.connection], [], [], 0)[0]:
+            return False
+        try:
+            return not self.connection.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            return False  # inconclusive
+        except OSError:  # includes ConnectionError
+            return True
 
     def begin_response(self, content_type, length=None):
         self.send_response(200)
@@ -110,13 +123,15 @@ class ChatHandler(BaseHTTPRequestHandler):
                 messages, suggestion = self.read_request()
                 offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
-                with closing(stream_reply(self.args, messages)) as reply:
+                with closing(stream_reply(self.args, messages, cancelled=self.client_gone)) as reply:
                     for chunk in reply:
                         has_text = has_text or bool(chunk.strip())
                         event(text=chunk)
                 if not has_text:
                     raise ChatError(EMPTY_REPLY)
                 event(done=True, **offer)
+            except ReplyCancelled:
+                pass  # the browser stopped the reply, so there is nothing to tell it
             except ReplyTruncated:
                 if has_text:
                     event(done=True, truncated=True, **offer)
@@ -126,7 +141,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 event(error=str(error))
             except (KeyError, TypeError, ValueError):
                 event(error="The message could not be read or was too large. Try a shorter message.")
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
 
 
