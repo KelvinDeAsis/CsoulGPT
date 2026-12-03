@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from local_chat import (
     ChatError, CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
     LANGUAGE_REMINDER, MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyTruncated, chat, chat_messages, check_ollama, conversation,
-    message_cost, ollama_endpoint, stream_reply, supports_thinking,
+    message_cost, ollama_endpoint, retry_budget, stream_reply, supports_thinking,
 )
 
 
@@ -284,6 +284,57 @@ class LocalChatTests(IsolatedEnvironmentTests):
         with self.assertRaisesRegex(ChatError, "too long"):
             chat_messages([], "Olá", fits + 1, model=DEFAULT_MODEL)
 
+    def test_dropped_non_english_exchange_does_not_trigger_or_charge_the_reminder(self):
+        history = [
+            {"role": "user", "content": "café " + "x" * 7600},
+            {"role": "assistant", "content": "ok"},
+        ]
+        system = chat_messages([], "Hi", 512, model=DEFAULT_MODEL)[0]
+        room = CONTEXT_LENGTH - 512 - CONTEXT_RESERVE - message_cost(system)
+        prompt = "x" * (room - message_cost({"role": "user", "content": ""}))
+        messages = chat_messages(history, prompt, 512, model=DEFAULT_MODEL)
+        self.assertEqual(messages, [system, {"role": "user", "content": prompt}])
+
+    def test_older_non_english_exchange_is_kept_only_when_the_reminder_also_fits(self):
+        older = [{"role": "user", "content": "I like café."}, {"role": "assistant", "content": "Nice."}]
+        newer = [{"role": "user", "content": "I play guitar."}, {"role": "assistant", "content": "Fun."}]
+        latest = {"role": "user", "content": "What do I like?"}
+        system = chat_messages([], "Hi", 256, model=DEFAULT_MODEL)[0]
+        fits = CONTEXT_LENGTH - CONTEXT_RESERVE - sum(map(message_cost, [system, *older, *newer, LANGUAGE_REMINDER, latest]))
+        self.assertEqual(
+            chat_messages(older + newer, latest["content"], fits, model=DEFAULT_MODEL),
+            [system, *older, *newer, LANGUAGE_REMINDER, latest],
+        )
+        self.assertEqual(
+            chat_messages(older + newer, latest["content"], fits + 1, model=DEFAULT_MODEL),
+            [system, *newer, latest],
+        )
+
+    def test_continuing_a_non_english_partial_sends_one_reminder_and_saves_clean_history(self):
+        sent = []
+
+        def reply(args, messages):
+            sent.append(messages)
+            if len(sent) == 1:
+                yield "Era uma vez um café"
+                raise ReplyTruncated()
+            yield "The end." if len(sent) == 2 else "A story."
+
+        inputs = ["Tell a story", "/continue", "What did you say?", "/exit"]
+        with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=reply):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(chat(arguments()), 0)
+        self.assertNotIn(LANGUAGE_REMINDER, sent[0])
+        self.assertEqual(sum(item == LANGUAGE_REMINDER for item in sent[1]), 1)
+        self.assertEqual(sent[1][-2:], [LANGUAGE_REMINDER, {"role": "user", "content": CONTINUE_PROMPT}])
+        self.assertEqual(sent[2][1:], [
+            {"role": "user", "content": "Tell a story"},
+            {"role": "assistant", "content": "Era uma vez um café\nThe end."},
+            LANGUAGE_REMINDER,
+            {"role": "user", "content": "What did you say?"},
+        ])
+        self.assertEqual(sent[2][0]["role"], "system")
+
     def test_saved_history_leaves_out_the_language_reminder(self):
         sent = []
 
@@ -431,6 +482,32 @@ class ReplyLimitTests(IsolatedEnvironmentTests):
         with ollama_replies(reasoning_only(), chat_stream("Ok")) as (_, connections):
             self.assertEqual(self.collect(auto_arguments(), messages), (["Ok"], False))
         self.assertEqual(sent_body(connections[1])["options"]["num_predict"], DEFAULT_MAX_TOKENS)
+
+    def test_retries_keep_the_language_reminder_and_budget_for_it(self):
+        history = [
+            {"role": "user", "content": "x" * 2000},
+            {"role": "assistant", "content": "y" * 1000},
+        ]
+        messages = chat_messages(history, "Olá", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        self.assertEqual(messages[-2], LANGUAGE_REMINDER)
+        for name, first_body in [("reasoning only", reasoning_only()), ("token limit", cap_no_text())]:
+            with self.subTest(name=name), ollama_replies(first_body, chat_stream("Ok")) as (_, connections):
+                self.assertEqual(self.collect(auto_arguments(), messages), (["Ok"], False))
+                first, retry = map(sent_body, connections)
+                self.assertEqual(first["messages"], messages)
+                self.assertEqual(retry["messages"][1:], messages[1:])
+                self.assertEqual(retry["messages"][0]["content"], messages[0]["content"] + self.SUFFIX)
+                limit = retry["options"]["num_predict"]
+                if name == "reasoning only":
+                    self.assertEqual(limit, DEFAULT_MAX_TOKENS)
+                else:
+                    self.assertEqual(limit, retry_budget(retry["messages"]))
+                    self.assertGreater(limit, DEFAULT_MAX_TOKENS)
+                    self.assertLess(limit, MAX_REPLY_TOKENS)
+                    self.assertEqual(
+                        limit,
+                        CONTEXT_LENGTH - CONTEXT_RESERVE - sum(map(message_cost, retry["messages"])),
+                    )
 
     def test_leading_whitespace_is_held_until_visible_text(self):
         messages = chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)

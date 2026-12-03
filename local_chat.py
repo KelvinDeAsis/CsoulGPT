@@ -35,10 +35,12 @@ SYSTEM_PROMPT = (
     "Match the requested length and format. Keep earlier constraints and use the latest correction. "
     "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
 )
-# Sent just before the latest user message when the conversation has non-English letters.
-# Small models drift into the user's language (or keep the language of an earlier
-# off-language reply) unless the rule is restated there. English-only chats skip it,
-# because the extra message changes how the model reads ordinary requests.
+# Sent just before the latest user message when the messages actually sent contain any
+# non-ASCII letter, so an English message with a name like "José" also triggers it, and
+# ASCII-only text in other languages relies on the system prompt. Small models drift into
+# the user's language (or keep the language of an earlier off-language reply) unless the
+# rule is restated there. It is conditional because an always-on reminder changed how the
+# model read ordinary English requests.
 LANGUAGE_REMINDER = {
     "role": "system",
     "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
@@ -85,19 +87,28 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model):
             {"role": "assistant", "content": partial},
             {"role": "user", "content": CONTINUE_PROMPT},
         ])
-    if any(has_non_english_letters(message["content"]) for message in [*history, *latest]):
-        latest.insert(-1, LANGUAGE_REMINDER)
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
+    reminded = any(has_non_english_letters(message["content"]) for message in latest)
+    if reminded:
+        remaining -= message_cost(LANGUAGE_REMINDER)
     if remaining < 0:
         raise ChatError("That message is too long for the chat context. Shorten it and try again.")
     start = len(history)
     while start:
-        exchange_cost = message_cost(history[start - 2]) + message_cost(history[start - 1])
+        exchange = history[start - 2], history[start - 1]
+        exchange_cost = sum(message_cost(message) for message in exchange)
+        # The first kept exchange that needs the reminder must also make room for it.
+        triggers = not reminded and any(has_non_english_letters(message["content"]) for message in exchange)
+        if triggers:
+            exchange_cost += message_cost(LANGUAGE_REMINDER)
         if exchange_cost > remaining:
             break
         remaining -= exchange_cost
+        reminded = reminded or triggers
         start -= 2
+    if reminded:
+        latest.insert(-1, LANGUAGE_REMINDER)
     return [system, *history[start:], *latest]
 
 
