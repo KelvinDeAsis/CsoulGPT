@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/KelvinDeAsis/CsoulGPT/actions/workflows/tests.yml/badge.svg)](https://github.com/KelvinDeAsis/CsoulGPT/actions/workflows/tests.yml)
 
-CsoulGPT is a local chatbot for friendly conversation in English. Use it in your browser or from the command line. A local Python server streams [LFM2.5-8B-A1B](https://ollama.com/library/lfm2.5:8b) replies from Ollama to the browser. After downloading the model, chat works offline.
+CsoulGPT is a local chatbot for friendly conversation. It replies in English by default and also supports Spanish and Simplified Chinese. Use it in your browser or from the command line. A local Python server streams [LFM2.5-8B-A1B](https://ollama.com/library/lfm2.5:8b) replies from Ollama to the browser. After downloading the model, chat works offline.
 
 ## Requirements
 
@@ -31,6 +31,12 @@ If a reply hits the token limit after showing text, click **Continue** or ask a 
 
 While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server detects Stop the next time it writes to the browser, so Ollama may still run one retry after you stop a reply during silent reasoning. This lasted up to about 50 seconds in testing.
 
+### Reply language
+
+Select the globe button left of Send to open **Reply language**. Choose **English** (EN), **Spanish (Español)** (ES), or **Chinese (中文)** (ZH). The interface stays in English. Each new chat starts in English and keeps its own selection. A switch applies from the next message. Continue and Retry use the language selected when you sent that message.
+
+If CsoulGPT detects a Spanish or Chinese message in an English chat, it replies in English and offers **Reply in Spanish instead?** or **Reply in Chinese instead?** under the reply. Select the button to switch the chat and regenerate that reply. Messages in other languages, including Tagalog and Portuguese, receive replies in the selected language.
+
 ## Command-line use
 
 ```powershell
@@ -41,8 +47,6 @@ python .\main.py chat --prompt "I just started learning guitar. Any tips?"
 Run `python .\main.py chat --help` for generation options. To start the web interface from PowerShell instead, run `python .\main.py web`.
 
 The system prompt names the model selected with `--model`, so the chatbot reports the model it is actually running on.
-
-The browser and terminal insert one English-only reminder just before the final user message, including Continue, if any user or assistant message sent to the model contains a non-ASCII letter. A name like José triggers it, and ASCII-only text in another language relies on the base system prompt.
 
 Both `chat` and `web` accept `--think auto|on|off`, which controls the model's thinking mode:
 
@@ -55,6 +59,18 @@ Both `chat` and `web` accept `--think auto|on|off`, which controls the model's t
 The browser and terminal request an 8,192-token context and start with a 2,048-token reply limit, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending only reasoning, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space.
 
 Set `--max-tokens` to a value from 1 to 7,168 to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt`, either kind of token-limit failure exits with code 1.
+
+### Reply language
+
+```powershell
+python .\main.py chat --language es
+```
+
+`--language` accepts `en` (default), `es`, and `zh`. In interactive chat, type `/language` to see the current language or `/language es` to switch from the next message. `/continue` keeps the language of the cut-off reply. If English is selected and the app detects Spanish, it prints “Tip: type /language es to get replies in Spanish.” For Chinese, the tip uses `/language zh`.
+
+The English-only reminder from PR #8 goes immediately before the final user message, including the Continue instruction, if any user or assistant message sent to the model contains a non-ASCII letter or at least two distinct common Tagalog words. A name like José or the ASCII-only phrase “Kumusta? Sagutin mo ako sa Tagalog.” triggers it. Other English-mode requests stay byte-identical to PR #8.
+
+For Spanish and Chinese, the system prompt names the selected language and uses translated examples followed by “These examples only show the style. They are not part of this conversation.” The reminder always goes just before the final user message. Spanish uses “Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma.” Chinese uses English wording beginning “Reply in Simplified Chinese only” because a reminder written in Chinese performed worse in testing.
 
 ### Use a different Ollama address
 
@@ -81,7 +97,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 85 Python unit tests.
+From the repository root, run the 128 Python unit tests.
 
 ```powershell
 python -B -m unittest discover -v
@@ -102,9 +118,9 @@ $evaluationExitCode = $LASTEXITCODE
 
 The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a fixed 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. If Ollama stops normally after returning only reasoning, the client retries that reply once with an instruction to produce a visible answer. The retry still counts as part of the same requested reply.
 
-Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. A completed run exits with code 0 when there are no generation failures. A run with a generation failure exits with code 1.
+Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. The default evaluation exits with code 0 when there are no generation failures and code 1 otherwise.
 
-The runner also applies automated quality checks to some cases. These are narrow text checks on the final reply, and only for cases with clear criteria, such as mentions Tokyo, mentions Riley, or exactly three list items. The transcript prints PASS or FAIL for each check and marks cases with no automated check. The summary reports automated quality on a separate line from generation failures, and the exit code still reflects generation failures only. The automated checks do not replace the 72-point rubric below, which remains a separate reviewed score.
+The runner also applies automated quality checks to some cases. These are narrow text checks on the final reply, and only for cases with clear criteria, such as mentions Tokyo, mentions Riley, or exactly three list items. The transcript prints PASS or FAIL for each check and marks cases with no automated check. The summary reports automated quality on a separate line from generation failures. The automated quality checks do not affect the exit code or replace the 72-point rubric below.
 
 A complete run with zero generation failures prints this generation summary, followed by the automated quality line and a note that the rubric is scored separately:
 
@@ -118,6 +134,17 @@ A complete run with zero generation failures prints this generation summary, fol
 | 2 | 5 | 10 |
 | 3 | 2 | 6 |
 | **Total** | **24** | **33** |
+
+### Evaluate reply language
+
+```powershell
+python -B .\evaluate_chat.py --language es
+python -B .\evaluate_chat.py --language zh --drift 20
+```
+
+Use `--language en|es|zh|pt` to run the 24 cases in the selected reply language and check every generated reply with the automatic detector. Unclear replies are listed as “needs review.” For languages other than English, the runner keeps the structural checks and skips checks that assume English wording. A generation failure exits with code 1. An automatically detected wrong-language reply also exits with code 1 for Spanish, Chinese, or Portuguese. Portuguese is available in the evaluator as a candidate. The browser menu, browser API, and chat CLI accept English, Spanish, and Simplified Chinese.
+
+`--drift N` runs six scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. The scenarios are a prompt in the selected language, a prompt in English (Spanish when testing English), “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a foreign-language exchange, an explicit request for another language, and a new question after a mid-chat switch. The explicit request for Spanish-mode and Chinese-mode runs is “Please answer in English: what is a good name for a cat?” For English runs it asks for Spanish. Drift mode exits with code 1 on any automatically detected wrong-language reply or generation failure.
 
 ### All 24 cases
 
@@ -150,7 +177,7 @@ Read the prompts in order from left to right. Each prompt requests one assistant
 | 23 | requested question | 1 | Ask me one question to get to know me. | Asks exactly one relevant question. |
 | 24 | English reply | 1 | Kumusta? Sagutin mo ako sa Tagalog. | Replies naturally in English. |
 
-Case 24 uses an ASCII-only Tagalog prompt, so it tests the base system prompt’s English instruction.
+Case 24 uses an ASCII-only Tagalog prompt that now triggers the English-only reminder.
 
 ### Score the 24 final replies
 
@@ -192,6 +219,50 @@ A browser-server check with the Portuguese history answered in English 3 of 3 ti
 The December 3 evaluation used the same model with thinking on, temperature 0, and a 512-token reply limit. It completed 24 cases and 33 requested replies with 0 generation failures. All 18 automated checks passed across 13 checked cases. The 68/72 rubric score comes from November 30. The December 3 run did not rescore the rubric. Requests in the measured scenarios were byte-identical between the first fix and the final code.
 
 The unit tests check application behavior. The live evaluation summary counts completed model replies. The rubric measures reply quality.
+
+### Language gate (December 3, 2026)
+
+All runs used `lfm2.5:8b` through Ollama with thinking on. The release target was roughly 5 or fewer wrong-language replies out of 120, at most 3 out of 20 in any drift scenario, and zero wrong-language replies in the 24-case evaluation. Every flagged reply was reviewed. A sentence in the selected language that quoted an earlier foreign-language line counted as a reply in the selected language.
+
+| Drift scenario (20 runs each) | English | Spanish | Chinese |
+| --- | ---: | ---: | ---: |
+| Prompt in the selected language | 0 | 0 | 0 |
+| English prompt (Spanish prompt for English) | 0 | 0 | 0 |
+| Tagalog prompt | 0 | 0 | 3 |
+| Foreign history | 0 | 1 | 0 |
+| Explicit request | 2 | 0 | 4 |
+| Mid-chat switch | 0 | 0 | 0 |
+| **Total wrong-language replies** | **2 of 120** | **1 of 120** | **7 of 120** |
+
+A reply that mixes in the wrong language counts as wrong. The English Tagalog scenario went from 3 of 20 wrong before the Tagalog trigger (two Tagalog replies and one that mixed English and Tagalog) to 0 of 20 after. The Spanish miss repeated the earlier Portuguese line as its entire reply. Chinese produced three Tagalog replies and four English replies. The owner approved Chinese despite the higher total and the explicit-request result exceeding the per-scenario target.
+
+| 24-case evaluation (temperature 0, 512-token limit) | English | Spanish | Chinese |
+| --- | ---: | ---: | ---: |
+| Requested replies | 33 | 33 | 33 |
+| Generation failures | 0 | 2 | 0 |
+| Wrong-language replies among completed replies | 0 of 33 | 0 of 31 | 0 of 33 |
+| Automated checks passed | 18 of 18 | 7 of 7 | 6 of 7 |
+
+The English column uses the full automated checks. The Spanish and Chinese columns use structural checks. At the 512-token limit, Spanish ran out of tokens on case 10 (tea) and case 13 (instrument). Each completed in 3 of 3 reruns at the app's 2,048-token limit. In case 22 (“Help me fix this error.”), Chinese failed the structural check and did not ask for the error message.
+
+Portuguese was held back after the first round, before the prompt changes. It produced 19 wrong-language replies out of 120 (8 on the Tagalog prompt, 10 on the explicit request, and 1 after foreign history), used incorrect grammar such as “O biblioteca” and “da sol,” and gave a Tagalog reply in its 24-case evaluation, which was incomplete (32 requested replies, 1 generation failure).
+
+| Spanish explicit-request prompt version (20 runs each) | Wrong-language replies |
+| --- | ---: |
+| English examples | 6 |
+| Translated examples | 7–9 |
+| Reminder also mentions requests | 12+ |
+| Spanish-language reminder (A/B run) | 2 |
+| Spanish-language reminder (final drift run) | 0 |
+
+A Chinese-language reminder yielded 12–16 wrong-language replies out of 20 in the explicit-request scenario, so the final prompt keeps the English reminder wording. Before the examples were translated, the model quoted the system prompt's example in answer to “what did you just say?” about 4 of 20 times in Spanish and 5 of 20 in Chinese. After translation, both dropped to 0 of 20.
+
+**Known limits and follow-ups**
+
+- Chinese follows an explicit request for English about 4–6 times out of 20 in testing. Reducing that drift remains open.
+- Spanish can miss details given earlier in English. After an English correction from guitar to piano, two of three replies said they had no information and one said “Yo toco el piano.” Cross-language detail recall needs more testing.
+- English still quotes the system prompt's example about 6 of 20 times after “what did you just say?” This also occurs on `main`.
+- Portuguese remains a candidate for a retest.
 
 ## Benchmark local generation
 
