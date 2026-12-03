@@ -267,10 +267,16 @@ class LocalChatTests(IsolatedEnvironmentTests):
             ([], "Привет", None),
             ([], "Tell a story", "Era uma vez…  café"),
             (english, "Olá", None),
+            # Only the earlier assistant reply is non-English, as in the reported bug.
+            ([{"role": "user", "content": "Comi dois ovos."},
+              {"role": "assistant", "content": "Bom! Parece que você teve um bom dia."}], "what did you just say?", None),
+            ([{"role": "user", "content": "Comi dois ovos e tomei café."},
+              {"role": "assistant", "content": "Nice breakfast."}], "what did you just say?", None),
         ]:
-            with self.subTest(prompt=prompt):
+            with self.subTest(history=history, prompt=prompt):
                 messages = chat_messages(history, prompt, 256, partial, model=DEFAULT_MODEL)
                 self.assertEqual(sum(item is LANGUAGE_REMINDER for item in messages), 1)
+                self.assertIs(messages[-2], LANGUAGE_REMINDER)
         for history, prompt in [(english, "What do I play?"), ([], "Kumusta? Sagutin mo ako sa Tagalog.")]:
             with self.subTest(prompt=prompt):
                 messages = chat_messages(history, prompt, 256, model=DEFAULT_MODEL)
