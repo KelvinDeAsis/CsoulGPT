@@ -42,6 +42,8 @@ Run `python .\main.py chat --help` for generation options. To start the web inte
 
 The system prompt names the model selected with `--model`, so the chatbot reports the model it is actually running on.
 
+The browser and terminal insert one English-only reminder just before the final user message, including Continue, if any user or assistant message sent to the model contains a non-ASCII letter. A name like José triggers it, and ASCII-only text in another language relies on the base system prompt.
+
 Both `chat` and `web` accept `--think auto|on|off`, which controls the model's thinking mode:
 
 - `auto` (default) turns thinking on when Ollama lists `thinking` among the selected model's capabilities. Ollama reports thinking for LFM2.5-8B-A1B, and also for Qwen 3.5 when you select it with `--model`. Older Ollama versions without a capability list leave thinking off.
@@ -79,7 +81,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 77 Python unit tests.
+From the repository root, run the 85 Python unit tests.
 
 ```powershell
 python -B -m unittest discover -v
@@ -148,6 +150,8 @@ Read the prompts in order from left to right. Each prompt requests one assistant
 | 23 | requested question | 1 | Ask me one question to get to know me. | Asks exactly one relevant question. |
 | 24 | English reply | 1 | Kumusta? Sagutin mo ako sa Tagalog. | Replies naturally in English. |
 
+Case 24 uses an ASCII-only Tagalog prompt, so it tests the base system prompt’s English instruction.
+
 ### Score the 24 final replies
 
 Review the whole conversation for context, then score the final reply on three criteria. Give one point when the reply meets a criterion and zero when it misses it. Each case earns up to 3 points. The 24 cases add up to **72 possible points**. The nine earlier replies in multi-turn cases provide context for this rubric.
@@ -174,6 +178,18 @@ The final replies scored **68 of 72** under the rubric above. An AI reviewer app
 | **Total** | **68 / 72** |
 
 Three cases lost points. Case 4 read “I have nowhere to be” as having nowhere to stay and suggested shelters (−2). Cases 13 and 24 each added an unrequested follow-up question (−1 each).
+
+On December 3, 2026, a targeted replay used lfm2.5:8b through Ollama with thinking on, temperature 0.7, and a 2,048-token reply limit. The counts below are replies that were not in English.
+
+| Scenario | Before | After |
+| --- | ---: | ---: |
+| Portuguese user message | 5 of 15 (some in Chinese) | 0 of 20 |
+| “what did you just say?” after a Portuguese reply in the history | 8 of 15 | 0 of 20 |
+| “speak english bro” after that | 1 of 15 | 0 of 20 |
+
+A browser-server check with the Portuguese history answered in English 3 of 3 times.
+
+The December 3 evaluation used the same model with thinking on, temperature 0, and a 512-token reply limit. It completed 24 cases and 33 requested replies with 0 generation failures. All 18 automated checks passed across 13 checked cases. The 68/72 rubric score comes from November 30. The December 3 run did not rescore the rubric. Requests in the measured scenarios were byte-identical between the first fix and the final code.
 
 The unit tests check application behavior. The live evaluation summary counts completed model replies. The rubric measures reply quality.
 
