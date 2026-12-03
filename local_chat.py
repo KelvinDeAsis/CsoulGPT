@@ -1,4 +1,4 @@
-"""Stream English conversation from a local Ollama model."""
+"""Stream conversation from a local Ollama model, replying in the selected language."""
 
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import ipaddress
@@ -24,23 +24,45 @@ REASONING_ONLY = "reasoning_only"
 CAP_NO_TEXT = "cap_no_text"
 # Friendly names for models the prompt mentions; other models appear by their Ollama tag.
 MODEL_NAMES = {"lfm2.5:8b": "Liquid AI's LFM 2.5 8B model"}
+# Reply languages the code can build prompts for; evaluate_chat.py can test any of them.
+LANGUAGES = {"en": "English", "es": "Spanish", "zh": "Simplified Chinese", "pt": "Portuguese"}
+# Languages the HTTP API and the CLI accept. A language is listed here only after it
+# passes the language gate in evaluate_chat.py. Portuguese ("pt") did not pass and is
+# held back pending a re-test.
+APPROVED_LANGUAGES = ("en", "es", "zh")
+ENGLISH_RULE = "Write every reply in English, including when the user requests another language."
+EXAMPLE_PAIRS = "Example: '{}' Reply: '{}' Example: '{}' Reply: '{}'"
+ENGLISH_EXAMPLES = EXAMPLE_PAIRS.format(
+    "I finally finished that book.", "Nice. It feels good to finish a book that took a while.",
+    "What is 5 plus 3?", "8.",
+)
+# The same two examples for the other reply languages: message, reply, message, reply.
+# Left in English, the model sometimes claimed it had said the example reply.
+TRANSLATED_EXAMPLES = {
+    "es": ("Por fin terminé ese libro.", "Qué bien. Se siente genial terminar un libro que te llevó un tiempo.",
+           "¿Cuánto es 5 más 3?", "8."),
+    "zh": ("我终于读完了那本书。", "真不错。读完一本花了不少时间的书，感觉很好。", "5 加 3 等于几？", "8。"),
+    "pt": ("Finalmente terminei aquele livro.", "Que bom. É ótimo terminar um livro que levou um tempo.",
+           "Quanto é 5 mais 3?", "8."),
+}
+EXAMPLES_NOTE = "These examples only show the style. They are not part of this conversation."
 SYSTEM_PROMPT = (
     "You are CsoulGPT, a friendly AI chatbot for casual conversation, running on {model} via Ollama. "
-    "Write every reply in English, including when the user requests another language. "
+    f"{ENGLISH_RULE} "
     "Give just the answer, with no extra offer or follow-up question. "
     "The only exceptions are when the user asks for a question or when you need a detail to do the task. "
     "For small talk, acknowledge what the user said in one or two sentences. "
-    "Example: 'I finally finished that book.' Reply: 'Nice. It feels good to finish a book that took a while.' "
-    "Example: 'What is 5 plus 3?' Reply: '8.' "
+    f"{ENGLISH_EXAMPLES} "
     "Match the requested length and format. Keep earlier constraints and use the latest correction. "
     "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
 )
-# Sent just before the latest user message when the messages actually sent contain any
-# non-ASCII letter, so an English message with a name like "José" also triggers it, and
-# ASCII-only text in other languages relies on the system prompt. Small models drift into
-# the user's language (or keep the language of an earlier off-language reply) unless the
-# rule is restated there. It is conditional because an always-on reminder changed how the
-# model read ordinary English requests.
+# For English, sent just before the latest user message when one of the messages actually
+# sent contains a non-ASCII letter (so an English message with a name like "José" also
+# triggers it) or at least two different common Tagalog words, which are usually plain
+# ASCII. Other ASCII-only languages rely on the system prompt. Small models drift
+# into the user's language (or keep the language of an earlier off-language reply) unless
+# the rule is restated there. It is conditional because an always-on reminder changed how
+# the model read ordinary English requests. needs_reminder() holds the decision.
 LANGUAGE_REMINDER = {
     "role": "system",
     "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
@@ -48,6 +70,63 @@ LANGUAGE_REMINDER = {
 CONTINUE_PROMPT = "Continue your last answer from where it was cut off. Do not repeat the part already shown."
 DEFAULT_ENDPOINT = ("http", "127.0.0.1", 11434)
 HOST_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+# One of these alone can occur in English ("Mo", "ba", "Sino-"), so two different ones are needed.
+TAGALOG_WORDS = frozenset(
+    "kumusta kamusta ako ikaw ka mo ko ang ng mga sa po opo salamat sagutin naman hindi ba siya kayo tayo "
+    "natin ito iyan oo wala meron gusto paano bakit saan sino ano".split()
+)
+MIN_TAGALOG_WORDS = 2
+
+# Language detection. It prefers "no answer" (None) over a wrong label.
+
+_HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f]")
+_KANA = re.compile(r"[\u3041-\u30ff]")
+# Words common to Spanish and Portuguese, such as "que" or "por", are left out on purpose.
+_WORDS = {
+    "en": frozenset(
+        "the and is you of it that with are was this your what have my to can be would they not but "
+        "i good great nice".split()
+    ),
+    "es": frozenset(
+        "el la los las muy pero también usted es y una del con más qué cómo estoy eres tienes puedo puedes "
+        "yo hola gracias bueno".split()
+    ),
+    "pt": frozenset(
+        "não você vocês muito também um uma os é com mais isso estou eu ele ela meu minha sua em são "
+        "olá obrigado obrigada bom bem ótimo".split()
+    ),
+}
+# Spelling that points to one language; each match counts once.
+_MARKS = {
+    "es": re.compile(r"[ñ¿¡]|(?:ción|ciones)\b"),
+    "pt": re.compile(r"(?:ção|ções|ões)\b|[ãõç]"),
+}
+MIN_EVIDENCE = 2
+MIN_DENSITY = 0.1  # evidence per word, so a long text in some other language stays unlabelled
+
+
+def detect_language(text):
+    """Return "en", "es", "pt" or "zh", or None when the text is too short, neutral or mixed to tell."""
+    text = text.lower()
+    letters = sum(character.isalpha() for character in text)
+    if not letters:
+        return None
+    if len(_KANA.findall(text)) > letters * 0.1:
+        return None  # Japanese, which also uses Han characters
+    han = len(_HAN.findall(text))
+    if han >= letters * 0.5:
+        return "zh"
+    if han >= letters * 0.2:
+        return None  # mixed
+    words = re.findall(r"[^\W\d_]+", text)
+    scores = {
+        language: sum(word in known for word in words) + (len(_MARKS[language].findall(text)) if language in _MARKS else 0)
+        for language, known in _WORDS.items()
+    }
+    (best, top), (_, second) = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:2]
+    if top < max(MIN_EVIDENCE, len(words) * MIN_DENSITY) or top < 2 * second or top - second < MIN_EVIDENCE:
+        return None
+    return best
 
 
 class ChatError(Exception):
@@ -70,8 +149,51 @@ def message_cost(message):
     return cost
 
 
-def system_prompt(model):
-    return SYSTEM_PROMPT.format(model=MODEL_NAMES.get(model, f"the {model} model"))
+def language_name(language):
+    """Return the name of a reply language; an unknown code is a programming error."""
+    if language not in LANGUAGES:
+        raise ValueError(f"unknown reply language: {language!r}")
+    return LANGUAGES[language]
+
+
+def replace_required(text, old, new):
+    """Replace text that must be present, so an edit to the English prompt cannot silently skip it."""
+    if old not in text:
+        raise RuntimeError(f"the system prompt no longer contains: {old!r}")
+    return text.replace(old, new)
+
+
+def system_prompt(model, language="en"):
+    name = language_name(language)
+    template = SYSTEM_PROMPT
+    if language != "en":
+        template = replace_required(
+            template, ENGLISH_RULE,
+            f"Write every reply in {name}, including when the user writes in or requests another language.",
+        )
+        examples = EXAMPLE_PAIRS.format(*TRANSLATED_EXAMPLES[language])
+        template = replace_required(template, ENGLISH_EXAMPLES, f"{examples} {EXAMPLES_NOTE}")
+    return template.format(model=MODEL_NAMES.get(model, f"the {model} model"))
+
+
+# Reminders written in the reply language itself, where that measured better than the
+# English wording. On December 3, 2026, "Please answer in English" got an English reply
+# 2 of 20 times in Spanish with this wording; the Chinese equivalent did worse than the
+# English wording, so Chinese keeps it.
+NATIVE_REMINDERS = {
+    "es": "Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma.",
+}
+
+
+def language_reminder(language):
+    """Return the system message that restates the reply language."""
+    name = language_name(language)
+    if language == "en":
+        return LANGUAGE_REMINDER
+    content = NATIVE_REMINDERS.get(
+        language, f"Reply in {name} only, even if the user writes in another language or earlier replies were in another language.",
+    )
+    return {"role": "system", "content": content}
 
 
 def has_non_english_letters(text):
@@ -79,8 +201,34 @@ def has_non_english_letters(text):
     return any(not character.isascii() and character.isalpha() for character in text)
 
 
-def chat_messages(history, prompt, max_tokens, partial=None, *, model):
-    system = {"role": "system", "content": system_prompt(model)}
+def has_tagalog_words(text):
+    """Report at least two different common Tagalog words."""
+    return len(TAGALOG_WORDS.intersection(re.findall(r"\w+", text.lower()))) >= MIN_TAGALOG_WORDS
+
+
+def suggested_language(prompt, language):
+    """Return the approved language to offer for an English-mode prompt written in it, or None."""
+    if language != "en":
+        return None
+    detected = detect_language(prompt)
+    return detected if detected != "en" and detected in APPROVED_LANGUAGES else None
+
+
+def needs_reminder(language, messages):
+    """Decide whether sending these messages calls for the language reminder.
+
+    English needs it only beside non-English letters or Tagalog words. Other languages always get it.
+    """
+    if language != "en":
+        return True
+    return any(
+        has_non_english_letters(message["content"]) or has_tagalog_words(message["content"]) for message in messages
+    )
+
+
+def chat_messages(history, prompt, max_tokens, partial=None, *, model, language="en"):
+    system = {"role": "system", "content": system_prompt(model, language)}
+    reminder = language_reminder(language)
     latest = [{"role": "user", "content": prompt}]
     if partial is not None:
         latest.extend([
@@ -89,9 +237,9 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model):
         ])
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
-    reminded = any(has_non_english_letters(message["content"]) for message in latest)
+    reminded = needs_reminder(language, latest)
     if reminded:
-        remaining -= message_cost(LANGUAGE_REMINDER)
+        remaining -= message_cost(reminder)
     if remaining < 0:
         raise ChatError("That message is too long for the chat context. Shorten it and try again.")
     start = len(history)
@@ -99,16 +247,16 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model):
         exchange = history[start - 2], history[start - 1]
         exchange_cost = sum(message_cost(message) for message in exchange)
         # The first kept exchange that needs the reminder must also make room for it.
-        triggers = not reminded and any(has_non_english_letters(message["content"]) for message in exchange)
+        triggers = not reminded and needs_reminder(language, exchange)
         if triggers:
-            exchange_cost += message_cost(LANGUAGE_REMINDER)
+            exchange_cost += message_cost(reminder)
         if exchange_cost > remaining:
             break
         remaining -= exchange_cost
         reminded = reminded or triggers
         start -= 2
     if reminded:
-        latest.insert(-1, LANGUAGE_REMINDER)
+        latest.insert(-1, reminder)
     return [system, *history[start:], *latest]
 
 
@@ -365,13 +513,34 @@ def _stream_attempt(args, messages, num_predict):
         connection.close()
 
 
+def language_command(words, current):
+    """Handle the words after /language and return the reply language to use from now on."""
+    approved = ", ".join(APPROVED_LANGUAGES)
+    if not words:
+        print(f"Reply language: {LANGUAGES[current]} ({current}). Available: {approved}.")
+    elif len(words) == 1 and words[0] in APPROVED_LANGUAGES:
+        current = words[0]
+        print(f"Reply language: {LANGUAGES[current]}.")
+    else:
+        print(f"Unknown reply language. Use /language with one of: {approved}.")
+    return current
+
+
+def print_language_tip(prompt, language):
+    suggestion = suggested_language(prompt, language)
+    if suggestion:
+        print(f"Tip: type /language {suggestion} to get replies in {LANGUAGES[suggestion]}.")
+
+
 def chat(args):
     one_shot = args.prompt is not None
     history = []
     pending = None
+    language = getattr(args, "language", "en")
     if not one_shot:
         print(f"CsoulGPT | {args.model} via Ollama | thinking {'on' if args.think else 'off'}")
-        print("Type /continue after a cut-off reply, /reset to clear the conversation, or /exit to quit.")
+        print("Type /continue after a cut-off reply, /language to see or change the reply language, "
+              "/reset to clear the conversation, or /exit to quit.")
 
     while True:
         try:
@@ -380,6 +549,7 @@ def chat(args):
             print()
             return 0
         partial = None
+        turn_language = language
         if not one_shot:
             if prompt == "/exit":
                 return 0
@@ -388,11 +558,14 @@ def chat(args):
                 pending = None
                 print("Conversation reset.")
                 continue
+            if prompt.split()[:1] == ["/language"]:
+                language = language_command(prompt.split()[1:], language)
+                continue
             if prompt == "/continue":
                 if pending is None:
                     print("There is no cut-off reply to continue.")
                     continue
-                prompt, partial = pending
+                prompt, partial, turn_language = pending
             if not prompt:
                 continue
 
@@ -400,7 +573,9 @@ def chat(args):
         try:
             if not prompt:
                 raise ChatError("Enter a nonempty prompt.")
-            messages = chat_messages(history, prompt, args.max_tokens, partial, model=args.model)
+            messages = chat_messages(
+                history, prompt, args.max_tokens, partial, model=args.model, language=turn_language,
+            )
             for chunk in stream_reply(args, messages):
                 if not chunks and not one_shot:
                     print("Bot> ", end="")
@@ -421,8 +596,10 @@ def chat(args):
             if one_shot:
                 print("Reply reached the token limit. Rerun with a larger --max-tokens value.", file=sys.stderr)
                 return 1
-            pending = prompt, f"{partial}\n{segment}" if partial is not None else segment
+            pending = prompt, f"{partial}\n{segment}" if partial is not None else segment, turn_language
             print("Reply reached the token limit. Type /continue to keep going.")
+            if partial is None:
+                print_language_tip(prompt, turn_language)
             continue
         except (ChatError, KeyboardInterrupt) as error:
             if chunks:
@@ -440,5 +617,7 @@ def chat(args):
         if partial is not None:
             turns = turns[:-2]  # the cut-off part and the continue request
             answer = f"{partial}\n{answer}"
+        else:
+            print_language_tip(prompt, turn_language)
         history = [*turns, {"role": "assistant", "content": answer}]
         pending = None

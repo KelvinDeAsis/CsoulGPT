@@ -8,7 +8,9 @@ from types import SimpleNamespace
 
 import evaluate_chat
 from evaluate_chat import CASES, CHECKS, run_cases, sentence_count, summary_lines
+from evaluate_chat import DRIFT_SCENARIOS, STRUCTURAL_CHECKS, drift_lines, reply_language, run_drift
 from local_chat import EMPTY_REPLY, ChatError
+from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_reminder, system_prompt
 
 
 def predicate(case, label):
@@ -340,6 +342,180 @@ class AccountingTests(unittest.TestCase):
                 "The 72-point rubric is scored separately by review and is not part of these checks.",
             ],
         )
+
+
+SPANISH = "¡Qué bien! El libro es muy bueno y también los personajes."
+ENGLISH = "That is great, and it is nice to finish the book you started."
+
+
+def run_main(argv, stream):
+    """Run evaluate_chat.main() without Ollama and return its exit code and printed output."""
+    with unittest.mock.patch.object(evaluate_chat, "check_ollama", return_value=False), \
+            unittest.mock.patch.object(evaluate_chat, "stream_reply", stream), \
+            unittest.mock.patch("sys.argv", ["evaluate_chat.py", *argv]), \
+            unittest.mock.patch("builtins.print") as printed:
+        code = evaluate_chat.main()
+    return code, "\n".join(str(call.args[0]) for call in printed.call_args_list if call.args)
+
+
+def always(text):
+    return lambda args, messages: [text]
+
+
+class DetectorTests(unittest.TestCase):
+    def test_clear_samples(self):
+        for text, expected in [
+            (SPANISH, "es"),
+            ("La capital de Japón es Tokio.", "es"),
+            ("Que ótimo! Você terminou o livro, e isso é muito bom.", "pt"),
+            ("A capital do Japão é Tóquio, uma cidade muito grande.", "pt"),
+            ("我终于读完了那本书，感觉很好。", "zh"),
+            ("东京。", "zh"),
+            (ENGLISH, "en"),
+            ("Your name is José.", "en"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(reply_language(text), expected)
+
+    def test_neutral_ambiguous_and_unsupported_text_is_not_labelled(self):
+        for text in [
+            "", "8.", "Riley.", "Tokyo!", "Que casa grande.", "Claro que sim.", "Mabuti naman ako, salamat.",
+            "これは日本語の文章です。", "Привет, как дела?",
+        ]:
+            with self.subTest(text=text):
+                self.assertIsNone(reply_language(text))
+
+
+class LanguageGateTests(unittest.TestCase):
+    def test_gate_fails_on_intermediate_turn_drift(self):
+        cases = [("transition", ["first", "second"], "c")]
+        stream = FakeStream({"first": ENGLISH, "second": SPANISH})
+        args = SimpleNamespace(model="test-model", max_tokens=512, temperature=0)
+        report = run_cases(args, stream, cases=cases, checks=STRUCTURAL_CHECKS, emit=lambda line: None, language="es")
+        self.assertEqual((report.language_replies, len(report.off_language), report.needs_review), (2, 1, []))
+        self.assertIn("turn 1 [en]", report.off_language[0])
+
+        replies = {prompt: SPANISH for _, prompts, _ in CASES for prompt in prompts}
+        self.assertEqual(run_main(["--language", "es"], FakeStream(replies))[0], 0)
+        replies["I play guitar."] = ENGLISH  # only the first turn of a three-turn case
+        code, output = run_main(["--language", "es"], FakeStream(replies))
+        self.assertEqual(code, 1)
+        turns = sum(len(prompts) for _, prompts, _ in CASES)
+        self.assertIn(f"1 of {turns} replies off-language", output)
+        self.assertIn("13 correct a hobby, turn 1 [en]", output)
+
+    def test_non_english_run_requests_the_language_and_keeps_only_structural_checks(self):
+        sent = []
+
+        def stream(args, messages):
+            sent.append(messages)
+            return ["Riley."]
+
+        code, output = run_main(["--language", "zh"], stream)
+        self.assertEqual(code, 0)  # needs review alone does not fail
+        self.assertIn("Language: Simplified Chinese", output)
+        self.assertIn("Expected: Replies naturally in Simplified Chinese.", output)
+        self.assertIn("Needs review:", output)
+        self.assertNotRegex(output, r"(PASS|FAIL) mentions")
+        for messages in sent:
+            self.assertEqual(messages[0]["content"], system_prompt(DEFAULT_MODEL, "zh"))
+            self.assertEqual(messages[-2], language_reminder("zh"))
+
+    def test_structural_checks_accept_chinese_punctuation(self):
+        def passes(case, text):
+            return all(check(text) for _, check in STRUCTURAL_CHECKS[case])
+
+        self.assertEqual(sentence_count("天空是蓝色的。真的！为什么？"), 3)
+        self.assertTrue(passes("short answer", "因为蓝光被散射。"))
+        self.assertFalse(passes("revise length", "图书馆很安静。书很多。"))
+        self.assertTrue(passes("necessary question", "错误信息是什么？"))
+        self.assertTrue(passes("requested question", "你喜欢什么？"))
+        self.assertFalse(passes("requested question", "你好吗？你喜欢什么?"))
+        self.assertEqual(set(STRUCTURAL_CHECKS), {
+            "short answer", "requested bullets", "creative response", "revise length", "unknown exact number",
+            "necessary question", "requested question",
+        })
+
+    def test_english_runs_check_languages_only_when_asked_and_do_not_fail_on_them(self):
+        replies = {prompt: SPANISH for _, prompts, _ in CASES for prompt in prompts}
+        code, output = run_main([], FakeStream(replies))
+        self.assertEqual(code, 0)
+        self.assertNotIn("Language", output)
+        code, output = run_main(["--language", "en"], FakeStream(replies))
+        self.assertEqual(code, 0)
+        self.assertIn("Language: English", output)
+        self.assertIn("Language check: FAIL (detected es)", output)
+        self.assertIn("mentions Tokyo", output)
+
+
+class DriftTests(unittest.TestCase):
+    def test_off_language_fails(self):
+        code, output = run_main(["--language", "es", "--drift", "2"], always(ENGLISH))
+        self.assertEqual(code, 1)
+        self.assertIn("Language: Spanish", output)
+        self.assertIn("Run 2 [en]:", output)
+        self.assertIn("Off-language:", output)
+
+    def test_needs_review_alone_passes_and_is_listed(self):
+        code, output = run_main(["--language", "pt", "--drift", "1"], always("8."))
+        self.assertEqual(code, 0)
+        self.assertIn("Needs review:", output)
+        self.assertNotIn("Off-language:", output)
+
+    def test_generation_failure_fails(self):
+        def stream(args, messages):
+            raise ChatError("down")
+
+        self.assertEqual(run_main(["--drift", "1"], stream)[0], 1)
+
+    def test_uses_app_defaults(self):
+        calls = []
+
+        def stream(args, messages):
+            calls.append((args, messages))
+            return [ENGLISH]
+
+        self.assertEqual(run_main(["--drift", "3"], stream)[0], 0)
+        self.assertEqual(len(calls), 18)
+        self.assertEqual(DEFAULT_MAX_TOKENS, 2048)
+        for args, messages in calls:
+            self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, 2048, True))
+            self.assertEqual(messages[0]["content"], system_prompt(DEFAULT_MODEL))
+
+    def test_counts_replies_that_quote_the_example(self):
+        replies = iter([
+            "I said: Nice. It feels good to finish a book that took a while.",
+            "Dije: \"Qué bien. Se siente genial terminar\nun libro que te llevó un tiempo\".",
+            "我说：真不错。读完一本花了不少时间的书，感觉很好！",
+            "Eu disse: Que bom. É ótimo terminar um livro que levou um tempo.",
+            "Qué bien, terminaste el libro.",
+            "8.",
+        ])
+        args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
+        results = run_drift(args, lambda args, messages: [next(replies, "8.")], "es", 6, emit=lambda line: None)
+        self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0])
+        lines = drift_lines(results)
+        self.assertTrue(lines[1].endswith("quotes example"))
+        self.assertTrue(lines[2].startswith("native prompt"))
+        self.assertTrue(lines[2].endswith(" 4"))
+
+    def test_quoting_the_example_does_not_change_the_exit_code(self):
+        code, output = run_main(["--drift", "1"], always("It feels good to finish a book, and that is great."))
+        self.assertEqual(code, 0)
+        self.assertIn("quotes example", output)
+
+    def test_detector_is_shared_with_the_app(self):
+        import local_chat
+
+        self.assertIs(evaluate_chat.reply_language, local_chat.detect_language)
+
+    def test_scenarios_use_text_foreign_to_the_target(self):
+        for code in LANGUAGES:
+            with self.subTest(code=code):
+                scenarios = {name: (history, prompt) for name, history, prompt in DRIFT_SCENARIOS[code]}
+                self.assertEqual(len(scenarios), 6)
+                self.assertIn(reply_language(scenarios["native prompt"][1]), (code, None))
+                self.assertNotEqual(reply_language(scenarios["foreign history"][0][1]["content"]), code)
 
 
 if __name__ == "__main__":

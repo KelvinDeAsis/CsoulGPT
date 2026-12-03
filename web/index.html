@@ -27,6 +27,20 @@
     <footer>
       <form class="composer" id="composer">
         <textarea rows="1" maxlength="30000" id="message" aria-label="Message CsoulGPT" placeholder="Message CsoulGPT"></textarea>
+        <div class="reply-language">
+          <button id="reply-language" type="button" aria-label="Reply language: English" title="Reply language: English"
+                  aria-haspopup="menu" aria-expanded="false" aria-controls="reply-language-menu">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <ellipse cx="12" cy="12" rx="4" ry="9"/>
+              <path d="M3 12h18"/>
+            </svg>
+            <span id="reply-language-code">EN</span>
+          </button>
+          <div id="reply-language-menu" role="menu" aria-label="Reply language" hidden>
+            <div class="reply-language-heading" aria-hidden="true">Reply language</div>
+          </div>
+        </div>
         <button class="send" type="submit" aria-label="Send message" disabled><span aria-hidden="true">↑</span></button>
       </form>
       <div class="note" id="status" role="status"></div>

@@ -15,6 +15,8 @@ from local_chat import (
     LANGUAGE_REMINDER, MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyTruncated, chat, chat_messages, check_ollama, conversation,
     message_cost, ollama_endpoint, retry_budget, stream_reply, supports_thinking,
 )
+from local_chat import APPROVED_LANGUAGES, LANGUAGES, NATIVE_REMINDERS, language_reminder, system_prompt
+from local_chat import detect_language, has_tagalog_words, needs_reminder, suggested_language
 
 
 def arguments(prompt=None):
@@ -277,7 +279,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
                 messages = chat_messages(history, prompt, 256, partial, model=DEFAULT_MODEL)
                 self.assertEqual(sum(item is LANGUAGE_REMINDER for item in messages), 1)
                 self.assertIs(messages[-2], LANGUAGE_REMINDER)
-        for history, prompt in [(english, "What do I play?"), ([], "Kumusta? Sagutin mo ako sa Tagalog.")]:
+        for history, prompt in [(english, "What do I play?"), ([], "Wie geht es dir heute?")]:
             with self.subTest(prompt=prompt):
                 messages = chat_messages(history, prompt, 256, model=DEFAULT_MODEL)
                 self.assertEqual(messages, [messages[0], *history, {"role": "user", "content": prompt}])
@@ -909,6 +911,453 @@ class BrowserServerTests(IsolatedEnvironmentTests):
                 thread.join(5)
         http.assert_not_called()
         https.assert_not_called()
+
+
+ALL_LANGUAGES = ("en", "es", "zh", "pt")
+NON_ENGLISH = ("es", "zh", "pt")
+
+
+ENGLISH_EXAMPLE_TEXT = (
+    "Example: 'I finally finished that book.' Reply: 'Nice. It feels good to finish a book that took a while.' "
+    "Example: 'What is 5 plus 3?' Reply: '8.'"
+)
+TRANSLATED = {
+    "es": "Example: 'Por fin terminé ese libro.' Reply: 'Qué bien. Se siente genial terminar un libro que te llevó un tiempo.' "
+          "Example: '¿Cuánto es 5 más 3?' Reply: '8.'",
+    "zh": "Example: '我终于读完了那本书。' Reply: '真不错。读完一本花了不少时间的书，感觉很好。' "
+          "Example: '5 加 3 等于几？' Reply: '8。'",
+    "pt": "Example: 'Finalmente terminei aquele livro.' Reply: 'Que bom. É ótimo terminar um livro que levou um tempo.' "
+          "Example: 'Quanto é 5 mais 3?' Reply: '8.'",
+}
+SPANISH_PROMPT = "¿Cuál es la capital de Japón? Responde en una frase."
+CHINESE_PROMPT = "我终于读完了那本书。"
+PORTUGUESE_PROMPT = "Finalmente terminei o livro, e isso é muito bom."
+TAGALOG_PROMPT = "Kumusta? Sagutin mo ako sa Tagalog."
+ENGLISH_PROMPT = "That is great, and it is nice to finish the book you started."
+ORDINARY_ENGLISH = (
+    "Mo Salah scored", "I sa w it", "Ka-ching!", "ok ba", "ano", "Who is Sino-Japanese history about?",
+    "Hey, how's it going?", "I finally finished the book I started last month.", "What is the capital of Japan?",
+    "Give me exactly three bullet points for taking better notes.", "Ko ko ko!", "Tell me about Po, the panda.",
+    "Sangria and mangoes sound good.",
+)
+TAGALOG_MESSAGES = (TAGALOG_PROMPT, "Salamat po!", "Ano ang pangalan mo?", "SALAMAT PO", "kamusta ka")
+
+
+def approved(*codes):
+    """Fix the approved languages, so these tests do not depend on which ones passed the gate."""
+    return patch("local_chat.APPROVED_LANGUAGES", codes or ALL_LANGUAGES)
+
+
+class ReplyLanguageTests(IsolatedEnvironmentTests):
+    def test_default_and_explicit_english_match_main_messages(self):
+        system = {"role": "system", "content": (
+            "You are CsoulGPT, a friendly AI chatbot for casual conversation, running on Liquid AI's LFM 2.5 8B model via Ollama. "
+            "Write every reply in English, including when the user requests another language. "
+            "Give just the answer, with no extra offer or follow-up question. "
+            "The only exceptions are when the user asks for a question or when you need a detail to do the task. "
+            "For small talk, acknowledge what the user said in one or two sentences. "
+            "Example: 'I finally finished that book.' Reply: 'Nice. It feels good to finish a book that took a while.' "
+            "Example: 'What is 5 plus 3?' Reply: '8.' "
+            "Match the requested length and format. Keep earlier constraints and use the latest correction. "
+            "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
+        )}
+        reminder = {
+            "role": "system",
+            "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
+        }
+        plain = [{"role": "user", "content": "I play guitar."}, {"role": "assistant", "content": "Fun."}]
+        accented = [{"role": "user", "content": "Olá!"}, {"role": "assistant", "content": "Hello."}]
+        chinese = [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好！"}]
+        ask = {"role": "user", "content": "What did I say?"}
+        part = {"role": "assistant", "content": "Part one"}
+        carry_on = {"role": "user", "content": CONTINUE_PROMPT}
+        for history, prompt, partial, expected in [
+            ([], ask["content"], None, [system, ask]),
+            (plain, ask["content"], None, [system, *plain, ask]),
+            (accented, ask["content"], None, [system, *accented, reminder, ask]),
+            (chinese + plain, ask["content"], None, [system, *chinese, *plain, reminder, ask]),
+            ([], "José is here", None, [system, reminder, {"role": "user", "content": "José is here"}]),
+            (plain, ask["content"], "Part one", [system, *plain, ask, part, carry_on]),
+            (accented, ask["content"], "Part one", [system, *accented, ask, part, reminder, carry_on]),
+        ]:
+            for options in ({}, {"language": "en"}):
+                with self.subTest(history=history, prompt=prompt, partial=partial, options=options):
+                    messages = chat_messages(history, prompt, 256, partial, model=DEFAULT_MODEL, **options)
+                    self.assertEqual(messages, expected)
+
+    def test_system_prompt_names_each_selected_language(self):
+        english = system_prompt(DEFAULT_MODEL)
+        self.assertEqual(system_prompt(DEFAULT_MODEL, "en"), english)
+        for code in NON_ENGLISH:
+            with self.subTest(code=code):
+                text = system_prompt(DEFAULT_MODEL, code)
+                rule = f"Write every reply in {LANGUAGES[code]}, including when the user writes in or requests another language."
+                examples = f"{TRANSLATED[code]} These examples only show the style. They are not part of this conversation."
+                self.assertEqual(text, english.replace(
+                    "Write every reply in English, including when the user requests another language.", rule,
+                ).replace(ENGLISH_EXAMPLE_TEXT, examples))
+                self.assertIn(examples, text)
+                self.assertNotIn("It feels good to finish a book", text)
+                self.assertNotIn("What is 5 plus 3?", text)
+                self.assertIn(rule, text)
+                self.assertNotIn("reply in English", text)
+        for call in (
+            lambda: system_prompt(DEFAULT_MODEL, "xx"),
+            lambda: language_reminder("xx"),
+            lambda: chat_messages([], "Hi", 256, model=DEFAULT_MODEL, language="xx"),
+        ):
+            with self.assertRaises(ValueError):
+                call()
+
+    def test_non_english_reminder_is_always_sent_once_just_before_the_latest_user_message(self):
+        self.assertIs(language_reminder("en"), LANGUAGE_REMINDER)
+        history = [{"role": "user", "content": "I like chess."}, {"role": "assistant", "content": "Nice."}]
+        for code in NON_ENGLISH:
+            reminder = {"role": "system", "content": NATIVE_REMINDERS.get(code, (
+                f"Reply in {LANGUAGES[code]} only, even if the user writes in another language "
+                "or earlier replies were in another language."
+            ))}
+            for earlier, partial in [([], None), (history, None), (history * 2, None), (history, "Part one")]:
+                with self.subTest(code=code, turns=len(earlier), partial=partial):
+                    messages = chat_messages(earlier, "Hi", 256, partial, model=DEFAULT_MODEL, language=code)
+                    self.assertEqual(messages.count(reminder), 1)
+                    self.assertEqual(messages[-2], reminder)
+                    self.assertEqual(messages[-1]["role"], "user")
+                    self.assertEqual([item["role"] for item in messages].count("system"), 2)
+
+    def test_selected_reminder_is_budgeted_once(self):
+        older = [{"role": "user", "content": "I like tea."}, {"role": "assistant", "content": "Nice."}]
+        newer = [{"role": "user", "content": "I play guitar."}, {"role": "assistant", "content": "Fun."}]
+        latest = {"role": "user", "content": "What do I like?"}
+        for code in NON_ENGLISH:
+            with self.subTest(code=code):
+                system = {"role": "system", "content": system_prompt(DEFAULT_MODEL, code)}
+                reminder = language_reminder(code)
+                base = CONTEXT_LENGTH - CONTEXT_RESERVE - sum(map(message_cost, [system, reminder, latest]))
+
+                def build(history, max_tokens):
+                    return chat_messages(history, latest["content"], max_tokens, model=DEFAULT_MODEL, language=code)
+
+                self.assertEqual(build([], base), [system, reminder, latest])
+                with self.assertRaisesRegex(ChatError, "too long"):
+                    build([], base + 1)
+                fits = base - sum(map(message_cost, older + newer))
+                self.assertEqual(build(older + newer, fits), [system, *older, *newer, reminder, latest])
+                self.assertEqual(build(older + newer, fits + 1), [system, *newer, reminder, latest])
+
+    def test_the_reminder_decision_can_be_replaced_for_measurements(self):
+        with patch("local_chat.needs_reminder", return_value=False):
+            messages = chat_messages([], "Olá", 256, model=DEFAULT_MODEL, language="es")
+        self.assertEqual([item["role"] for item in messages], ["system", "user"])
+
+    def test_cjk_history_trims_whole_exchanges(self):
+        history = []
+        for number in range(6):
+            history += [
+                {"role": "user", "content": f"{number}" + "我喜欢读书。" * 40},
+                {"role": "assistant", "content": "读书很好。" * 40},
+            ]
+        messages = chat_messages(history, "你记得什么？", 2048, model=DEFAULT_MODEL, language="zh")
+        kept = conversation(messages)[:-1]
+        self.assertTrue(0 < len(kept) < len(history))
+        self.assertEqual(len(kept) % 2, 0)
+        self.assertEqual(kept, history[-len(kept):])
+        room = CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE
+        self.assertLessEqual(sum(map(message_cost, messages)), room)
+        next_older = history[-len(kept) - 2:-len(kept)]
+        self.assertGreater(sum(map(message_cost, messages + next_older)), room)
+
+    def test_non_english_retry_keeps_the_reminder(self):
+        messages = chat_messages([], "Hi", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL, language="es")
+        with ollama_replies(cap_no_text(), chat_stream("Hola")) as (_, connections):
+            self.assertEqual(list(stream_reply(auto_arguments(), messages)), ["Hola"])
+        retry = sent_body(connections[1])
+        self.assertEqual(retry["messages"][1:], messages[1:])
+        self.assertEqual(retry["messages"][-2], language_reminder("es"))
+        self.assertEqual(retry["options"]["num_predict"], retry_budget(retry["messages"]))
+
+    def run_chat(self, inputs, args=None, replies=()):
+        """Run the interactive loop; each reply is text, or None for a cut-off one."""
+        sent = []
+        replies = iter(replies)
+
+        def reply(args, messages):
+            sent.append(messages)
+            text = next(replies, "Reply")
+            yield text or "Part"
+            if text is None:
+                raise ReplyTruncated()
+
+        output = io.StringIO()
+        with approved(), patch("builtins.input", side_effect=[*inputs, "/exit"]):
+            with patch("local_chat.stream_reply", side_effect=reply), redirect_stdout(output):
+                self.assertEqual(chat(args or arguments()), 0)
+        return sent, output.getvalue()
+
+    def test_non_english_reminder_is_not_saved_and_continue_sends_one_copy(self):
+        args = SimpleNamespace(**vars(arguments()), language="es")
+        sent, _ = self.run_chat(["Hi", "/continue", "Bye"], args, [None, "Fin"])
+        for messages in sent:
+            self.assertEqual(messages.count(language_reminder("es")), 1)
+            self.assertEqual(messages[-2], language_reminder("es"))
+        self.assertEqual(sent[2][1:], [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Part\nFin"},
+            language_reminder("es"),
+            {"role": "user", "content": "Bye"},
+        ])
+
+    def test_language_command_shows_switches_and_rejects(self):
+        sent, output = self.run_chat(["/language", "Hi", "/language es", "/language xx", "/language", "Again"])
+        self.assertIn("/language", output.splitlines()[1])
+        self.assertIn("Reply language: English (en). Available: en, es, zh, pt.", output)
+        self.assertIn("Reply language: Spanish.", output)
+        self.assertIn("Unknown reply language. Use /language with one of: en, es, zh, pt.", output)
+        self.assertIn("Reply language: Spanish (es).", output)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0][0]["content"], system_prompt(DEFAULT_MODEL))
+        self.assertEqual(sent[1][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
+        self.assertEqual([item["content"] for item in conversation(sent[1])], ["Hi", "Reply", "Again"])
+
+    def test_pending_continue_keeps_the_original_language(self):
+        sent, _ = self.run_chat(
+            ["Hi", "/language es", "/continue", "/language zh", "/continue", "Next"], replies=[None, None, "Done"],
+        )
+        for messages in sent[:3]:
+            self.assertEqual(messages[0]["content"], system_prompt(DEFAULT_MODEL))
+            self.assertNotIn(language_reminder("es"), messages)
+        self.assertEqual(sent[3][0]["content"], system_prompt(DEFAULT_MODEL, "zh"))
+
+
+class ApprovedLanguageTests(IsolatedEnvironmentTests):
+    def test_portuguese_is_held_back_but_still_buildable(self):
+        import main
+
+        self.assertEqual(APPROVED_LANGUAGES, ("en", "es", "zh"))
+        self.assertIn("pt", LANGUAGES)
+        messages = chat_messages([], "Oi", 256, model=DEFAULT_MODEL, language="pt")
+        self.assertIn(TRANSLATED["pt"], messages[0]["content"])
+        with patch("browser_chat.stream_reply") as stream:
+            events = BrowserServerTests.post_events(self, {"prompt": "Oi", "history": [], "language": "pt"})
+        self.assertIn("error", events[0])
+        stream.assert_not_called()
+        errors = io.StringIO()
+        with patch("sys.argv", ["main.py", "chat", "--language", "pt"]), redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as caught:
+                main.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("invalid choice", errors.getvalue())
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=["/language pt", "/exit"]), redirect_stdout(output):
+            self.assertEqual(chat(arguments()), 0)
+        self.assertIn("Unknown reply language. Use /language with one of: en, es, zh.", output.getvalue())
+
+    def test_missing_english_prompt_text_cannot_be_skipped_silently(self):
+        for name in ("ENGLISH_RULE", "ENGLISH_EXAMPLES"):
+            with self.subTest(name=name), patch(f"local_chat.{name}", "text that is not in the prompt"):
+                with self.assertRaises(RuntimeError):
+                    system_prompt(DEFAULT_MODEL, "es")
+                self.assertIn(ENGLISH_EXAMPLE_TEXT, system_prompt(DEFAULT_MODEL))
+
+
+class TagalogReminderTests(IsolatedEnvironmentTests):
+    def test_tagalog_words_trigger_the_english_reminder(self):
+        for text in TAGALOG_MESSAGES:
+            with self.subTest(text=text):
+                self.assertTrue(has_tagalog_words(text))
+                messages = chat_messages([], text, 256, model=DEFAULT_MODEL)
+                self.assertEqual(messages[1:], [LANGUAGE_REMINDER, {"role": "user", "content": text}])
+
+    def test_ordinary_english_is_unchanged(self):
+        for text in ORDINARY_ENGLISH:
+            with self.subTest(text=text):
+                self.assertFalse(has_tagalog_words(text))
+                messages = chat_messages([], text, 256, model=DEFAULT_MODEL)
+                self.assertEqual(messages, [
+                    {"role": "system", "content": system_prompt(DEFAULT_MODEL)}, {"role": "user", "content": text},
+                ])
+
+    def test_two_different_words_are_needed_within_one_message(self):
+        self.assertFalse(has_tagalog_words("mo Mo MO"))
+        separate = [{"role": "user", "content": "Mo Salah scored"}, {"role": "assistant", "content": "ok ba"}]
+        self.assertFalse(needs_reminder("en", separate))
+        history = [{"role": "user", "content": "Salamat po!"}, {"role": "assistant", "content": "You're welcome."}]
+        messages = chat_messages(history, "What did I say?", 256, model=DEFAULT_MODEL)
+        self.assertEqual(messages[-2], LANGUAGE_REMINDER)
+
+
+class SuggestionTests(IsolatedEnvironmentTests):
+    post_events = BrowserServerTests.post_events
+
+    def test_detector_labels_prompts(self):
+        for text, expected in [
+            (SPANISH_PROMPT, "es"), (CHINESE_PROMPT, "zh"), (PORTUGUESE_PROMPT, "pt"), (ENGLISH_PROMPT, "en"),
+            (TAGALOG_PROMPT, None), ("Hi", None),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(detect_language(text), expected)
+
+    def test_only_english_mode_offers_an_approved_language(self):
+        for prompt, language, expected in [
+            (SPANISH_PROMPT, "en", "es"), (CHINESE_PROMPT, "en", "zh"), (PORTUGUESE_PROMPT, "en", None),
+            (TAGALOG_PROMPT, "en", None), (ENGLISH_PROMPT, "en", None), ("Hi", "en", None),
+            (SPANISH_PROMPT, "es", None), (SPANISH_PROMPT, "zh", None), (CHINESE_PROMPT, "es", None),
+        ]:
+            with self.subTest(prompt=prompt, language=language):
+                self.assertEqual(suggested_language(prompt, language), expected)
+
+    def events(self, payload, chunks=("ok",), error=None):
+        def stream(*_):
+            yield from chunks
+            if error:
+                raise error
+
+        with patch("browser_chat.stream_reply", side_effect=stream):
+            return self.post_events({"history": [], **payload})
+
+    def test_browser_done_event_carries_the_suggestion(self):
+        for payload, done in [
+            ({"prompt": SPANISH_PROMPT}, {"done": True, "suggest": "es"}),
+            ({"prompt": f"  {CHINESE_PROMPT} ", "language": "en"}, {"done": True, "suggest": "zh"}),
+            ({"prompt": PORTUGUESE_PROMPT}, {"done": True}),
+            ({"prompt": TAGALOG_PROMPT}, {"done": True}),
+            ({"prompt": ENGLISH_PROMPT}, {"done": True}),
+            ({"prompt": SPANISH_PROMPT, "language": "es"}, {"done": True}),
+            ({"prompt": SPANISH_PROMPT, "partial": "Part one"}, {"done": True}),
+        ]:
+            with self.subTest(payload=payload):
+                self.assertEqual(self.events(payload), [{"text": "ok"}, done])
+
+    def test_browser_truncated_and_failed_replies(self):
+        cut = ReplyTruncated("limit")
+        self.assertEqual(
+            self.events({"prompt": SPANISH_PROMPT}, error=cut),
+            [{"text": "ok"}, {"done": True, "truncated": True, "suggest": "es"}],
+        )
+        self.assertEqual(
+            self.events({"prompt": SPANISH_PROMPT, "partial": "Part one"}, error=cut),
+            [{"text": "ok"}, {"done": True, "truncated": True}],
+        )
+        for chunks, error, expected in [
+            (("ok",), ChatError("down"), [{"text": "ok"}, {"error": "down"}]),
+            ((), cut, [{"error": NO_TEXT_LIMIT}]),
+            ((), None, [{"error": "The model returned no answer. Try again."}]),
+        ]:
+            with self.subTest(expected=expected):
+                self.assertEqual(self.events({"prompt": SPANISH_PROMPT}, chunks, error), expected)
+
+    def run_chat(self, inputs, replies=(), args=None):
+        """Run chat(); each reply is text, None for a cut-off one, or an exception."""
+        replies = iter(replies)
+
+        def stream(*_):
+            text = next(replies, "Reply")
+            if isinstance(text, BaseException):
+                raise text
+            yield text or "Part"
+            if text is None:
+                raise ReplyTruncated()
+
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=[*inputs, "/exit"]), patch("local_chat.stream_reply", side_effect=stream):
+            with redirect_stdout(output), redirect_stderr(io.StringIO()):
+                code = chat(args or arguments())
+        return code, output.getvalue()
+
+    def test_interactive_chat_prints_one_tip(self):
+        for prompt, tip in [
+            (SPANISH_PROMPT, "Tip: type /language es to get replies in Spanish."),
+            (CHINESE_PROMPT, "Tip: type /language zh to get replies in Simplified Chinese."),
+        ]:
+            with self.subTest(prompt=prompt):
+                _, output = self.run_chat([prompt])
+                self.assertEqual(output.count("Tip:"), 1)
+                self.assertIn(f"Bot> Reply\n{tip}\n", output)
+
+    def test_interactive_chat_prints_no_tip_when_there_is_nothing_to_offer(self):
+        for inputs, replies in [
+            ([PORTUGUESE_PROMPT], ()), ([TAGALOG_PROMPT], ()), ([ENGLISH_PROMPT], ()),
+            (["/language es", SPANISH_PROMPT], ()), ([SPANISH_PROMPT], [ChatError("down")]),
+            ([SPANISH_PROMPT], [KeyboardInterrupt()]), ([SPANISH_PROMPT], ["  "]),
+        ]:
+            with self.subTest(inputs=inputs, replies=replies):
+                self.assertNotIn("Tip:", self.run_chat(inputs, replies)[1])
+
+    def test_continue_adds_no_second_tip(self):
+        _, output = self.run_chat([SPANISH_PROMPT, "/continue", "/continue"], [None, None, "Fin"])
+        self.assertEqual(output.count("Tip:"), 1)
+
+    def test_one_shot_prints_no_tip(self):
+        code, output = self.run_chat([], args=arguments(SPANISH_PROMPT))
+        self.assertEqual((code, output), (0, "Reply\n"))
+
+
+class BrowserLanguageTests(IsolatedEnvironmentTests):
+    post_events = BrowserServerTests.post_events
+
+    def post_language(self, **extra):
+        with patch("browser_chat.stream_reply", side_effect=lambda *_: (chunk for chunk in ["ok"])) as stream:
+            events = self.post_events({"prompt": "Hi", "history": [], **extra})
+        return events, stream
+
+    def test_missing_null_and_approved_languages_reach_chat_messages(self):
+        for extra, code in [({}, "en"), ({"language": None}, "en"), ({"language": "en"}, "en"), ({"language": "es"}, "es")]:
+            with self.subTest(extra=extra), patch("browser_chat.APPROVED_LANGUAGES", ALL_LANGUAGES):
+                events, stream = self.post_language(**extra)
+                self.assertEqual(events, [{"text": "ok"}, {"done": True}])
+                self.assertEqual(stream.call_args.args[1], chat_messages([], "Hi", 256, model=DEFAULT_MODEL, language=code))
+                self.assertFalse(hasattr(stream.call_args.args[0], "language"))
+
+    def test_unapproved_and_non_string_languages_are_rejected(self):
+        error = [{"error": "The message could not be read or was too large. Try a shorter message."}]
+        for value in ("xx", "", "EN", 1, True, ["es"], {"code": "es"}):
+            with self.subTest(value=value):
+                events, stream = self.post_language(language=value)
+                self.assertEqual(events, error)
+                stream.assert_not_called()
+
+    def test_removed_candidate_is_rejected_by_the_api_but_can_still_be_evaluated(self):
+        from evaluate_chat import run_cases
+
+        sent = []
+        with patch("browser_chat.APPROVED_LANGUAGES", ("en",)), approved("en"):
+            events, stream = self.post_language(language="es")
+            self.assertIn("error", events[0])
+            stream.assert_not_called()
+            run_cases(
+                arguments(), lambda args, messages: sent.append(messages) or ["Hola."],
+                cases=[("greeting", ["Hi"], "c")], emit=lambda line: None, language="es",
+            )
+        self.assertEqual(sent[0][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
+
+
+class LanguageFlagTests(IsolatedEnvironmentTests):
+    def parsed(self, argv):
+        import main
+
+        with patch("sys.argv", ["main.py", *argv]), patch("main.APPROVED_LANGUAGES", ALL_LANGUAGES), \
+                patch("main.supports_thinking", return_value=False), patch("main.check_ollama", return_value=False), \
+                patch("main.chat", return_value=0) as chat_command, patch("browser_chat.serve", return_value=0) as serve:
+            self.assertEqual(main.main(), 0)
+        return (chat_command if argv[0] == "chat" else serve).call_args.args[0]
+
+    def test_language_flag_reaches_chat(self):
+        self.assertEqual(self.parsed(["chat"]).language, "en")
+        self.assertEqual(self.parsed(["chat", "--language", "es"]).language, "es")
+        self.assertEqual(self.parsed(["web", "--no-browser"]).language, "en")
+
+    def test_language_flag_is_rejected_where_unsupported(self):
+        for argv in (["chat", "--language", "xx"], ["web", "--language", "es"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    self.parsed(argv)
+                self.assertEqual(caught.exception.code, 2)
+
+    def test_one_shot_prompt_uses_the_selected_language(self):
+        args = SimpleNamespace(**vars(arguments("Hi")), language="pt")
+        with patch("local_chat.stream_reply", return_value=iter(["Oi"])) as stream, redirect_stdout(io.StringIO()):
+            self.assertEqual(chat(args), 0)
+        self.assertEqual(stream.call_args.args[1], chat_messages([], "Hi", 256, model=DEFAULT_MODEL, language="pt"))
 
 
 class CommandLineTests(IsolatedEnvironmentTests):
