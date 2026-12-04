@@ -53,9 +53,10 @@ APPROVED_LANGUAGES = ("en", "es", "zh")
 ENGLISH_RULE = "Write every reply in English, including when the user requests another language."
 EXAMPLE_PAIR = "Example: '{}' Reply: '{}'"
 # Only an arithmetic example. A second one, a small-talk exchange about a book, was removed
-# because the model quoted its reply when asked what it had just said. "just acknowledge" in the
-# small-talk rule keeps small talk as short as it was with that example. A stricter "without a
-# question" there also stopped the questions that ask for a missing detail.
+# because the model quoted its reply when asked what it had just said. Without it, small talk
+# drew more follow-up questions; "with no question unless you need a detail" in the small-talk
+# rule brings them back down. A plain "without a question" also stopped the questions that ask
+# for a missing detail.
 ENGLISH_EXAMPLES = EXAMPLE_PAIR.format("What is 5 plus 3?", "8.")
 # The same example for the other reply languages: message, reply.
 TRANSLATED_EXAMPLES = {
@@ -69,7 +70,7 @@ SYSTEM_PROMPT = (
     f"{ENGLISH_RULE} "
     "Give just the answer, with no extra offer or follow-up question. "
     "The only exceptions are when the user asks for a question or when you need a detail to do the task. "
-    "For small talk, just acknowledge what the user said in one or two sentences. "
+    "For small talk, acknowledge what the user said in one or two sentences, with no question unless you need a detail. "
     f"{ENGLISH_EXAMPLES} "
     "Match the requested length and format. Keep earlier constraints and use the latest correction. "
     "If you don't know something, say so. Don't invent facts, memories, or personal experiences."

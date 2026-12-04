@@ -1872,7 +1872,7 @@ class ReplyLanguageTests(IsolatedEnvironmentTests):
             "Write every reply in English, including when the user requests another language. "
             "Give just the answer, with no extra offer or follow-up question. "
             "The only exceptions are when the user asks for a question or when you need a detail to do the task. "
-            "For small talk, just acknowledge what the user said in one or two sentences. "
+            "For small talk, acknowledge what the user said in one or two sentences, with no question unless you need a detail. "
             "Example: 'What is 5 plus 3?' Reply: '8.' "
             "Match the requested length and format. Keep earlier constraints and use the latest correction. "
             "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
