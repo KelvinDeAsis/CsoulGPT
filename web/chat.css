@@ -21,6 +21,10 @@
   .assistant { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0 0 35px; }
   .assistant p:last-child { margin-bottom: 0; }
   .assistant strong { font-weight: 600; }
+  .assistant :is(h3, h4, h5, h6) { font-size: 1em; margin: 0 0 8px; }
+  .assistant blockquote { border-left: 2px solid #474747; margin: 0 0 14px; padding-left: 12px; }
+  .assistant hr { width: 100%; border: 0; border-top: 1px solid #474747; margin: 0 0 14px; }
+  .reply-text { white-space: pre-line; }
   .assistant ol { margin: 0 0 14px; padding-left: 22px; }
   .assistant li { padding-left: 3px; margin-bottom: 6px; }
   footer { width: min(100%, 752px); padding: 8px 20px 13px; margin: 0 auto; }
@@ -61,6 +65,7 @@
   .user { white-space: pre-wrap; overflow-wrap: anywhere; }
   .assistant { overflow-wrap: anywhere; }
   .assistant ul { margin: 0 0 14px; padding-left: 22px; }
+  .assistant li > :is(ol, ul) { margin: 4px 0 0; }
   .assistant code { font-family: "Cascadia Mono", Consolas, monospace; background: #303030; border-radius: 4px; padding: 2px 4px; }
   .assistant pre { margin: 0 0 14px; padding: 13px; border-radius: 9px; background: #171717; overflow: auto; }
   .assistant pre code { background: none; padding: 0; }
