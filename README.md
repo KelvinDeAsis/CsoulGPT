@@ -133,7 +133,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 255 Python unit tests and 16 Node tests. All passed on December 5, 2026.
+From the repository root, run the 260 Python unit tests and 16 Node tests. All passed on December 5, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -204,7 +204,7 @@ Use `--language en|es|zh|pt` to run the 24 cases in the selected reply language 
 python -B .\evaluate_chat.py --recall 20 --language es
 ```
 
-`--recall N` runs the same three-turn chat N times in the selected language at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts piano, guitar, no answer, and generation failures.
+`--recall N` runs the same three-turn chat N times in the selected language at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
 
 ### Evaluate repeated replies
 
@@ -381,7 +381,7 @@ English matched the December 3 counts. Spanish hit the cap on case 10 (tea) and 
 
 PR #13 removed the book example, tightened the small-talk instruction, and told Spanish and Chinese chats to use details given in any language. It places the language reminder after a request for a different reply language. A direct request for a different supported language can now show the switch offer in any chat. The existing detected-language offer in English still applies when there is no detected language request.
 
-Live runs used Windows, an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b` with thinking on. Unless noted, they used temperature 0.7 and an initial 2,048-token reply limit. Before is `main` at `31dd4c0`. After is `113230a`. Language counts were reviewed by hand. A sentence in the selected language could quote an earlier foreign-language line and still count as a reply in the selected language.
+Live runs used Windows, an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b` with thinking on. Unless noted, they used temperature 0.7 and an initial 2,048-token reply limit. Before is `main` at `31dd4c0`. After is `113230a`. Later fixes from the pre-merge review changed only how language requests are detected; every measured message reached the model byte for byte as at `113230a`. Language counts were reviewed by hand. A sentence in the selected language could quote an earlier foreign-language line and still count as a reply in the selected language.
 
 **Fixed problems**
 

@@ -1,5 +1,6 @@
 """Stream conversation from a local Ollama model, replying in the selected language."""
 
+from bisect import bisect_left
 from contextlib import closing
 from difflib import SequenceMatcher
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -190,7 +191,8 @@ def _names(table):
     return "|".join(name for names in table.values() for name in names.split())
 
 
-_LATIN_LANGUAGE = rf"(?P<language>{_names(_LATIN_NAMES)})(?![\w-])"
+# "Simplified Chinese", the name the app shows, as well as plain "Chinese".
+_LATIN_LANGUAGE = rf"(?:(?:simplified|traditional|standard|mainland)[ \t]+)?(?P<language>{_names(_LATIN_NAMES)})(?![\w-])"
 _ENGLISH_VERB = (
     r"(?:answer(?:s|ed|ing)?|repl(?:y|ies|ied|ying)|respond(?:s|ed|ing)?|speak(?:s|ing)?|talk(?:s|ed|ing)?"
     r"|chat(?:s|ted|ting)?|continu(?:e|es|ed|ing))\b"
@@ -200,12 +202,27 @@ _SPANISH_VERB = (
 )
 _WORD = r"[\w'’-]+"
 # Text just before an English request that makes it not one: a negation ("don't ever answer
-# in ...") or a question about wording ("how do you answer ...").
+# in ...", "do not ever, under any circumstances, answer in ...") or a question about wording
+# ("how do you answer ..."). A comma may separate the words, so "I don't understand, answer in
+# English" is left alone too: a missed request only means no reminder and no offer.
 _ENGLISH_REFUSED = re.compile(
-    rf"(?:(?:\b(?:not|never|stop|without|avoid|cannot|dont|cant|wont)|n['’]t)(?:[ \t]+(?!please\b){_WORD}){{0,3}}"
-    r"|\bhow (?:to|(?:do|would|can|should|did) (?:i|you|we|they|one)))[ \t]+$",
+    rf"(?:(?:\b(?:not|never|stop|without|avoid|cannot|dont|cant|wont)|n['’]t)(?:[ \t,]+(?!please\b){_WORD}){{0,5}}"
+    r"|\bhow (?:to|(?:do|would|can|should|did) (?:i|you|we|they|one)))[ \t,]+$",
     re.IGNORECASE,
 )
+# A subject just before the verb ("she will answer in Spanish", "my friend always replies in
+# English", "él habla en inglés") tells about someone's replies instead of asking for one.
+# "I want you to answer in Spanish" still asks: "you" may not come in between.
+_NARRATED = re.compile(
+    r"\b(?:i|he|she|they|we|it|someone|everyone|nobody|my|his|her|their|our"
+    r"|él|el|ella|ellos|ellas|yo|nosotros|mi|su)(?:[ \t]+(?!you\b)[\w'’-]+){0,3}[ \t]+$",
+    re.IGNORECASE,
+)
+# How far before a request the negation and subject checks look, which keeps the scan linear.
+_LOOK_BACK = 120
+# A quoted stretch of a line. A single quote opens only after a non-letter and closes only
+# before one, so the apostrophes in "it's" or "don't" are not quotation marks.
+_QUOTED = re.compile(r"\"[^\"\n]*\"|“[^”\n]*”|«[^»\n]*»|「[^」\n]*」|(?<!\w)['‘][^'’\n]*?['’](?!\w)")
 
 
 class _RequestPattern(NamedTuple):
@@ -259,20 +276,11 @@ _CHINESE_PATTERNS = (
 # A line that starts like part of a transcript or a prompt, such as "SYSTEM:" or "[system]".
 _ROLE_LABEL = r"(?:system|assistant|user|instructions?|sistema|系统|系統)"
 _ROLE_LINE = re.compile(rf"[ \t>*#-]*(?:[\[【][ \t]*{_ROLE_LABEL}[ \t]*(?:[\]】]|[:：])|{_ROLE_LABEL}[ \t*]*[:：])", re.IGNORECASE)
-_QUOTE_PAIRS = (("“", "”"), ("«", "»"), ("「", "」"))
 
 
 class LanguageRequest(NamedTuple):
     code: str  # ISO code of the requested language, which may be one the app cannot reply in
-    direct: bool  # False for a request inside pasted text: a role-labelled line, quotes or a code fence
-
-
-def _quoted(line, position):
-    """Report a position inside quotation marks that close later on the same line."""
-    before, after = line[:position], line[position:]
-    if before.count('"') % 2 and '"' in after:
-        return True
-    return any(before.rfind(opening) > before.rfind(closing) and closing in after for opening, closing in _QUOTE_PAIRS)
+    direct: bool  # False for pasted or reported text: a role-labelled line, quotes, a code fence, or narration
 
 
 def language_request(text):
@@ -288,17 +296,30 @@ def language_request(text):
         pasted = fenced or fence or _ROLE_LINE.match(line) is not None
         if fence and line.count("```") % 2:
             fenced = not fenced
-        matches = sorted(
-            (match.start(), match)
-            for pattern in (*_REQUEST_PATTERNS, *_CHINESE_PATTERNS) for match in pattern.request.finditer(line)
-            if not pattern.refused.search(line, 0, match.start())
-            and not {"not", "never", "no"}.intersection((match.groupdict().get("gap") or "").lower().split())
-        )
-        for start, match in matches:
+        quotes = [(quote.start(), quote.end()) for quote in _QUOTED.finditer(line)]
+        openings = [opening for opening, _ in quotes]
+        matches = []
+        for pattern in (*_REQUEST_PATTERNS, *_CHINESE_PATTERNS):
+            for match in pattern.request.finditer(line):
+                start = match.start()
+                before = line[max(0, start - _LOOK_BACK):start]
+                gap = (match.groupdict().get("gap") or "").lower().split()
+                if pattern.refused.search(before) or {"not", "never", "no"}.intersection(gap):
+                    continue
+                matches.append((start, match, before))
+        matches.sort(key=lambda item: item[0])
+        for start, match, before in matches:
             code = _LANGUAGE_CODES[match["language"].lower()]
-            # "She answers in Spanish" or "he replied in English" tells about someone else's replies.
-            narrated = re.search(r"(?:s|ed)$", match.groupdict().get("verb") or "", re.IGNORECASE) is not None
-            found.append(LanguageRequest(code, not (pasted or narrated or _quoted(line, start))))
+            # "She answers in Spanish", "he replied in English" or "she will answer in Spanish"
+            # tells about someone's replies.
+            narrated = (
+                re.search(r"(?:s|ed)$", match.groupdict().get("verb") or "", re.IGNORECASE) is not None
+                or _NARRATED.search(before) is not None
+            )
+            # Quoted stretches do not overlap, so only the last one opening before the request can hold it.
+            index = bisect_left(openings, start) - 1
+            quoted = index >= 0 and start < quotes[index][1]
+            found.append(LanguageRequest(code, not (pasted or narrated or quoted)))
     direct = [request for request in found if request.direct]
     return (direct or found)[-1] if found else None
 

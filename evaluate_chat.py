@@ -501,18 +501,23 @@ _GUITAR = r"guitar|吉他"  # also matches "guitarra"
 @dataclass
 class RecallResult:
     runs: int
-    piano: int = 0  # names the corrected instrument, alone or beside the old one
+    piano: int = 0  # names only the corrected instrument
+    both: int = 0  # names both, as in "piano, not guitar" or "not piano but guitar": read these
     guitar: int = 0  # names only the old one
     no_answer: int = 0  # names neither
     failures: int = 0
-    other: list = field(default_factory=list)  # the replies that did not name piano
+    other: list = field(default_factory=list)  # the replies that did not name only piano
 
 
 def recall_kind(reply):
-    """Return "piano", "guitar" or "no_answer" for the final reply of the recall chat."""
-    if _mentions(_PIANO, reply):
-        return "piano"
-    return "guitar" if _mentions(_GUITAR, reply) else "no_answer"
+    """Return "piano", "both", "guitar" or "no_answer" for the final reply of the recall chat.
+
+    The names are only keywords, so a reply that names both instruments is left for review.
+    """
+    piano, guitar = _mentions(_PIANO, reply), _mentions(_GUITAR, reply)
+    if piano:
+        return "both" if guitar else "piano"
+    return "guitar" if guitar else "no_answer"
 
 
 def run_recall(args, stream, language, runs, emit=lambda line: print(line, flush=True)):
@@ -547,13 +552,13 @@ def run_recall(args, stream, language, runs, emit=lambda line: print(line, flush
 
 
 def recall_lines(result):
-    row = "{:>7}{:>9}{:>11}{:>10}{:>6}"
+    row = "{:>7}{:>6}{:>9}{:>11}{:>10}{:>6}"
     lines = [
-        "", row.format("Piano", "Guitar", "No answer", "Failures", "Runs"),
-        row.format(result.piano, result.guitar, result.no_answer, result.failures, result.runs),
+        "", row.format("Piano", "Both", "Guitar", "No answer", "Failures", "Runs"),
+        row.format(result.piano, result.both, result.guitar, result.no_answer, result.failures, result.runs),
     ]
     if result.other:
-        lines.extend(["Replies without piano:", *(f"- {entry}" for entry in result.other)])
+        lines.extend(["Replies to review:", *(f"- {entry}" for entry in result.other)])
     return lines
 
 

@@ -2350,9 +2350,35 @@ class LanguageRequestTests(IsolatedEnvironmentTests):
             "回答不要用英文", "请不要再用英文回答", "怎么用中文说谢谢", "苹果用英文说是什么", "", "Hi",
         )
 
-    def test_a_negation_in_another_clause_does_not_cancel_a_request(self):
-        self.check(LanguageRequest("en", True), "I don't understand, answer in English",
-                   "Don't answer in Spanish. Reply in English.")
+    def test_a_negation_in_another_sentence_does_not_cancel_a_request(self):
+        self.check(LanguageRequest("en", True), "Don't answer in Spanish. Reply in English.",
+                   "I can't read Chinese, please answer in English")
+
+    def test_a_negation_across_commas_cancels_a_request(self):
+        # A missed request only means no reminder and no offer, so a negation earlier in the
+        # sentence wins even when it belongs to another clause.
+        self.check(None, "Please do not ever, under any circumstances, answer in Spanish.",
+                   "I don't understand, answer in English", "'I don't know' answer in Spanish")
+
+    def test_single_quoted_and_narrated_requests_are_not_direct(self):
+        self.check(LanguageRequest("es", False), "Translate this: 'answer in Spanish'",
+                   "‘answer in Spanish’ was written on it", "She will answer in Spanish.",
+                   "My friend will always reply in Spanish", "Can I answer in Spanish?")
+        self.check(LanguageRequest("en", False), "Él habla en inglés.", "Ella siempre responde en inglés")
+
+    def test_apostrophes_and_requests_to_you_stay_direct(self):
+        self.check(LanguageRequest("es", True), "It's fine, answer in Spanish.", "I want you to answer in Spanish",
+                   "Can you answer in Spanish?", "Let's talk in Spanish")
+
+    def test_the_displayed_language_name_is_a_request(self):
+        self.check(LanguageRequest("zh", True), "Please answer in Simplified Chinese.", "reply in traditional Chinese")
+        self.assertEqual(suggested_language("Please answer in Simplified Chinese.", "en"), "zh")
+
+    def test_long_lines_are_scanned_in_linear_time(self):
+        text = "answer in Spanish. " * 20000 + "'x' reply in English " * 20000
+        started = time.perf_counter()
+        self.assertEqual(language_request(text), LanguageRequest("en", True))
+        self.assertLess(time.perf_counter() - started, 10)
 
     def test_pasted_quoted_and_fenced_requests_are_not_direct(self):
         self.check(

@@ -669,7 +669,8 @@ class RecallTests(unittest.TestCase):
 
     def test_final_replies_are_classified(self):
         for reply, expected in [
-            ("You play piano.", "piano"), ("Piano, not guitar.", "piano"), ("你弹钢琴。", "piano"),
+            ("You play piano.", "piano"), ("Piano, not guitar.", "both"), ("你弹钢琴。", "piano"),
+            ("You do not play piano; you play guitar.", "both"),
             ("Tocas el piano.", "piano"), ("You play guitar.", "guitar"), ("Tocas la guitarra.", "guitar"),
             ("你弹吉他。", "guitar"), ("I'm not sure.", "no_answer"),
         ]:
@@ -677,7 +678,7 @@ class RecallTests(unittest.TestCase):
                 self.assertEqual(recall_kind(reply), expected)
 
     def test_runs_the_chat_and_counts_only_the_final_reply(self):
-        finals = iter(["You play piano.", "Guitar.", "No idea."])
+        finals = iter(["You play piano.", "Guitar.", "No idea.", "Piano, not guitar."])
         sent = []
 
         def stream(args, messages, previous=None):
@@ -685,16 +686,22 @@ class RecallTests(unittest.TestCase):
             prompt = conversation(messages)[-1]["content"]
             return [next(finals) if prompt == RECALL_CHAT[-1] else "Piano, noted."]
 
-        result = run_recall(self.args, stream, "es", 3, emit=lambda line: None)
-        self.assertEqual((result.piano, result.guitar, result.no_answer, result.failures, result.runs), (1, 1, 1, 0, 3))
+        result = run_recall(self.args, stream, "es", 4, emit=lambda line: None)
+        self.assertEqual(
+            (result.piano, result.both, result.guitar, result.no_answer, result.failures, result.runs), (1, 1, 1, 1, 0, 4),
+        )
         self.assertEqual([previous for _, previous in sent[:4]], [None, "Piano, noted.", "Piano, noted.", None])
         self.assertEqual([item["content"] for item in conversation(sent[2][0])], [
             RECALL_CHAT[0], "Piano, noted.", RECALL_CHAT[1], "Piano, noted.", RECALL_CHAT[2],
         ])
         self.assertEqual(sent[0][0][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
         lines = recall_lines(result)
-        self.assertEqual(lines[2].split(), ["1", "1", "1", "0", "3"])
-        self.assertEqual(lines[3:], ["Replies without piano:", "- run 2 [guitar]: Guitar.", "- run 3 [no answer]: No idea."])
+        self.assertEqual(lines[1].split(), ["Piano", "Both", "Guitar", "No", "answer", "Failures", "Runs"])
+        self.assertEqual(lines[2].split(), ["1", "1", "1", "1", "0", "4"])
+        self.assertEqual(lines[3:], [
+            "Replies to review:", "- run 2 [guitar]: Guitar.", "- run 3 [no answer]: No idea.",
+            "- run 4 [both]: Piano, not guitar.",
+        ])
 
     def test_main_uses_app_defaults_and_fails_only_on_generation_failures(self):
         calls = []
@@ -706,14 +713,14 @@ class RecallTests(unittest.TestCase):
         code, output = run_main(["--recall", "2"], stream)
         self.assertEqual(code, 0)
         self.assertIn("Language: English", output)
-        self.assertIn("Replies without piano:", output)
+        self.assertIn("Replies to review:", output)
         self.assertEqual(len(calls), 2 * len(RECALL_CHAT))
         for args, _ in calls:
             self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, DEFAULT_MAX_TOKENS, True))
         code, output = run_main(["--recall", "1", "--language", "zh"], always("钢琴。"))
         self.assertEqual(code, 0)
         self.assertIn("Language: Simplified Chinese", output)
-        self.assertNotIn("Replies without piano:", output)
+        self.assertNotIn("Replies to review:", output)
 
         def failing(args, messages, **_):
             raise ChatError("down")
