@@ -1274,7 +1274,7 @@ class RepeatRetryTests(IsolatedEnvironmentTests):
                 self.assertEqual(retry["options"], first["options"])
                 self.assertEqual(
                     retry["messages"][0]["content"],
-                    messages[0]["content"] + " Answer the latest message directly. Do not repeat your previous reply.",
+                    messages[0]["content"] + " Answer the latest message directly, in different words from your previous reply.",
                 )
                 self.assertEqual(retry["messages"][1:], messages[1:])
                 self.assertEqual(retry["messages"][-2], LANGUAGE_REMINDER)
