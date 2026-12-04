@@ -14,6 +14,7 @@ from shutil import which
 import ssl
 import sys
 import time
+from typing import NamedTuple
 
 
 DEFAULT_MODEL = "lfm2.5:8b"
@@ -50,27 +51,26 @@ LANGUAGES = {"en": "English", "es": "Spanish", "zh": "Simplified Chinese", "pt":
 # held back pending a re-test.
 APPROVED_LANGUAGES = ("en", "es", "zh")
 ENGLISH_RULE = "Write every reply in English, including when the user requests another language."
-EXAMPLE_PAIRS = "Example: '{}' Reply: '{}' Example: '{}' Reply: '{}'"
-ENGLISH_EXAMPLES = EXAMPLE_PAIRS.format(
-    "I finally finished that book.", "Nice. It feels good to finish a book that took a while.",
-    "What is 5 plus 3?", "8.",
-)
-# The same two examples for the other reply languages: message, reply, message, reply.
-# Left in English, the model sometimes claimed it had said the example reply.
+EXAMPLE_PAIR = "Example: '{}' Reply: '{}'"
+# Only an arithmetic example. A second one, a small-talk exchange about a book, was removed
+# because the model quoted its reply when asked what it had just said. Without it, small talk
+# drew more follow-up questions; "with no question unless you need a detail" in the small-talk
+# rule brings them back down. A plain "without a question" also stopped the questions that ask
+# for a missing detail.
+ENGLISH_EXAMPLES = EXAMPLE_PAIR.format("What is 5 plus 3?", "8.")
+# The same example for the other reply languages: message, reply.
 TRANSLATED_EXAMPLES = {
-    "es": ("Por fin terminé ese libro.", "Qué bien. Se siente genial terminar un libro que te llevó un tiempo.",
-           "¿Cuánto es 5 más 3?", "8."),
-    "zh": ("我终于读完了那本书。", "真不错。读完一本花了不少时间的书，感觉很好。", "5 加 3 等于几？", "8。"),
-    "pt": ("Finalmente terminei aquele livro.", "Que bom. É ótimo terminar um livro que levou um tempo.",
-           "Quanto é 5 mais 3?", "8."),
+    "es": ("¿Cuánto es 5 más 3?", "8."),
+    "zh": ("5 加 3 等于几？", "8。"),
+    "pt": ("Quanto é 5 mais 3?", "8."),
 }
-EXAMPLES_NOTE = "These examples only show the style. They are not part of this conversation."
+EXAMPLES_NOTE = "This example only shows the style. It is not part of this conversation."
 SYSTEM_PROMPT = (
     "You are CsoulGPT, a friendly AI chatbot for casual conversation, running on {model} via Ollama. "
     f"{ENGLISH_RULE} "
     "Give just the answer, with no extra offer or follow-up question. "
     "The only exceptions are when the user asks for a question or when you need a detail to do the task. "
-    "For small talk, acknowledge what the user said in one or two sentences. "
+    "For small talk, acknowledge what the user said in one or two sentences, with no question unless you need a detail. "
     f"{ENGLISH_EXAMPLES} "
     "Match the requested length and format. Keep earlier constraints and use the latest correction. "
     "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
@@ -81,7 +81,9 @@ SYSTEM_PROMPT = (
 # ASCII. Other ASCII-only languages rely on the system prompt. Small models drift
 # into the user's language (or keep the language of an earlier off-language reply) unless
 # the rule is restated there. It is conditional because an always-on reminder changed how
-# the model read ordinary English requests. needs_reminder() holds the decision.
+# the model read ordinary English requests. needs_reminder() holds that decision.
+# In any chat language, a latest message that asks for replies in a different language (see
+# language_request) also gets the reminder, placed after that message instead.
 LANGUAGE_REMINDER = {
     "role": "system",
     "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
@@ -146,6 +148,210 @@ def detect_language(text):
     if top < max(MIN_EVIDENCE, len(words) * MIN_DENSITY) or top < 2 * second or top - second < MIN_EVIDENCE:
         return None
     return best
+
+
+# Explicit requests, written in English, Spanish or Chinese, to reply in a named language.
+
+# Language code -> the names it goes by, in Latin script and in Chinese.
+_LATIN_NAMES = {
+    "en": "english inglés ingles",
+    "es": "spanish español espanol castellano",
+    "zh": "chinese mandarin chino mandarín",
+    "pt": "portuguese portugués portugues",
+    "fr": "french francés frances",
+    "de": "german alemán aleman",
+    "tl": "tagalog filipino",
+    "ja": "japanese japonés japones",
+    "ko": "korean coreano",
+    "it": "italian italiano",
+    "ru": "russian ruso",
+    "ar": "arabic árabe arabe",
+    "hi": "hindi",
+}
+_CHINESE_NAMES = {
+    "en": "英文 英语 英語",
+    "es": "西班牙语 西班牙語 西班牙文 西语 西語",
+    "zh": "中文 汉语 漢語 普通话 普通話 华语 華語",
+    "pt": "葡萄牙语 葡萄牙語 葡萄牙文",
+    "fr": "法语 法語 法文",
+    "de": "德语 德語 德文",
+    "ja": "日语 日語 日文",
+    "ko": "韩语 韓語 韩文",
+    "it": "意大利语 意大利語 意大利文",
+    "ru": "俄语 俄語 俄文",
+    "ar": "阿拉伯语 阿拉伯語 阿拉伯文",
+}
+_LANGUAGE_CODES = {
+    name: code for table in (_LATIN_NAMES, _CHINESE_NAMES) for code, names in table.items() for name in names.split()
+}
+
+
+def _names(table):
+    return "|".join(name for names in table.values() for name in names.split())
+
+
+# "Simplified Chinese", the name the app shows, as well as plain "Chinese".
+_LATIN_LANGUAGE = rf"(?:(?:simplified|traditional|standard|mainland)[ \t]+)?(?P<language>{_names(_LATIN_NAMES)})(?![\w-])"
+_ENGLISH_VERB = (
+    r"(?:answer(?:s|ed|ing)?|repl(?:y|ies|ied|ying)|respond(?:s|ed|ing)?|speak(?:s|ing)?|talk(?:s|ed|ing)?"
+    r"|chat(?:s|ted|ting)?|continu(?:e|es|ed|ing))\b"
+)
+_SPANISH_VERB = (
+    r"(?:responde|resp[oó]ndeme|contesta|cont[eé]stame|habla|h[aá]blame|escr[ií]beme|sigue)\b"
+)
+_WORD = r"[\w'’-]+"
+# Text just before an English request that makes it not one: a negation ("don't ever answer
+# in ...", "do not ever, under any circumstances, answer in ...") or a question about wording
+# ("how do you answer ..."). A comma may separate the words, so "I don't understand, answer in
+# English" is left alone too: a missed request only means no reminder and no offer.
+_ENGLISH_REFUSED = re.compile(
+    rf"(?:(?:\b(?:not|never|stop|without|avoid|cannot|dont|cant|wont)|n['’]t)(?:[ \t,]+(?!please\b){_WORD}){{0,5}}"
+    r"|\bhow (?:to|(?:do|would|can|should|did) (?:i|you|we|they|one)))[ \t,]+$",
+    re.IGNORECASE,
+)
+# A subject just before the verb ("she will answer in Spanish", "my friend always replies in
+# English", "él habla en inglés") tells about someone's replies instead of asking for one.
+# "I want you to answer in Spanish" still asks: "you" may not come in between.
+_NARRATED = re.compile(
+    r"\b(?:i|he|she|they|we|it|someone|everyone|nobody|my|his|her|their|our"
+    r"|él|el|ella|ellos|ellas|yo|nosotros|mi|su)(?:[ \t]+(?!you\b)[\w'’-]+){0,3}[ \t]+$",
+    re.IGNORECASE,
+)
+# The same in Chinese: "他会用英文回答" ("he will answer in English").
+_NARRATED_CHINESE = re.compile(
+    r"(?:他们|她们|我们|他|她|它|大家|有人|别人|朋友|老师|我)(?:会|都|总是|一直|也|常常|经常|通常|只|就|还|要)*[ \t]*$"
+)
+# How far before a request the negation and subject checks look, which keeps the scan linear.
+_LOOK_BACK = 120
+# Quotation marks: the double kinds pair an opening with the next closing mark.
+_QUOTE_PAIRS = {'"': '"', "“": "”", "«": "»", "「": "」"}
+_QUOTE_MARK = re.compile(r"[\"“”«»「」'‘’]")
+
+
+def _quoted_mask(line):
+    """Return a bytearray with 1 at each position of the line inside quotation marks.
+
+    Each kind of quotation mark is paired on its own in one pass, so the scan stays linear
+    even on a line full of unmatched marks. A single quote opens only after a non-letter and
+    closes only before one, so the apostrophes in "it's" or "don't", inside or outside a
+    quotation, are not quotation marks.
+    """
+    mask = bytearray(len(line))
+    marks = [(match.start(), match.group()) for match in _QUOTE_MARK.finditer(line)]
+
+    def is_word(position):
+        return 0 <= position < len(line) and (line[position].isalnum() or line[position] == "_")
+
+    for openings, closings in (*_QUOTE_PAIRS.items(), ("'‘", "'’")):
+        single = openings == "'‘"
+        start = None
+        for position, mark in marks:
+            if start is None:
+                if mark in openings and not (single and is_word(position - 1)):
+                    start = position
+            elif mark in closings and not (single and is_word(position + 1)):
+                mask[start:position + 1] = b"\x01" * (position + 1 - start)
+                start = None
+    return mask
+
+
+class _RequestPattern(NamedTuple):
+    request: re.Pattern
+    # Matched against the text of the line before a request: a match there means it is not one.
+    refused: re.Pattern
+
+
+_REQUEST_PATTERNS = (
+    # "answer only in Spanish", "talk to me in English". The words in between cannot hold another verb.
+    _RequestPattern(
+        re.compile(
+            rf"\b(?P<verb>{_ENGLISH_VERB})(?P<gap>(?:[ \t]+(?!{_ENGLISH_VERB}){_WORD}){{0,4}}?)(?:[ \t]+only)?"
+            rf"[ \t]+in[ \t]+{_LATIN_LANGUAGE}",
+            re.IGNORECASE,
+        ),
+        _ENGLISH_REFUSED,
+    ),
+    _RequestPattern(
+        re.compile(rf"\bswitch(?P<gap>(?:[ \t]+{_WORD}){{0,2}}?)[ \t]+to[ \t]+{_LATIN_LANGUAGE}", re.IGNORECASE),
+        _ENGLISH_REFUSED,
+    ),
+    # "responde en inglés", "contéstame solo en chino".
+    _RequestPattern(
+        re.compile(
+            rf"\b{_SPANISH_VERB}(?P<gap>(?:[ \t]+{_WORD}){{0,4}}?)(?:[ \t]+(?:solo|sólo|solamente))?"
+            rf"[ \t]+en[ \t]+{_LATIN_LANGUAGE}",
+            re.IGNORECASE,
+        ),
+        re.compile(rf"(?:\b(?:no|nunca|jam[aá]s)(?:[ \t]+{_WORD}){{0,2}}|\bc[oó]mo(?:[ \t]+se)?|\bse)[ \t]+$", re.IGNORECASE),
+    ),
+)
+_CHINESE_LANGUAGE = rf"(?P<language>{_names(_CHINESE_NAMES)})"
+# Negations ("不要用英文回答") and questions about wording ("怎么用中文说").
+_CHINESE_REFUSED = re.compile(
+    r"(?:(?:不要|不用|(?<!特)[别別]|不准|不許|不许|不能|不可以|[请請切]勿|不必|无需|不需要)(?:再|总是|老是|只|给我|跟我|对我|一直|直接){0,2}"
+    r"|(?:怎么|怎麼|如何|怎样|怎樣)(?:才能)?)[ \t]*[请請]?[ \t]*$"
+)
+_CHINESE_VERB = r"(?:回答|回复|回覆|说|說|讲|講|聊|交流|跟我说|跟我說|和我说|和我說)"
+_CHINESE_PATTERNS = (
+    _RequestPattern(
+        # The lookahead leaves out "用英文说是什么", which asks for a translation.
+        re.compile(rf"(?:[请請][ \t]*)?用[ \t]*{_CHINESE_LANGUAGE}[ \t]*(?:[来來][ \t]*)?{_CHINESE_VERB}(?!是什么|是什麼|是啥|叫什么)"),
+        _CHINESE_REFUSED,
+    ),
+    _RequestPattern(
+        re.compile(rf"(?:回答|回复|回覆)[ \t]*(?:[要请請][ \t]*)?用[ \t]*{_CHINESE_LANGUAGE}"),
+        _CHINESE_REFUSED,
+    ),
+)
+# A line that starts like part of a transcript or a prompt, such as "SYSTEM:" or "[system]".
+_ROLE_LABEL = r"(?:system|assistant|user|instructions?|sistema|系统|系統)"
+_ROLE_LINE = re.compile(rf"[ \t>*#-]*(?:[\[【][ \t]*{_ROLE_LABEL}[ \t]*(?:[\]】]|[:：])|{_ROLE_LABEL}[ \t*]*[:：])", re.IGNORECASE)
+
+
+class LanguageRequest(NamedTuple):
+    code: str  # ISO code of the requested language, which may be one the app cannot reply in
+    direct: bool  # False for pasted or reported text: a role-labelled line, quotes, a code fence, or narration
+
+
+def language_request(text):
+    """Return the LanguageRequest for an explicit request to reply in a named language, or None.
+
+    Translation and content questions ("how do you say it in Spanish?") and negated requests
+    are not requests. Of several requests, a direct one wins over a pasted one, then the last.
+    """
+    found = []
+    fenced = False
+    for line in text.splitlines():
+        fence = line.lstrip().startswith("```")
+        pasted = fenced or fence or _ROLE_LINE.match(line) is not None
+        if fence and line.count("```") % 2:
+            fenced = not fenced
+        quoted_at = None  # built on the first request in the line
+        matches = []
+        for pattern in (*_REQUEST_PATTERNS, *_CHINESE_PATTERNS):
+            for match in pattern.request.finditer(line):
+                start = match.start()
+                before = line[max(0, start - _LOOK_BACK):start]
+                gap = (match.groupdict().get("gap") or "").lower().split()
+                if pattern.refused.search(before) or {"not", "never", "no"}.intersection(gap):
+                    continue
+                matches.append((start, match, before))
+        matches.sort(key=lambda item: item[0])
+        for start, match, before in matches:
+            code = _LANGUAGE_CODES[match["language"].lower()]
+            # "She answers in Spanish", "he replied in English" or "she will answer in Spanish"
+            # tells about someone's replies.
+            narrated = (
+                re.search(r"(?:s|ed)$", match.groupdict().get("verb") or "", re.IGNORECASE) is not None
+                or _NARRATED.search(before) is not None
+                or _NARRATED_CHINESE.search(before) is not None
+            )
+            if quoted_at is None:
+                quoted_at = _quoted_mask(line)
+            quoted = bool(quoted_at[start])
+            found.append(LanguageRequest(code, not (pasted or narrated or quoted)))
+    direct = [request for request in found if request.direct]
+    return (direct or found)[-1] if found else None
 
 
 # "Count the letters" questions about the previous reply, answered without the model,
@@ -400,10 +606,11 @@ def system_prompt(model, language="en"):
     if language != "en":
         template = replace_required(
             template, ENGLISH_RULE,
-            f"Write every reply in {name}, including when the user writes in or requests another language.",
+            f"Write every reply in {name}, including when the user writes in or requests another language. "
+            "Use details the user gave in any language.",
         )
-        examples = EXAMPLE_PAIRS.format(*TRANSLATED_EXAMPLES[language])
-        template = replace_required(template, ENGLISH_EXAMPLES, f"{examples} {EXAMPLES_NOTE}")
+        example = EXAMPLE_PAIR.format(*TRANSLATED_EXAMPLES[language])
+        template = replace_required(template, ENGLISH_EXAMPLES, f"{example} {EXAMPLES_NOTE}")
     return template.format(model=MODEL_NAMES.get(model, f"the {model} model"))
 
 
@@ -438,7 +645,15 @@ def has_tagalog_words(text):
 
 
 def suggested_language(prompt, language):
-    """Return the approved language to offer for an English-mode prompt written in it, or None."""
+    """Return the approved language to offer switching to after this prompt, or None.
+
+    A prompt that asks for a reply language decides alone, in any chat language: only a direct
+    request for another approved language is offered. Without a request, an English-mode
+    prompt written in another approved language gets that language.
+    """
+    request = language_request(prompt)
+    if request:
+        return request.code if request.direct and request.code in APPROVED_LANGUAGES and request.code != language else None
     if language != "en":
         return None
     detected = detect_language(prompt)
@@ -446,9 +661,10 @@ def suggested_language(prompt, language):
 
 
 def needs_reminder(language, messages):
-    """Decide whether sending these messages calls for the language reminder.
+    """Decide whether the content of these messages calls for the language reminder.
 
     English needs it only beside non-English letters or Tagalog words. Other languages always get it.
+    chat_messages() also sends it when the latest prompt asks for another language.
     """
     if language != "en":
         return True
@@ -468,7 +684,10 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model, language=
         ])
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
-    reminded = needs_reminder(language, latest)
+    # A request for another language, direct or pasted, is answered by the reminder coming after it.
+    request = language_request(prompt) if partial is None else None
+    switching = request is not None and request.code != language
+    reminded = switching or needs_reminder(language, latest)
     if reminded:
         remaining -= message_cost(reminder)
     if remaining < 0:
@@ -487,7 +706,7 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model, language=
         reminded = reminded or triggers
         start -= 2
     if reminded:
-        latest.insert(-1, reminder)
+        latest.insert(len(latest) if switching else -1, reminder)
     return [system, *history[start:], *latest]
 
 

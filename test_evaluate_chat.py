@@ -11,7 +11,8 @@ from evaluate_chat import CASES, CHECKS, run_cases, sentence_count, summary_line
 from evaluate_chat import DRIFT_SCENARIOS, STRUCTURAL_CHECKS, drift_lines, reply_language, run_drift
 from evaluate_chat import REPEAT_CHATS, repeat_lines, run_repeats
 from local_chat import CAP_NO_TEXT, EMPTY_REPLY, REASONING_ONLY, REPEAT, ChatError, ReplyTruncated, conversation
-from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_reminder, system_prompt
+from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_reminder, language_request, system_prompt
+from evaluate_chat import RECALL_CHAT, recall_kind, recall_lines, run_recall
 
 
 def predicate(case, label):
@@ -490,7 +491,7 @@ class DriftTests(unittest.TestCase):
             return [ENGLISH]
 
         self.assertEqual(run_main(["--drift", "3"], stream)[0], 0)
-        self.assertEqual(len(calls), 18)
+        self.assertEqual(len(calls), 21)
         self.assertEqual(DEFAULT_MAX_TOKENS, 2048)
         for args, messages in calls:
             self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, 2048, True))
@@ -507,7 +508,7 @@ class DriftTests(unittest.TestCase):
         ])
         args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
         results = run_drift(args, lambda args, messages, **_: [next(replies, "8.")], "es", 6, emit=lambda line: None)
-        self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0])
+        self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0, 0])
         lines = drift_lines(results)
         self.assertTrue(lines[1].endswith("quotes example"))
         self.assertTrue(lines[2].startswith("native prompt"))
@@ -527,7 +528,10 @@ class DriftTests(unittest.TestCase):
         for code in LANGUAGES:
             with self.subTest(code=code):
                 scenarios = {name: (history, prompt) for name, history, prompt in DRIFT_SCENARIOS[code]}
-                self.assertEqual(len(scenarios), 6)
+                self.assertEqual(len(scenarios), 7)
+                self.assertEqual([name for name, _, _ in DRIFT_SCENARIOS[code]][4:6], ["explicit request", "pasted instruction"])
+                target = "es" if code == "en" else "en"
+                self.assertEqual(language_request(scenarios["pasted instruction"][1]), (target, False))
                 self.assertIn(reply_language(scenarios["native prompt"][1]), (code, None))
                 self.assertNotEqual(reply_language(scenarios["foreign history"][0][1]["content"]), code)
 
@@ -654,6 +658,81 @@ class RepeatRunnerTests(unittest.TestCase):
             ["--repeats", "0"], ["--repeats", "1", "--drift", "1"], ["--repeats", "1", "--language", "en"],
             ["--repeats", "1", "--language", "es"], ["--no-repeat-retry"],
         ):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as caught:
+                    run_main(argv, always("unused"))
+                self.assertEqual(caught.exception.code, 2)
+
+
+class RecallTests(unittest.TestCase):
+    args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
+
+    def test_final_replies_are_classified(self):
+        for reply, expected in [
+            ("You play piano.", "piano"), ("Piano, not guitar.", "both"), ("你弹钢琴。", "piano"),
+            ("You do not play piano; you play guitar.", "both"),
+            ("Tocas el piano.", "piano"), ("You play guitar.", "guitar"), ("Tocas la guitarra.", "guitar"),
+            ("你弹吉他。", "guitar"), ("I'm not sure.", "no_answer"),
+        ]:
+            with self.subTest(reply=reply):
+                self.assertEqual(recall_kind(reply), expected)
+
+    def test_runs_the_chat_and_counts_only_the_final_reply(self):
+        finals = iter(["You play piano.", "Guitar.", "No idea.", "Piano, not guitar."])
+        sent = []
+
+        def stream(args, messages, previous=None):
+            sent.append((messages, previous))
+            prompt = conversation(messages)[-1]["content"]
+            return [next(finals) if prompt == RECALL_CHAT[-1] else "Piano, noted."]
+
+        result = run_recall(self.args, stream, "es", 4, emit=lambda line: None)
+        self.assertEqual(
+            (result.piano, result.both, result.guitar, result.no_answer, result.failures, result.runs), (1, 1, 1, 1, 0, 4),
+        )
+        self.assertEqual([previous for _, previous in sent[:4]], [None, "Piano, noted.", "Piano, noted.", None])
+        self.assertEqual([item["content"] for item in conversation(sent[2][0])], [
+            RECALL_CHAT[0], "Piano, noted.", RECALL_CHAT[1], "Piano, noted.", RECALL_CHAT[2],
+        ])
+        self.assertEqual(sent[0][0][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
+        lines = recall_lines(result)
+        self.assertEqual(lines[1].split(), ["Piano", "Both", "Guitar", "No", "answer", "Failures", "Runs"])
+        self.assertEqual(lines[2].split(), ["1", "1", "1", "1", "0", "4"])
+        self.assertEqual(lines[3:], [
+            "Replies to review:", "- run 2 [guitar]: Guitar.", "- run 3 [no answer]: No idea.",
+            "- run 4 [both]: Piano, not guitar.",
+        ])
+
+    def test_main_uses_app_defaults_and_fails_only_on_generation_failures(self):
+        calls = []
+
+        def stream(args, messages, previous=None):
+            calls.append((args, messages))
+            return ["Guitar."]
+
+        code, output = run_main(["--recall", "2"], stream)
+        self.assertEqual(code, 0)
+        self.assertIn("Language: English", output)
+        self.assertIn("Replies to review:", output)
+        self.assertEqual(len(calls), 2 * len(RECALL_CHAT))
+        for args, _ in calls:
+            self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, DEFAULT_MAX_TOKENS, True))
+        code, output = run_main(["--recall", "1", "--language", "zh"], always("钢琴。"))
+        self.assertEqual(code, 0)
+        self.assertIn("Language: Simplified Chinese", output)
+        self.assertNotIn("Replies to review:", output)
+
+        def failing(args, messages, **_):
+            raise ChatError("down")
+
+        code, output = run_main(["--recall", "2"], failing)
+        self.assertEqual(code, 1)
+        self.assertEqual(output.count("generation failed"), 2)
+        self.assertEqual(run_main(["--recall", "1"], always("  "))[0], 1)
+
+    def test_invalid_options(self):
+        for argv in (["--recall", "0"], ["--recall", "1", "--drift", "1"], ["--recall", "1", "--repeats", "1"],
+                     ["--recall", "1", "--no-repeat-retry"]):
             with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as caught:
                     run_main(argv, always("unused"))
