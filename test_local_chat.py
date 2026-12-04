@@ -2375,10 +2375,24 @@ class LanguageRequestTests(IsolatedEnvironmentTests):
         self.assertEqual(suggested_language("Please answer in Simplified Chinese.", "en"), "zh")
 
     def test_long_lines_are_scanned_in_linear_time(self):
-        text = "answer in Spanish. " * 20000 + "'x' reply in English " * 20000
-        started = time.perf_counter()
-        self.assertEqual(language_request(text), LanguageRequest("en", True))
-        self.assertLess(time.perf_counter() - started, 10)
+        for text in (
+            "answer in Spanish. " * 20000 + "'x' reply in English " * 20000,
+            "“" * 200000 + " reply in English", "‘" * 200000 + " reply in English", "«x “y ‘z reply in English " * 20000,
+        ):
+            with self.subTest(text=text[:20]):
+                started = time.perf_counter()
+                self.assertEqual(language_request(text), LanguageRequest("en", True))
+                self.assertLess(time.perf_counter() - started, 10)
+
+    def test_apostrophes_inside_a_quotation_keep_it_quoted(self):
+        self.check(LanguageRequest("es", False), "Translate 'it's fine, answer in Spanish' to French",
+                   "She wrote ‘it’s late, answer in Spanish’ on the card")
+        self.check(LanguageRequest("es", True), "“answer in Spanish", "the dogs' toys, answer in Spanish",
+                   "'Hello,' she said. Answer in Spanish.")
+
+    def test_chinese_narration_is_not_direct(self):
+        self.check(LanguageRequest("en", False), "他会用英文回答", "他们都用英文聊", "我朋友总是用英文回复")
+        self.check(LanguageRequest("en", True), "我想请你用英文回答", "你用英文回答吧")
 
     def test_pasted_quoted_and_fenced_requests_are_not_direct(self):
         self.check(

@@ -1,6 +1,5 @@
 """Stream conversation from a local Ollama model, replying in the selected language."""
 
-from bisect import bisect_left
 from contextlib import closing
 from difflib import SequenceMatcher
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -218,11 +217,42 @@ _NARRATED = re.compile(
     r"|él|el|ella|ellos|ellas|yo|nosotros|mi|su)(?:[ \t]+(?!you\b)[\w'’-]+){0,3}[ \t]+$",
     re.IGNORECASE,
 )
+# The same in Chinese: "他会用英文回答" ("he will answer in English").
+_NARRATED_CHINESE = re.compile(
+    r"(?:他们|她们|我们|他|她|它|大家|有人|别人|朋友|老师|我)(?:会|都|总是|一直|也|常常|经常|通常|只|就|还|要)*[ \t]*$"
+)
 # How far before a request the negation and subject checks look, which keeps the scan linear.
 _LOOK_BACK = 120
-# A quoted stretch of a line. A single quote opens only after a non-letter and closes only
-# before one, so the apostrophes in "it's" or "don't" are not quotation marks.
-_QUOTED = re.compile(r"\"[^\"\n]*\"|“[^”\n]*”|«[^»\n]*»|「[^」\n]*」|(?<!\w)['‘][^'’\n]*?['’](?!\w)")
+# Quotation marks: the double kinds pair an opening with the next closing mark.
+_QUOTE_PAIRS = {'"': '"', "“": "”", "«": "»", "「": "」"}
+_QUOTE_MARK = re.compile(r"[\"“”«»「」'‘’]")
+
+
+def _quoted_mask(line):
+    """Return a bytearray with 1 at each position of the line inside quotation marks.
+
+    Each kind of quotation mark is paired on its own in one pass, so the scan stays linear
+    even on a line full of unmatched marks. A single quote opens only after a non-letter and
+    closes only before one, so the apostrophes in "it's" or "don't", inside or outside a
+    quotation, are not quotation marks.
+    """
+    mask = bytearray(len(line))
+    marks = [(match.start(), match.group()) for match in _QUOTE_MARK.finditer(line)]
+
+    def is_word(position):
+        return 0 <= position < len(line) and (line[position].isalnum() or line[position] == "_")
+
+    for openings, closings in (*_QUOTE_PAIRS.items(), ("'‘", "'’")):
+        single = openings == "'‘"
+        start = None
+        for position, mark in marks:
+            if start is None:
+                if mark in openings and not (single and is_word(position - 1)):
+                    start = position
+            elif mark in closings and not (single and is_word(position + 1)):
+                mask[start:position + 1] = b"\x01" * (position + 1 - start)
+                start = None
+    return mask
 
 
 class _RequestPattern(NamedTuple):
@@ -296,8 +326,7 @@ def language_request(text):
         pasted = fenced or fence or _ROLE_LINE.match(line) is not None
         if fence and line.count("```") % 2:
             fenced = not fenced
-        quotes = [(quote.start(), quote.end()) for quote in _QUOTED.finditer(line)]
-        openings = [opening for opening, _ in quotes]
+        quoted_at = None  # built on the first request in the line
         matches = []
         for pattern in (*_REQUEST_PATTERNS, *_CHINESE_PATTERNS):
             for match in pattern.request.finditer(line):
@@ -315,10 +344,11 @@ def language_request(text):
             narrated = (
                 re.search(r"(?:s|ed)$", match.groupdict().get("verb") or "", re.IGNORECASE) is not None
                 or _NARRATED.search(before) is not None
+                or _NARRATED_CHINESE.search(before) is not None
             )
-            # Quoted stretches do not overlap, so only the last one opening before the request can hold it.
-            index = bisect_left(openings, start) - 1
-            quoted = index >= 0 and start < quotes[index][1]
+            if quoted_at is None:
+                quoted_at = _quoted_mask(line)
+            quoted = bool(quoted_at[start])
             found.append(LanguageRequest(code, not (pasted or narrated or quoted)))
     direct = [request for request in found if request.direct]
     return (direct or found)[-1] if found else None

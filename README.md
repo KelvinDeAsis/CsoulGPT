@@ -133,7 +133,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 260 Python unit tests and 16 Node tests. All passed on December 5, 2026.
+From the repository root, run the 262 Python unit tests and 16 Node tests. All passed on December 5, 2026.
 
 ```powershell
 python -B -m unittest discover -v
