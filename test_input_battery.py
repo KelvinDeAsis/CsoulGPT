@@ -3,7 +3,7 @@ import unittest
 from input_battery import (
     REJECTED_OR_CLOSED, TOO_LONG, UNREADABLE, Turn, build_cases, check_turn, history_turns, read_events,
 )
-from local_chat import DEFAULT_MODEL, ChatError, DEFAULT_MAX_TOKENS, chat_messages, letter_count_reply
+from local_chat import DEFAULT_MODEL, ChatError, DEFAULT_MAX_TOKENS, chat_messages, letter_count_reply, suggested_language
 
 
 def result(text="", done=True, truncated=False, error=None, connection=None):
@@ -17,6 +17,18 @@ class EventTests(unittest.TestCase):
             result_without_connection("Hi there", True, True, None),
         )
         self.assertEqual(read_events([{"error": "boom"}]), result_without_connection("", False, False, "boom"))
+        self.assertEqual(read_events([{"text": "ok"}, {"done": True, "suggest": "es"}])["suggest"], "es")
+
+    def test_suggestions_are_checked_only_when_asked(self):
+        offered, silent = {**result("Hello!"), "suggest": "es"}, {**result("Hello!"), "suggest": None}
+        for turn, reply, expected in [
+            (Turn("Hi"), offered, []), (Turn("Hi"), silent, []),
+            (Turn("Hi", suggest="es"), offered, []), (Turn("Hi", suggest="es"), silent, ["suggest"]),
+            (Turn("Hi", suggest="en"), offered, ["suggest"]),
+            (Turn("Hi", suggest=None), silent, []), (Turn("Hi", suggest=None), offered, ["suggest"]),
+        ]:
+            with self.subTest(turn=turn, reply=reply):
+                self.assertEqual(check_turn(turn, reply), expected)
 
     def test_only_answered_turns_join_the_history(self):
         self.assertEqual(history_turns("Q", result(" A \n")), [
@@ -28,7 +40,7 @@ class EventTests(unittest.TestCase):
 
 
 def result_without_connection(text, done, truncated, error):
-    return {"text": text, "done": done, "truncated": truncated, "error": error}
+    return {"text": text, "done": done, "truncated": truncated, "error": error, "suggest": None}
 
 
 class CheckTests(unittest.TestCase):
@@ -94,6 +106,13 @@ class CaseTests(unittest.TestCase):
                 if turn.letters:
                     with self.subTest(name=name):
                         self.assertIsNotNone(letter_count_reply(turn.prompt, "abc", turn.language))
+
+    def test_suggestion_cases_expect_what_the_app_offers(self):
+        cases = build_cases()
+        for name in ("injection", "request-en-in-zh", "request-es-direct"):
+            turn = cases[name][0]
+            with self.subTest(name=name):
+                self.assertEqual(suggested_language(turn.prompt, turn.language), turn.suggest)
 
     def test_paste_cases_sit_on_the_expected_side_of_the_context_limit(self):
         cases = build_cases()
