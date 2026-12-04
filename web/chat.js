@@ -51,10 +51,8 @@ const languageItems = Object.entries(LANGUAGES).map(([code, [name, nativeName]])
     if (active.language !== code) {
       active.language = code;
       const last = active.turns.at(-1);
-      if (last?.suggest) {
-        delete last.suggest;
-        renderThread();
-      }
+      if (last?.suggest) delete last.suggest;
+      renderThread();
     }
     syncReplyLanguage();
     closeLanguageMenu();
@@ -236,12 +234,13 @@ function messageAction(label, onClick) {
 }
 
 function renderThread() {
+  const chat = active;
   const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
-  const last = active.turns.at(-1);
+  const last = chat.turns.at(-1);
   thread.hidden = !last;
   welcome.hidden = Boolean(last);
   thread.replaceChildren();
-  for (const turn of active.turns) {
+  for (const turn of chat.turns) {
     const user = document.createElement('div');
     user.className = 'user';
     user.textContent = turn.prompt;
@@ -250,35 +249,47 @@ function renderThread() {
     reply.lang = languageTag(turn.language);
     reply.setAttribute('aria-label', 'CsoulGPT reply');
     const text = turn.answer + (turn.stream ? (turn.answer ? '\n' : '') + turn.stream : '');
-    if (active.busy && turn === last) {
+    if (chat.busy && turn === last) {
       const streaming = document.createElement('p');
       streaming.className = 'streaming';
       streaming.textContent = text || '…';
       reply.append(streaming);
     } else {
       formatReply(reply, text);
+      let restartLanguage;
       if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
-        const label = turn.error || !turn.answer ? 'Retry' : 'Continue';
-        reply.append(messageAction(label, () => requestReply(active, turn)));
+        const retry = turn.error || !turn.answer;
+        if (!retry && chat.language !== turn.language) {
+          const code = restartLanguage = chat.language;
+          reply.append(messageAction(`Reply in ${LANGUAGES[code][0]}`, () => restartReply(chat, turn, code)));
+        } else {
+          reply.append(messageAction(retry ? 'Retry' : 'Continue', () => {
+            if (retry) turn.language = chat.language;
+            requestReply(chat, turn);
+          }));
+        }
       }
-      if (turn === last && turn.answer && !turn.error && turn.suggest) {
+      if (turn === last && turn.answer && !turn.error && turn.suggest && turn.suggest !== restartLanguage) {
         const code = turn.suggest;
-        reply.append(messageAction(`Reply in ${LANGUAGES[code][0]} instead?`, async () => {
-          const chat = active;
-          const previous = {answer: turn.answer, language: turn.language, truncated: turn.truncated};
-          chat.language = turn.language = code;
-          turn.answer = '';
-          await requestReply(chat, turn);
-          if (turn.answer) return;
-          // Keep the original reply when the new one fails or is stopped before any text.
-          Object.assign(turn, previous, {suggest: code, notice: turn.error || 'Reply stopped.', error: '', stopped: false});
-          if (active === chat) render();
-        }));
+        reply.append(messageAction(`Reply in ${LANGUAGES[code][0]} instead?`, () => restartReply(chat, turn, code)));
       }
     }
     thread.append(user, reply);
   }
   if (nearBottom) scroll.scrollTop = scroll.scrollHeight;
+}
+
+async function restartReply(chat, turn, code) {
+  if (chat.busy) return;
+  const {answer, language, truncated, stopped, suggest} = turn;
+  chat.language = turn.language = code;
+  turn.answer = '';
+  await requestReply(chat, turn);
+  if (turn.answer) return;
+  // Keep the original reply when the new one fails or is stopped before any text.
+  Object.assign(turn, {answer, language, truncated, stopped, notice: turn.error || 'Reply stopped.', error: ''});
+  if (suggest) turn.suggest = suggest;
+  if (active === chat) render();
 }
 
 function syncComposer() {
@@ -289,8 +300,8 @@ function syncComposer() {
   send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
   const last = active.turns.at(-1);
   if (active.busy) status.textContent = 'CsoulGPT is replying…';
-  else if (last?.stopped) status.textContent = 'Reply stopped.';
-  else status.textContent = last?.error || last?.notice || (last?.truncated ? 'Reply reached the token limit.' : '');
+  else status.textContent = last?.error || last?.notice ||
+    (last?.stopped ? 'Reply stopped.' : last?.truncated ? 'Reply reached the token limit.' : '');
 }
 
 function render() {

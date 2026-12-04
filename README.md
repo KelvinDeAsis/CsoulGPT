@@ -29,13 +29,17 @@ The launcher checks Python, Ollama, and the model, then starts the local server 
 
 If a reply hits the token limit after showing text, click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. If you see “The reply reached the token limit before producing text. Try again.”, click **Retry**. In the browser or terminal, ask “How many letters are in your last reply?” to count Unicode letters without calling Ollama. Spaces, digits, and punctuation are excluded. In the terminal, the count uses a pending cut-off reply when there is one.
 
-While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server checks for a browser disconnect before each Ollama request and on every streamed line, including reasoning, and closes the Ollama connection when it detects Stop. In December 4 tests with an abort at 2 s, Ollama’s request time fell from 12.34–12.52 s to 2.02–2.06 s, with the GPU idle within 0.6 s of the abort. A browser Stop click at 2.02 s ended the Ollama request in 2.01 s and showed “Reply stopped.” with Retry.
+While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server checks for a browser disconnect before each Ollama request, while waiting for Ollama’s first output and on every streamed line, including reasoning, and closes the Ollama connection when it detects Stop. In earlier December 4 reasoning tests with an abort at 2 s, Ollama’s request time fell from 12.34–12.52 s to 2.02–2.06 s, with the GPU idle within 0.6 s of the abort. A browser Stop click at 2.02 s ended the Ollama request in 2.01 s and showed “Reply stopped.” with Retry.
 
 ### Reply language
 
-Select the globe button left of Send to open **Reply language**. Choose **English** (EN), **Spanish (Español)** (ES), or **Chinese (中文)** (ZH). The interface stays in English. Each new chat starts in English and keeps its own selection. A switch applies from the next message. Continue and Retry use the language selected when you sent that message.
+Select the globe button left of Send to open **Reply language**. Choose **English** (EN), **Spanish (Español)** (ES), or **Chinese (中文)** (ZH). The interface stays in English. Each new chat starts in English and keeps its own selection. For finished replies, a switch applies from the next message.
 
-If CsoulGPT detects a Spanish or Chinese message in an English chat, it replies in English and offers **Reply in Spanish instead?** or **Reply in Chinese instead?** under the reply. Select the button to switch the chat and regenerate that reply. Messages in other languages, including Tagalog and Portuguese, receive replies in the selected language.
+After a reply is stopped or reaches the token limit with some text, switching languages changes Continue to “Reply in Chinese,” “Reply in Spanish,” or “Reply in English.” That button starts the reply over with the original prompt and earlier answered turns. The request leaves out the partial reply. Switch back to the original language to show Continue again. If the restart produces no text because it fails or is stopped, the old reply returns with the error or “Reply stopped.” and the button stays.
+
+Retry uses the language selected now. If a failed reply already has text, Retry continues it in the selected language, so the reply can mix languages.
+
+If CsoulGPT detects a Spanish or Chinese message in an English chat, it replies in English and offers **Reply in Spanish instead?** or **Reply in Chinese instead?** under the reply. Select the button to switch the chat and restart the reply the same way. Messages in other languages, including Tagalog and Portuguese, receive replies in the selected language.
 
 ## Command-line use
 
@@ -99,7 +103,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 176 Python unit tests. All passed on December 4, 2026.
+From the repository root, run the 180 Python unit tests. All passed on December 4, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -278,8 +282,15 @@ A Chinese-language reminder yielded 12–16 wrong-language replies out of 20 in 
 - Spanish can miss details given earlier in English. After an English correction from guitar to piano, two of three replies said they had no information and one said “Yo toco el piano.” Cross-language detail recall needs more testing.
 - English still quotes the system prompt's example about 6 of 20 times after “what did you just say?” This also occurs on `main`.
 - Portuguese remains a candidate for a retest.
-- The server can only detect Stop before an Ollama request or once Ollama sends a line. Model loading and long prompt processing can delay detection.
+- While Ollama loads the model or reads a long prompt, it sends no data, including headers. The browser path polls the Ollama socket with `select()` every 0.25 s (`CANCEL_POLL`) and checks for a browser disconnect after each quiet poll, within the 120 s wait (`CHAT_TIMEOUT`). Terminal chat skips polling. Over HTTPS, a TLS record without reply data, such as a TLS 1.3 session ticket, usually ends the first-output wait at once, so Stop may still wait for the first Ollama line.
 - A repeat retry adds one generation of delay and can still return the same reply.
+
+### Stop while loading and language switching (December 4, 2026)
+
+The December 4, 2026 browser tests used lfm2.5:8b on Windows with an RTX 4060 Ti.
+
+- **Cold model.** The model was unloaded before each run (`keep_alive` set to 0). When the browser disconnected at 0.5 s, the Ollama request stayed open for 2.66–2.69 s after Stop before PR #11 (3 runs) and the model finished loading. With PR #11, it closed in 0.02–0.26 s and Ollama cancelled the load. At a 2.0 s disconnect, the request stayed open for 1.14–1.18 s before PR #11 and 0.03–0.09 s with it (2 runs each). Earlier that day, a fully cold load sent no bytes for 20.8 s.
+- **Reply language.** A 500-word lighthouse essay was stopped after about 500 characters. Before PR #11, picking Chinese or Spanish left Continue in place and the reply finished in English (4,143 characters with no Chinese and 5,162 with no Spanish). With PR #11, the button changed to “Reply in Chinese” or “Reply in Spanish.” Switching back showed Continue. The restart request sent `partial: null` and the new language. The new reply was entirely in Chinese in 1 of 1 runs (804 Chinese characters) and entirely in Spanish in 2 of 2 runs (3,038 and 3,286 characters), with no English. Stopping a restart before any text brought back the original partial reply with “Reply stopped.” and the “Reply in Chinese” button. A reply stopped before any text and retried after picking Spanish came back in Spanish (3,043 characters).
 
 ## Benchmark local generation
 
