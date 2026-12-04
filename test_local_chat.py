@@ -7,12 +7,13 @@ import os
 import socket
 import ssl
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from local_chat import (
-    ChatError, CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
+    CHAT_TIMEOUT, ChatError, CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
     LANGUAGE_REMINDER, MAX_REPLY_TOKENS, NO_TEXT_LIMIT, ReplyCancelled, ReplyTruncated, chat, chat_messages,
     check_ollama, conversation, message_cost, ollama_endpoint, retry_budget, stream_reply, supports_thinking,
 )
@@ -33,8 +34,12 @@ def reply(body, status=200):
 
 @contextmanager
 def patched_connections():
-    """Patch both connection classes so no test can reach a real server."""
-    with patch("local_chat.HTTPConnection") as http, patch("local_chat.HTTPSConnection") as https:
+    """Patch both connection classes so no test can reach a real server.
+
+    The mocks have no socket to wait on, so their output counts as already there.
+    """
+    with patch("local_chat.HTTPConnection") as http, patch("local_chat.HTTPSConnection") as https, \
+            patch("local_chat._wait_for_output"):
         yield http, https
 
 
@@ -983,6 +988,84 @@ class CancelTests(IsolatedEnvironmentTests):
         with ollama_replies(chat_stream("Hello")) as (_, (connection,)):
             self.assertEqual(self.post_events({"prompt": "Hi", "history": []}, output=AbortingClient()), [])
         connection.close.assert_called_once_with()
+
+
+class FirstOutputWaitTests(IsolatedEnvironmentTests):
+    """Cancelling while Ollama has sent nothing yet, over real local sockets."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.server.settimeout(5)
+        self.addCleanup(self.server.close)
+        os.environ["OLLAMA_HOST"] = f"127.0.0.1:{self.server.getsockname()[1]}"
+
+    def accept(self):
+        peer, _ = self.server.accept()
+        peer.settimeout(5)
+        self.addCleanup(peer.close)
+        return peer
+
+    def read_request(self, peer):
+        with peer.makefile("rb") as incoming:
+            headers = list(iter(incoming.readline, b"\r\n"))
+            length = next(line for line in headers if line.lower().startswith(b"content-length:"))
+            incoming.read(int(length.split(b":")[1]))
+
+    def answer_after(self, ready):
+        """Serve one reply from a thread, once ready is set."""
+        def serve():
+            with self.accept() as peer:
+                self.read_request(peer)
+                ready.wait(5)
+                peer.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + chat_stream("Hello"))
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+
+    def test_cancelling_before_any_output_closes_the_ollama_connection(self):
+        cancelled = Mock(side_effect=[False, False, False, True])
+        started = time.monotonic()
+        with patch("local_chat.CANCEL_POLL", 0.01), self.assertRaises(ReplyCancelled):
+            list(stream_reply(arguments(), [], cancelled=cancelled))
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(cancelled.call_count, 4)
+        peer = self.accept()
+        while peer.recv(4096):  # the request, then end of stream once the client closed
+            pass
+
+    def test_no_output_before_the_deadline_times_out(self):
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 0, CHAT_TIMEOUT]
+        cancelled = Mock(return_value=False)
+        with patch("local_chat.CANCEL_POLL", 0.01), patch("local_chat.time", clock):
+            with self.assertRaisesRegex(ChatError, "timed out"):
+                list(stream_reply(arguments(), [], cancelled=cancelled))
+        self.assertEqual(cancelled.call_count, 2)  # before the request and after the one quiet poll
+
+    def test_without_cancelled_there_is_no_polling(self):
+        ready = threading.Event()
+        ready.set()
+        self.answer_after(ready)
+        with patch("local_chat._wait_for_output") as wait:
+            self.assertEqual(list(stream_reply(arguments(), [])), ["Hello"])
+        wait.assert_not_called()
+
+    def test_late_output_streams_normally(self):
+        ready = threading.Event()
+        calls = []
+
+        def cancelled():
+            calls.append(None)
+            if len(calls) == 4:  # before the request, then three quiet polls
+                ready.set()
+            return False
+
+        self.answer_after(ready)
+        with patch("local_chat.CANCEL_POLL", 0.01):
+            self.assertEqual(list(stream_reply(arguments(), [], cancelled=cancelled)), ["Hello"])
+        self.assertTrue(ready.is_set())
 
 
 class LetterCountTests(IsolatedEnvironmentTests):

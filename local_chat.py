@@ -8,9 +8,11 @@ import json
 from pathlib import Path
 import os
 import re
+import select
 from shutil import which
 import ssl
 import sys
+import time
 
 
 DEFAULT_MODEL = "lfm2.5:8b"
@@ -20,6 +22,10 @@ DEFAULT_MAX_TOKENS = 2048
 # Context tokens held back from both history trimming and the retry budget.
 CONTEXT_RESERVE = 384
 MAX_REPLY_TOKENS = CONTEXT_LENGTH - 1024
+# Seconds a chat request waits for Ollama's first output, and then for each later read.
+CHAT_TIMEOUT = 120
+# Seconds between checks for a cancelled reply while waiting for that first output.
+CANCEL_POLL = 0.25
 NO_TEXT_LIMIT = "The reply reached the token limit before producing text. Try again."
 # Outcomes of an attempt that ended without visible text and may be retried.
 REASONING_ONLY = "reasoning_only"
@@ -504,10 +510,11 @@ def _unless_repeat(attempt, previous):
 def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None):
     """Stream the answer, retrying at most once when an attempt has no visible text or repeats.
 
-    cancelled, when given, is asked before each request and each line of a reply;
-    once it returns True the stream raises ReplyCancelled. previous is the assistant
-    reply a normal follow-up comes after; with it, a repeat of that reply is held back
-    and retried. on_retry is called with the reason when a retry starts.
+    cancelled, when given, is asked before each request, while waiting for Ollama's
+    first output, and before each line of a reply; once it returns True the stream
+    raises ReplyCancelled. previous is the assistant reply a normal follow-up comes
+    after; with it, a repeat of that reply is held back and retried. on_retry is called
+    with the reason when a retry starts.
     """
     attempt = _stream_attempt(args, messages, args.max_tokens, cancelled)
     if previous is not None and len(normalize(previous)) <= REPEAT_CHECK_LIMIT:
@@ -537,6 +544,22 @@ def _check_cancelled(cancelled):
         raise ReplyCancelled
 
 
+def _wait_for_output(connection, cancelled):
+    """Wait until Ollama starts answering, asking cancelled after each quiet poll.
+
+    Ollama sends nothing, not even headers, while it loads a model or reads a long prompt.
+    Over HTTPS a TLS record without reply data can end the wait early.
+    """
+    deadline = time.monotonic() + CHAT_TIMEOUT
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        if select.select([connection.sock], [], [], min(CANCEL_POLL, remaining))[0]:
+            return
+        _check_cancelled(cancelled)
+
+
 def _stream_attempt(args, messages, num_predict, cancelled=None):
     """Stream visible answer content and report how an attempt without any ended.
 
@@ -557,10 +580,12 @@ def _stream_attempt(args, messages, num_predict, cancelled=None):
     }).encode("utf-8")
     endpoint = ollama_endpoint()
     where = ollama_location(endpoint)
-    connection = ollama_connection(120, endpoint)
+    connection = ollama_connection(CHAT_TIMEOUT, endpoint)
     try:
         _check_cancelled(cancelled)
         connection.request("POST", "/api/chat", body=body, headers={"Content-Type": "application/json"})
+        if cancelled is not None:
+            _wait_for_output(connection, cancelled)
         with connection.getresponse() as response:
             if response.status == 404:
                 raise ChatError(f"Model {args.model} is unavailable. Run 'ollama pull {args.model}' in PowerShell.")
