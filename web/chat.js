@@ -1,426 +1,455 @@
 'use strict';
 
-const LANGUAGES = {en: ['English', 'English'], es: ['Spanish', 'Español'], zh: ['Chinese', '中文']};
-
-const chatList = document.querySelector('#chat-list');
-const thread = document.querySelector('#thread');
-const welcome = document.querySelector('#welcome');
-const scroll = document.querySelector('#scroll');
-const composer = document.querySelector('#composer');
-const input = document.querySelector('#message');
-const languageControl = document.querySelector('.reply-language');
-const languageButton = document.querySelector('#reply-language');
-const languageCode = document.querySelector('#reply-language-code');
-const languageMenu = document.querySelector('#reply-language-menu');
-const send = document.querySelector('.send');
-const status = document.querySelector('#status');
-const toggle = document.querySelector('.sidebar-toggle');
-
-const chats = [];
-let active = newChat();
-
-function newChat() {
-  return {turns: [], draft: '', busy: false, controller: null, language: 'en'};
-}
-
-function languageTag(code) {
-  return code === 'zh' ? 'zh-Hans' : code;
-}
-
-const languageItems = Object.entries(LANGUAGES).map(([code, [name, nativeName]]) => {
-  const item = document.createElement('button');
-  item.type = 'button';
-  item.value = code;
-  item.tabIndex = -1;
-  item.setAttribute('role', 'menuitemradio');
-  const label = document.createElement('span');
-  label.textContent = name;
-  if (nativeName !== name) {
-    const native = document.createElement('span');
-    native.className = 'reply-language-native';
-    native.lang = languageTag(code);
-    native.textContent = nativeName;
-    label.append(' — ', native);
+function clipTitle(prompt, segmenter = titleSegmenter) {
+  const title = prompt.replace(/\s+/g, ' ');
+  const units = segmenter ? segmenter.segment(title) : title;
+  let clipped = '';
+  let count = 0;
+  for (const unit of units) {
+    if (count === 46) break;
+    clipped += segmenter ? unit.segment : unit;
+    count++;
   }
-  const check = document.createElement('span');
-  check.className = 'reply-language-check';
-  check.setAttribute('aria-hidden', 'true');
-  check.textContent = '✓';
-  item.append(label, check);
-  item.addEventListener('click', () => {
-    if (active.language !== code) {
-      active.language = code;
-      const last = active.turns.at(-1);
-      if (last?.suggest) delete last.suggest;
-      renderThread();
+  return clipped;
+}
+
+const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+
+function buildRequestBody({prompt, history, partial, language}) {
+  const request = {prompt, history: [], partial, language};
+  const emptyBody = JSON.stringify(request);
+  const encoder = new TextEncoder();
+  let size = encoder.encode(emptyBody).length;
+  if (size > 1_000_000) throw new Error('That message is too long. Shorten it and try again.');
+
+  // Keep the newest suffix of complete exchanges, including JSON's comma separators.
+  let start = history.length;
+  while (start > 0 && size < 256 * 1024) {
+    const exchange = JSON.stringify(history.slice(start - 2, start));
+    const extra = encoder.encode(exchange).length - (start === history.length ? 2 : 1);
+    if (size + extra > 256 * 1024) break;
+    start -= 2;
+    size += extra;
+  }
+  return start === history.length ? emptyBody : JSON.stringify({...request, history: history.slice(start)});
+}
+
+if (typeof module !== 'undefined') module.exports = {buildRequestBody, clipTitle};
+else startChat();
+
+function startChat() {
+  const LANGUAGES = {en: ['English', 'English'], es: ['Spanish', 'Español'], zh: ['Chinese', '中文']};
+
+  const chatList = document.querySelector('#chat-list');
+  const thread = document.querySelector('#thread');
+  const welcome = document.querySelector('#welcome');
+  const scroll = document.querySelector('#scroll');
+  const composer = document.querySelector('#composer');
+  const input = document.querySelector('#message');
+  const languageControl = document.querySelector('.reply-language');
+  const languageButton = document.querySelector('#reply-language');
+  const languageCode = document.querySelector('#reply-language-code');
+  const languageMenu = document.querySelector('#reply-language-menu');
+  const send = document.querySelector('.send');
+  const status = document.querySelector('#status');
+  const toggle = document.querySelector('.sidebar-toggle');
+
+  const chats = [];
+  let active = newChat();
+
+  function newChat() {
+    return {turns: [], draft: '', busy: false, controller: null, language: 'en'};
+  }
+
+  function languageTag(code) {
+    return code === 'zh' ? 'zh-Hans' : code;
+  }
+
+  const languageItems = Object.entries(LANGUAGES).map(([code, [name, nativeName]]) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.value = code;
+    item.tabIndex = -1;
+    item.setAttribute('role', 'menuitemradio');
+    const label = document.createElement('span');
+    label.textContent = name;
+    if (nativeName !== name) {
+      const native = document.createElement('span');
+      native.className = 'reply-language-native';
+      native.lang = languageTag(code);
+      native.textContent = nativeName;
+      label.append(' — ', native);
     }
-    syncReplyLanguage();
-    closeLanguageMenu();
-    input.focus();
+    const check = document.createElement('span');
+    check.className = 'reply-language-check';
+    check.setAttribute('aria-hidden', 'true');
+    check.textContent = '✓';
+    item.append(label, check);
+    item.addEventListener('click', () => {
+      if (active.language !== code) {
+        active.language = code;
+        const last = active.turns.at(-1);
+        if (last?.suggest) delete last.suggest;
+        renderThread();
+      }
+      syncReplyLanguage();
+      closeLanguageMenu();
+      input.focus();
+    });
+    languageMenu.append(item);
+    return item;
   });
-  languageMenu.append(item);
-  return item;
-});
 
-function syncReplyLanguage() {
-  const code = active.language;
-  const label = 'Reply language: ' + (LANGUAGES[code]?.[0] ?? 'English');
-  languageButton.setAttribute('aria-label', label);
-  languageButton.title = label;
-  languageCode.textContent = code.toUpperCase();
-  for (const item of languageItems) {
-    item.setAttribute('aria-checked', String(item.value === code));
+  function syncReplyLanguage() {
+    const code = active.language;
+    const label = 'Reply language: ' + (LANGUAGES[code]?.[0] ?? 'English');
+    languageButton.setAttribute('aria-label', label);
+    languageButton.title = label;
+    languageCode.textContent = code.toUpperCase();
+    for (const item of languageItems) {
+      item.setAttribute('aria-checked', String(item.value === code));
+    }
   }
-}
 
-function openLanguageMenu() {
-  languageMenu.hidden = false;
-  languageButton.setAttribute('aria-expanded', 'true');
-  const selected = languageItems.find(item => item.value === active.language) ?? languageItems[0];
-  selected?.focus();
-}
-
-function closeLanguageMenu() {
-  languageMenu.hidden = true;
-  languageButton.setAttribute('aria-expanded', 'false');
-}
-
-languageButton.addEventListener('click', () => {
-  if (languageMenu.hidden) openLanguageMenu();
-  else {
-    closeLanguageMenu();
-    languageButton.focus();
+  function openLanguageMenu() {
+    languageMenu.hidden = false;
+    languageButton.setAttribute('aria-expanded', 'true');
+    const selected = languageItems.find(item => item.value === active.language) ?? languageItems[0];
+    selected?.focus();
   }
-});
 
-languageButton.addEventListener('keydown', event => {
-  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-    event.preventDefault();
-    openLanguageMenu();
+  function closeLanguageMenu() {
+    languageMenu.hidden = true;
+    languageButton.setAttribute('aria-expanded', 'false');
   }
-});
 
-languageMenu.addEventListener('keydown', event => {
-  const index = languageItems.indexOf(event.target);
-  const length = languageItems.length;
-  let next;
-  switch (event.key) {
-    case 'ArrowUp': next = (index + length - 1) % length; break;
-    case 'ArrowDown': next = (index + 1) % length; break;
-    case 'Home': next = 0; break;
-    case 'End': next = length - 1; break;
-    case 'Escape':
+  languageButton.addEventListener('click', () => {
+    if (languageMenu.hidden) openLanguageMenu();
+    else {
+      closeLanguageMenu();
+      languageButton.focus();
+    }
+  });
+
+  languageButton.addEventListener('keydown', event => {
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       event.preventDefault();
-      closeLanguageMenu();
-      languageButton.focus();
-      return;
-    case 'Tab':
-      closeLanguageMenu();
-      languageButton.focus();
-      return;
-    default: return;
+      openLanguageMenu();
+    }
+  });
+
+  languageMenu.addEventListener('keydown', event => {
+    const index = languageItems.indexOf(event.target);
+    const length = languageItems.length;
+    let next;
+    switch (event.key) {
+      case 'ArrowUp': next = (index + length - 1) % length; break;
+      case 'ArrowDown': next = (index + 1) % length; break;
+      case 'Home': next = 0; break;
+      case 'End': next = length - 1; break;
+      case 'Escape':
+        event.preventDefault();
+        closeLanguageMenu();
+        languageButton.focus();
+        return;
+      case 'Tab':
+        closeLanguageMenu();
+        languageButton.focus();
+        return;
+      default: return;
+    }
+    event.preventDefault();
+    languageItems[next].focus();
+  });
+
+  document.addEventListener('click', event => {
+    if (!languageMenu.hidden && !languageControl.contains(event.target)) closeLanguageMenu();
+  });
+
+  function hideSidebar() {
+    document.body.classList.remove('sidebar-open');
+    toggle.setAttribute('aria-expanded', 'false');
   }
-  event.preventDefault();
-  languageItems[next].focus();
-});
 
-document.addEventListener('click', event => {
-  if (!languageMenu.hidden && !languageControl.contains(event.target)) closeLanguageMenu();
-});
+  toggle.addEventListener('click', () => {
+    toggle.setAttribute('aria-expanded', String(document.body.classList.toggle('sidebar-open')));
+  });
 
-function hideSidebar() {
-  document.body.classList.remove('sidebar-open');
-  toggle.setAttribute('aria-expanded', 'false');
-}
+  function selectChat(chat) {
+    active = chat;
+    input.value = chat.draft;
+    closeLanguageMenu();
+    hideSidebar();
+    render();
+    scroll.scrollTop = scroll.scrollHeight;
+    input.focus();
+  }
 
-toggle.addEventListener('click', () => {
-  toggle.setAttribute('aria-expanded', String(document.body.classList.toggle('sidebar-open')));
-});
+  document.querySelector('.new').addEventListener('click', () => selectChat(newChat()));
 
-function selectChat(chat) {
-  active = chat;
-  input.value = chat.draft;
-  closeLanguageMenu();
-  hideSidebar();
-  render();
-  scroll.scrollTop = scroll.scrollHeight;
-  input.focus();
-}
+  function renderSidebar() {
+    chatList.replaceChildren();
+    for (const chat of chats) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = clipTitle(chat.turns[0].prompt);
+      if (chat === active) button.setAttribute('aria-current', 'true');
+      button.addEventListener('click', () => selectChat(chat));
+      chatList.append(button);
+    }
+  }
 
-document.querySelector('.new').addEventListener('click', () => selectChat(newChat()));
+  function renderInline(node, runs) {
+    for (const run of runs) {
+      const element = document.createElement(run.type === 'text' ? 'span' : run.type);
+      if (run.type === 'text') element.className = 'reply-text';
+      if (run.children) renderInline(element, run.children);
+      else element.textContent = run.text;
+      node.append(element);
+    }
+  }
 
-function renderSidebar() {
-  chatList.replaceChildren();
-  for (const chat of chats) {
+  function renderBlocks(node, blocks) {
+    for (const block of blocks) {
+      let element;
+      switch (block.type) {
+        case 'paragraph':
+          element = document.createElement('p');
+          renderInline(element, block.inline);
+          break;
+        case 'heading':
+          element = document.createElement('h' + Math.min(6, block.level + 2));
+          renderInline(element, block.inline);
+          break;
+        case 'list':
+          element = document.createElement(block.ordered ? 'ol' : 'ul');
+          if (block.ordered) element.start = block.start;
+          for (const item of block.items) {
+            const li = document.createElement('li');
+            renderInline(li, item.inline);
+            renderBlocks(li, item.children);
+            element.append(li);
+          }
+          break;
+        case 'code': {
+          element = document.createElement('pre');
+          const code = document.createElement('code');
+          code.textContent = block.text;
+          element.append(code);
+          break;
+        }
+        case 'hr':
+          element = document.createElement('hr');
+          break;
+        case 'quote':
+          element = document.createElement('blockquote');
+          renderBlocks(element, block.blocks);
+          break;
+      }
+      node.append(element);
+    }
+  }
+
+  function messageAction(label, onClick) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.textContent = chat.turns[0].prompt.replace(/\s+/g, ' ').slice(0, 46);
-    if (chat === active) button.setAttribute('aria-current', 'true');
-    button.addEventListener('click', () => selectChat(chat));
-    chatList.append(button);
+    button.className = 'message-action';
+    button.lang = 'en';
+    button.textContent = label;
+    button.addEventListener('click', onClick);
+    return button;
   }
-}
 
-function inline(node, text) {
-  for (const part of text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g)) {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      const strong = document.createElement('strong');
-      strong.textContent = part.slice(2, -2);
-      node.append(strong);
-    } else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      const code = document.createElement('code');
-      code.textContent = part.slice(1, -1);
-      node.append(code);
-    } else {
-      node.append(part);
-    }
-  }
-}
-
-function formatReply(node, text) {
-  let paragraph = null;
-  let list = null;
-  let code = null;
-  for (const line of text.split('\n')) {
-    if (line.startsWith('```')) {
-      if (code) {
-        code = null;
+  function renderThread() {
+    const chat = active;
+    const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
+    const last = chat.turns.at(-1);
+    thread.hidden = !last;
+    welcome.hidden = Boolean(last);
+    thread.replaceChildren();
+    for (const turn of chat.turns) {
+      const user = document.createElement('div');
+      user.className = 'user';
+      user.textContent = turn.prompt;
+      const reply = document.createElement('article');
+      reply.className = 'assistant';
+      reply.lang = languageTag(turn.language);
+      reply.setAttribute('aria-label', 'CsoulGPT reply');
+      const text = turn.answer + (turn.stream ? (turn.answer ? '\n' : '') + turn.stream : '');
+      if (chat.busy && turn === last) {
+        const streaming = document.createElement('p');
+        streaming.className = 'streaming';
+        streaming.textContent = text || '…';
+        reply.append(streaming);
       } else {
-        const pre = document.createElement('pre');
-        code = document.createElement('code');
-        pre.append(code);
-        node.append(pre);
-      }
-      paragraph = list = null;
-    } else if (code) {
-      code.append(line + '\n');
-    } else if (!line.trim()) {
-      paragraph = list = null;
-    } else {
-      const item = line.match(/^\s*(\d+[.)]|[-*])\s+(.*)$/);
-      if (item) {
-        const tag = /^\d/.test(item[1]) ? 'ol' : 'ul';
-        if (list?.localName !== tag) {
-          list = document.createElement(tag);
-          if (tag === 'ol') list.start = parseInt(item[1], 10);
-          node.append(list);
-        }
-        const li = document.createElement('li');
-        inline(li, item[2]);
-        list.append(li);
-        paragraph = null;
-      } else {
-        list = null;
-        if (!paragraph) {
-          paragraph = document.createElement('p');
-          node.append(paragraph);
-        } else {
-          paragraph.append(document.createElement('br'));
-        }
-        inline(paragraph, line);
-      }
-    }
-  }
-}
-
-function messageAction(label, onClick) {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'message-action';
-  button.lang = 'en';
-  button.textContent = label;
-  button.addEventListener('click', onClick);
-  return button;
-}
-
-function renderThread() {
-  const chat = active;
-  const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
-  const last = chat.turns.at(-1);
-  thread.hidden = !last;
-  welcome.hidden = Boolean(last);
-  thread.replaceChildren();
-  for (const turn of chat.turns) {
-    const user = document.createElement('div');
-    user.className = 'user';
-    user.textContent = turn.prompt;
-    const reply = document.createElement('article');
-    reply.className = 'assistant';
-    reply.lang = languageTag(turn.language);
-    reply.setAttribute('aria-label', 'CsoulGPT reply');
-    const text = turn.answer + (turn.stream ? (turn.answer ? '\n' : '') + turn.stream : '');
-    if (chat.busy && turn === last) {
-      const streaming = document.createElement('p');
-      streaming.className = 'streaming';
-      streaming.textContent = text || '…';
-      reply.append(streaming);
-    } else {
-      formatReply(reply, text);
-      let restartLanguage;
-      if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
-        const retry = turn.error || !turn.answer;
-        if (!retry && chat.language !== turn.language) {
-          const code = restartLanguage = chat.language;
-          reply.append(messageAction(`Reply in ${LANGUAGES[code][0]}`, () => restartReply(chat, turn, code)));
-        } else {
-          reply.append(messageAction(retry ? 'Retry' : 'Continue', () => {
-            if (retry) turn.language = chat.language;
-            requestReply(chat, turn);
-          }));
-        }
-      }
-      if (turn === last && turn.answer && !turn.error && turn.suggest && turn.suggest !== restartLanguage) {
-        const code = turn.suggest;
-        reply.append(messageAction(`Reply in ${LANGUAGES[code][0]} instead?`, () => restartReply(chat, turn, code)));
-      }
-    }
-    thread.append(user, reply);
-  }
-  if (nearBottom) scroll.scrollTop = scroll.scrollHeight;
-}
-
-async function restartReply(chat, turn, code) {
-  if (chat.busy) return;
-  const {answer, language, truncated, stopped, suggest} = turn;
-  chat.language = turn.language = code;
-  turn.answer = '';
-  await requestReply(chat, turn);
-  if (turn.answer) return;
-  // Keep the original reply when the new one fails or is stopped before any text.
-  Object.assign(turn, {answer, language, truncated, stopped, notice: turn.error || 'Reply stopped.', error: ''});
-  if (suggest) turn.suggest = suggest;
-  if (active === chat) render();
-}
-
-function syncComposer() {
-  input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight + 1, 150) + 'px';
-  send.disabled = !active.busy && !active.draft.trim();
-  send.classList.toggle('stop', active.busy);
-  send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
-  const last = active.turns.at(-1);
-  if (active.busy) status.textContent = 'CsoulGPT is replying…';
-  else status.textContent = last?.error || last?.notice ||
-    (last?.stopped ? 'Reply stopped.' : last?.truncated ? 'Reply reached the token limit.' : '');
-}
-
-function render() {
-  renderSidebar();
-  renderThread();
-  syncComposer();
-  syncReplyLanguage();
-}
-
-function appendSegment(turn, segment) {
-  if (segment) turn.answer = turn.answer ? turn.answer + '\n' + segment : segment;
-}
-
-async function requestReply(chat, turn, {allowSuggestion = false} = {}) {
-  if (chat.busy) return;
-  chat.busy = true;
-  const controller = new AbortController();
-  chat.controller = controller;
-  delete turn.suggest;
-  delete turn.notice;
-  turn.stopped = false;
-  turn.truncated = false;
-  turn.error = '';
-  turn.stream = '';
-  render();
-  scroll.scrollTop = scroll.scrollHeight;
-
-  const history = chat.turns.slice(0, -1)
-    .filter(item => item.answer)
-    .flatMap(item => [
-      {role: 'user', content: item.prompt},
-      {role: 'assistant', content: item.answer},
-    ]);
-  try {
-    const response = await fetch('/api/chat', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language}),
-    });
-    if (!response.ok || !response.body) throw new Error('Could not connect to CsoulGPT. Try again.');
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let finished = false;
-    try {
-      while (!finished) {
-        const {value, done} = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, {stream: true});
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-        for (const line of lines) {
-          const event = JSON.parse(line);
-          if (event.error) throw new Error(event.error);
-          if (event.done) {
-            const segment = turn.stream.trim();
-            if (!segment) throw new Error('The model returned no answer. Try again.');
-            appendSegment(turn, segment);
-            turn.truncated = Boolean(event.truncated);
-            const {suggest} = event;
-            if (allowSuggestion && chat.language === turn.language && typeof suggest === 'string' &&
-                Object.hasOwn(LANGUAGES, suggest) && suggest !== turn.language) {
-              turn.suggest = suggest;
-            }
-            finished = true;
-            break;
+        renderBlocks(reply, window.CsoulMarkdown.parseReply(text));
+        let restartLanguage;
+        if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
+          const retry = turn.error || !turn.answer;
+          if (!retry && chat.language !== turn.language) {
+            const code = restartLanguage = chat.language;
+            reply.append(messageAction(`Reply in ${LANGUAGES[code][0]}`, () => restartReply(chat, turn, code)));
+          } else {
+            reply.append(messageAction(retry ? 'Retry' : 'Continue', () => {
+              if (retry) turn.language = chat.language;
+              requestReply(chat, turn);
+            }));
           }
-          turn.stream += event.text;
         }
-        if (active === chat && !finished) renderThread();
+        if (turn === last && turn.answer && !turn.error && turn.suggest && turn.suggest !== restartLanguage) {
+          const code = turn.suggest;
+          reply.append(messageAction(`Reply in ${LANGUAGES[code][0]} instead?`, () => restartReply(chat, turn, code)));
+        }
+      }
+      thread.append(user, reply);
+    }
+    if (nearBottom) scroll.scrollTop = scroll.scrollHeight;
+  }
+
+  async function restartReply(chat, turn, code) {
+    if (chat.busy) return;
+    const {answer, language, truncated, stopped, suggest} = turn;
+    chat.language = turn.language = code;
+    turn.answer = '';
+    await requestReply(chat, turn);
+    if (turn.answer) return;
+    // Keep the original reply when the new one fails or is stopped before any text.
+    Object.assign(turn, {answer, language, truncated, stopped, notice: turn.error || 'Reply stopped.', error: ''});
+    if (suggest) turn.suggest = suggest;
+    if (active === chat) render();
+  }
+
+  function syncComposer() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight + 1, 150) + 'px';
+    send.disabled = !active.busy && !active.draft.trim();
+    send.classList.toggle('stop', active.busy);
+    send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
+    const last = active.turns.at(-1);
+    if (active.busy) status.textContent = 'CsoulGPT is replying…';
+    else status.textContent = last?.error || last?.notice ||
+      (last?.stopped ? 'Reply stopped.' : last?.truncated ? 'Reply reached the token limit.' : '');
+  }
+
+  function render() {
+    renderSidebar();
+    renderThread();
+    syncComposer();
+    syncReplyLanguage();
+  }
+
+  function appendSegment(turn, segment) {
+    if (segment) turn.answer = turn.answer ? turn.answer + '\n' + segment : segment;
+  }
+
+  async function requestReply(chat, turn, {allowSuggestion = false} = {}) {
+    if (chat.busy) return;
+    chat.busy = true;
+    const controller = new AbortController();
+    chat.controller = controller;
+    delete turn.suggest;
+    delete turn.notice;
+    turn.stopped = false;
+    turn.truncated = false;
+    turn.error = '';
+    turn.stream = '';
+    render();
+    scroll.scrollTop = scroll.scrollHeight;
+
+    const history = chat.turns.slice(0, -1)
+      .filter(item => item.answer)
+      .flatMap(item => [
+        {role: 'user', content: item.prompt},
+        {role: 'assistant', content: item.answer},
+      ]);
+    try {
+      const body = buildRequestBody({prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language});
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {'Content-Type': 'application/json'},
+        body,
+      });
+      if (!response.ok || !response.body) throw new Error('Could not connect to CsoulGPT. Try again.');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finished = false;
+      try {
+        while (!finished) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {stream: true});
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+          for (const line of lines) {
+            const event = JSON.parse(line);
+            if (event.error) throw new Error(event.error);
+            if (event.done) {
+              const segment = turn.stream.trim();
+              if (!segment) throw new Error('The model returned no answer. Try again.');
+              appendSegment(turn, segment);
+              turn.truncated = Boolean(event.truncated);
+              const {suggest} = event;
+              if (allowSuggestion && chat.language === turn.language && typeof suggest === 'string' &&
+                  Object.hasOwn(LANGUAGES, suggest) && suggest !== turn.language) {
+                turn.suggest = suggest;
+              }
+              finished = true;
+              break;
+            }
+            turn.stream += event.text;
+          }
+          if (active === chat && !finished) renderThread();
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      if (!finished) throw new Error('The reply was interrupted. Try again.');
+    } catch (error) {
+      if (controller.signal.aborted) {
+        turn.stopped = true;
+        appendSegment(turn, turn.stream.trim());
+      } else {
+        turn.error = error.message === 'Failed to fetch' ? 'Could not connect to CsoulGPT. Try again.' : error.message;
       }
     } finally {
-      await reader.cancel().catch(() => {});
-    }
-    if (!finished) throw new Error('The reply was interrupted. Try again.');
-  } catch (error) {
-    if (controller.signal.aborted) {
-      turn.stopped = true;
-      appendSegment(turn, turn.stream.trim());
-    } else {
-      turn.error = error.message === 'Failed to fetch' ? 'Could not connect to CsoulGPT. Try again.' : error.message;
-    }
-  } finally {
-    turn.stream = '';
-    chat.controller = null;
-    chat.busy = false;
-    if (active === chat) {
-      render();
-      if (!languageControl.contains(document.activeElement)) input.focus();
+      turn.stream = '';
+      chat.controller = null;
+      chat.busy = false;
+      if (active === chat) {
+        render();
+        if (!languageControl.contains(document.activeElement)) input.focus();
+      }
     }
   }
-}
 
-input.addEventListener('input', () => {
-  active.draft = input.value;
-  syncComposer();
-});
+  input.addEventListener('input', () => {
+    active.draft = input.value;
+    syncComposer();
+  });
 
-input.addEventListener('keydown', event => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      if (!active.busy && !send.disabled) composer.requestSubmit();
+    }
+  });
+
+  composer.addEventListener('submit', event => {
     event.preventDefault();
-    if (!active.busy && !send.disabled) composer.requestSubmit();
-  }
-});
+    if (active.busy) {
+      active.controller.abort();
+      return;
+    }
+    const prompt = active.draft.trim();
+    if (!prompt) return;
+    if (!active.turns.length) chats.unshift(active);
+    const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language};
+    active.turns.push(turn);
+    active.draft = input.value = '';
+    requestReply(active, turn, {allowSuggestion: true});
+  });
 
-composer.addEventListener('submit', event => {
-  event.preventDefault();
-  if (active.busy) {
-    active.controller.abort();
-    return;
-  }
-  const prompt = active.draft.trim();
-  if (!prompt) return;
-  if (!active.turns.length) chats.unshift(active);
-  const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language};
-  active.turns.push(turn);
-  active.draft = input.value = '';
-  requestReply(active, turn, {allowSuggestion: true});
-});
-
-render();
+  render();
+}

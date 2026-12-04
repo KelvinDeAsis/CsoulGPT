@@ -5,6 +5,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import select
 import socket
 import sys
@@ -12,7 +13,7 @@ import webbrowser
 
 from local_chat import (
     APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated, chat_messages,
-    letter_count_reply, stream_reply, suggested_language,
+    shortcut_reply, stream_reply, suggested_language,
 )
 
 
@@ -21,7 +22,14 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/chat.css": ("chat.css", "text/css; charset=utf-8"),
     "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
+    "/markdown.js": ("markdown.js", "text/javascript; charset=utf-8"),
 }
+LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def without_lone_surrogates(text):
+    """Replace halves of surrogate pairs, which JSON allows but UTF-8 cannot encode, with U+FFFD."""
+    return LONE_SURROGATE.sub("\ufffd", text)
 
 
 class ChatHandler(BaseHTTPRequestHandler):
@@ -104,10 +112,13 @@ class ChatHandler(BaseHTTPRequestHandler):
                 or not isinstance(message["content"], str)
             ):
                 raise ValueError
-        prompt = prompt.strip()
+        prompt = without_lone_surrogates(prompt.strip())
+        history = [{**message, "content": without_lone_surrogates(message["content"])} for message in history]
+        if incomplete is not None:
+            incomplete = without_lone_surrogates(incomplete)
         previous = history[-1]["content"] if incomplete is None and history else None
         if previous is not None:
-            answer = letter_count_reply(prompt, previous, language)
+            answer = shortcut_reply(prompt, previous, language)
             if answer is not None:
                 return answer, None, None, None
         messages = chat_messages(

@@ -29,3 +29,11 @@ jobs:
 
       - name: Run unit tests
         run: python -B -m unittest discover -v
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Run browser tests
+        run: node --test web/markdown.test.js

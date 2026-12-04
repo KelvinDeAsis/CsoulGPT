@@ -27,7 +27,13 @@ Clone this repository and open PowerShell in the `CsoulGPT` folder.
 
 The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. Chats remain in the active browser tab and are cleared when it is refreshed or closed.
 
-If a reply hits the token limit after showing text, click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. If you see “The reply reached the token limit before producing text. Try again.”, click **Retry**. In the browser or terminal, ask “How many letters are in your last reply?” to count Unicode letters without calling Ollama. Spaces, digits, and punctuation are excluded. In the terminal, the count uses a pending cut-off reply when there is one.
+If a reply hits the token limit after showing text, click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. If you see “The reply reached the token limit before producing text. Try again.”, click **Retry**.
+
+Finished replies format Markdown headings, nested lists, list continuation lines, fenced code blocks (including language labels and fences inside list items), horizontal rules, quotes, bold, italics, and inline code. Tables, links, images, and HTML stay as text.
+
+“Say that again”, “repítelo”, and “再说一遍” return the previous reply word for word without calling Ollama. A request like “Say that again but shorter” goes to Ollama. To count Unicode letters in the last reply, ask “How many letters does it have?”, “How many letters does your last reply have?”, “¿Cuántas letras tiene tu última respuesta?”, “¿Cuántas letras hay en tu última respuesta?”, or “你上一条回复有多少个字母？”. Spaces, digits, and punctuation are excluded. A Chinese request about characters (多少个字) goes to Ollama.
+
+The browser sends only the newest complete exchanges that fit within 256 KiB of serialized request data. A prompt and partial reply may exceed that budget with no history. If the request without history exceeds 1,000,000 bytes, the browser shows “That message is too long. Shorten it and try again.” Chat titles use up to 46 whole characters in current browsers, keeping emoji together.
 
 While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server checks for a browser disconnect before each Ollama request, while waiting for Ollama’s first output and on every streamed line, including reasoning, and closes the Ollama connection when it detects Stop. In earlier December 4 reasoning tests with an abort at 2 s, Ollama’s request time fell from 12.34–12.52 s to 2.02–2.06 s, with the GPU idle within 0.6 s of the abort. A browser Stop click at 2.02 s ended the Ollama request in 2.01 s and showed “Reply stopped.” with Retry.
 
@@ -56,15 +62,33 @@ Both `chat` and `web` accept `--think auto|on|off`, which controls the model's t
 
 - `auto` (default) turns thinking on when Ollama lists `thinking` among the selected model's capabilities. Ollama reports thinking for LFM2.5-8B-A1B, and also for Qwen 3.5 when you select it with `--model`. Older Ollama versions without a capability list leave thinking off.
 - `on` always requests thinking. Ollama returns an error if the model does not support it.
-- `off` never requests thinking.
+- `off` sends `think: false`. LFM can still put reasoning in the reply. CsoulGPT hides opening `<think>` blocks in both the terminal and browser.
 
 `--check` prints whether thinking is on or off for the selected model. Only LFM is needed to run the chatbot. Qwen matters only if you select it or run the benchmark.
 
-The browser and terminal request an 8,192-token context and start with a 2,048-token reply limit, including LFM reasoning. The app streams only the answer text. If Ollama stops normally after sending only reasoning, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space.
+The browser and terminal request an 8,192-token context and start with a 2,048-token reply limit, including LFM reasoning. The app hides Ollama's separate reasoning field and strips stray closing tags at the start of a reply. If Ollama stops normally after sending only reasoning, including a hidden opening block, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space.
+
+Interactive terminal chat uses the same repeat and letter-count shortcuts as the browser. They use a pending cut-off reply when there is one. Try “Say that again” or “How many letters does your last reply have?”.
 
 A normal follow-up after a reply of at most 600 normalized characters also gets checked for repetition. The client lowercases both replies and collapses whitespace, then checks for equality or at least 90% similarity. It holds text while it checks and replaces a completed repeat with one retry that asks the model to answer the latest message directly. This shares the single retry with the two no-text cases. Continue skips the repeat check.
 
 Set `--max-tokens` to a value from 1 to 7,168 to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt`, either kind of token-limit failure exits with code 1.
+
+### Context and message length
+
+The app estimates tokens before sending a request and keeps the newest whole exchanges that fit after reserving space for the reply. It starts at 32 tokens per message and counts ordinary ASCII letter runs at about one token per three letters. A space before a run of at least three letters is free. Han, kana, and Hangul count as two tokens per character. Capital letters, long consonant clusters, and runs that look like Base64 or IDs can cost more. Other text is counted by UTF-8 bytes.
+
+The estimate was checked against Ollama's prompt token counts for 30 samples on `lfm2.5:8b` and `qwen3.5:4b`. None of those samples was undercounted with the new estimate.
+
+| Sample | Old estimate / actual | New estimate / actual |
+| --- | ---: | ---: |
+| README text | 2.24 | 1.87 |
+| Chinese | 4.88 | 3.42 |
+| Tagalog | 1.72 | 1.35 |
+| Base64 | 0.73 | 1.19 |
+| Random letters | 0.91 | 1.14 |
+
+The tested 12,000-character English paste and roughly 2,000-character Chinese paste now fit. The tested 29,000-character English paste still reports “That message is too long for the chat context.”
 
 ### Reply language
 
@@ -103,13 +127,29 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 180 Python unit tests. All passed on December 4, 2026.
+From the repository root, run the 230 Python unit tests and 16 Node tests. All passed on December 4, 2026.
 
 ```powershell
 python -B -m unittest discover -v
+node --test web/markdown.test.js
 ```
 
-GitHub Actions runs the same command on Windows and Ubuntu with Python 3.12. The tests do not need Ollama or a model.
+GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The tests do not need Ollama or a model.
+
+### Run the input battery
+
+Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 39 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests.
+
+```powershell
+python -B .\input_battery.py
+```
+
+- `--runs N` repeats each selected case N times. The default is one run.
+- `--think auto|on|off` sets the server's thinking mode. The default is `auto`.
+- `--cases id1,id2` selects cases by ID, such as `think-tag,say-again`. The default runs every case.
+- `--json PATH` saves per-turn text, events, timings, and failed checks.
+
+Each case run prints its ID, time, a short outcome, and `ok` or `FAIL` with check names. The summary counts passing case runs and lists failures by check. A case can fail more than one check. An expected rejection can pass. Read the summary even if the process exits successfully.
 
 ### Capture a live evaluation transcript
 
@@ -237,7 +277,7 @@ The December 3 evaluation used the same model with thinking on, temperature 0, a
 
 The unit tests check application behavior. The live evaluation summary counts completed model replies. The rubric measures reply quality.
 
-The December 4 branch run completed the same 24 cases with 0 generation failures and passed all 18 automated checks across 13 checked cases. All 33 replies matched `main` word for word, so the 68/72 rubric score still applies.
+An earlier December 4 run completed the same 24 cases with 0 generation failures and passed all 18 automated checks across 13 checked cases. All 33 replies matched `main` word for word, so the 68/72 rubric score still applies to that run.
 
 ### Language gate (December 3, 2026)
 
@@ -284,6 +324,12 @@ A Chinese-language reminder yielded 12–16 wrong-language replies out of 20 in 
 - Portuguese remains a candidate for a retest.
 - While Ollama loads the model or reads a long prompt, it sends no data, including headers. The browser path polls the Ollama socket with `select()` every 0.25 s (`CANCEL_POLL`) and checks for a browser disconnect after each quiet poll, within the 120 s wait (`CHAT_TIMEOUT`). Terminal chat skips polling. Over HTTPS, a TLS record without reply data, such as a TLS 1.3 session ticket, usually ends the first-output wait at once, so Stop may still wait for the first Ollama line.
 - A repeat retry adds one generation of delay and can still return the same reply.
+- The terminal reads one line at a time. A multi-line stack trace or log sends each line as its own message. Use the browser for multi-line pastes.
+- Markdown tables and links show as plain text in the browser.
+- A pasted `SYSTEM:` line switched an English-mode reply to Spanish in 3 of 4 battery runs.
+- The model skipped the requested nested list in 2 of 4 battery runs.
+- With thinking off, LFM still takes time to generate the reasoning that the app hides.
+- With thinking on, if a user or assistant message sent to Ollama mentions `<think>` or `</think>`, the app holds the reply to remove any reasoning tail. The answer appears all at once. A `</think>` line in such an answer that is outside a code block is treated as the end of reasoning, so text above it is hidden. If that reply reaches the token limit before any such line, it counts as reasoning without an answer.
 
 ### Stop while loading and language switching (December 4, 2026)
 
@@ -291,6 +337,29 @@ The December 4, 2026 browser tests used lfm2.5:8b on Windows with an RTX 4060 Ti
 
 - **Cold model.** The model was unloaded before each run (`keep_alive` set to 0). When the browser disconnected at 0.5 s, the Ollama request stayed open for 2.66–2.69 s after Stop before PR #11 (3 runs) and the model finished loading. With PR #11, it closed in 0.02–0.26 s and Ollama cancelled the load. At a 2.0 s disconnect, the request stayed open for 1.14–1.18 s before PR #11 and 0.03–0.09 s with it (2 runs each). Earlier that day, a fully cold load sent no bytes for 20.8 s.
 - **Reply language.** A 500-word lighthouse essay was stopped after about 500 characters. Before PR #11, picking Chinese or Spanish left Continue in place and the reply finished in English (4,143 characters with no Chinese and 5,162 with no Spanish). With PR #11, the button changed to “Reply in Chinese” or “Reply in Spanish.” Switching back showed Continue. The restart request sent `partial: null` and the new language. The new reply was entirely in Chinese in 1 of 1 runs (804 Chinese characters) and entirely in Spanish in 2 of 2 runs (3,038 and 3,286 characters), with no English. Stopping a restart before any text brought back the original partial reply with “Reply stopped.” and the “Reply in Chinese” button. A reply stopped before any text and retried after picking Spanish came back in Spanish (3,043 characters).
+
+### Input and output bug hunt (December 4, 2026)
+
+The 39-case battery ran on Windows with an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b`.
+
+| Mode | Main before | PR #12 after |
+| --- | ---: | ---: |
+| Thinking on (default) | 29 of 39 passed | 110 of 117 passed |
+| Thinking off | 4 of 39 passed (40 leaked-tag flags) | 37 of 39 passed (0 leaked-tag flags) |
+
+PR #12 fixed eight issues found in the app and a sidebar title bug. The eight were leaked reasoning with thinking off, a reasoning tail with thinking on in chats that quote the tags, the repeat check blocking a requested repeat, missed letter-count wordings, the length estimate, rejection of a broken emoji, incomplete Markdown rendering, and chat history that could exceed the 1 MiB server limit. The sidebar bug split emoji in titles.
+
+The hunt recorded four model limits. The injected `SYSTEM:` line switched the reply to Spanish in 3 of 4 runs, and the requested nested list was skipped in 2 of 4 runs. Before the new shortcuts, the model miscounted letters in 5 of 5 tries. It also gave a wrong explanation of the tags in every thinking-on run of that question. A 1,200-word story reached the 2,048-token reply limit in 4 of 4 runs as expected. Continue can finish it.
+
+The 24-case evaluation was re-run with thinking on, temperature 0, and a 512-token cap.
+
+| Language | Generation failures | Checks passed | Off-language replies |
+| --- | ---: | ---: | ---: |
+| English (33 replies) | 0 | 18 of 18 automated | — |
+| Spanish | 2 | 7 of 7 structural | 0 of 31 |
+| Simplified Chinese | 0 | 6 of 7 structural | 0 of 33 |
+
+English matched the December 3 counts. Spanish hit the cap on case 10 (tea) and case 13 (instrument), the same cases as on December 3. Chinese case 22 again missed the check for asking for the error message with a question mark.
 
 ## Benchmark local generation
 
