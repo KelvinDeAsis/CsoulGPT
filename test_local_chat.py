@@ -1,11 +1,15 @@
+import base64
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import hashlib
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import io
 import json
 import os
+import random
 import socket
 import ssl
+import string
 import threading
 import time
 from types import SimpleNamespace
@@ -20,6 +24,7 @@ from local_chat import (
 from local_chat import APPROVED_LANGUAGES, LANGUAGES, NATIVE_REMINDERS, language_reminder, system_prompt
 from local_chat import detect_language, has_tagalog_words, letter_count_reply, needs_reminder, suggested_language
 from local_chat import CAP_NO_TEXT, REASONING_ONLY, REPEAT, REPEAT_CHECK_LIMIT, normalize, repeat_kind
+from local_chat import ThinkFilter, asks_to_repeat, shortcut_reply
 
 
 def arguments(prompt=None):
@@ -217,7 +222,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
 
     def test_context_retains_complete_recent_exchanges(self):
         old_exchange = [
-            {"role": "user", "content": "x" * 7000},
+            {"role": "user", "content": "x" * 9000},
             {"role": "assistant", "content": "y" * 1000},
         ]
         recent_exchange = [
@@ -228,7 +233,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
         self.assertEqual(messages[0]["role"], "system")
         self.assertEqual(conversation(messages)[:-1], recent_exchange)
         with self.assertRaisesRegex(ChatError, "too long"):
-            chat_messages([], "x" * CONTEXT_LENGTH, 256, model=DEFAULT_MODEL)
+            chat_messages([], "x" * (2 * CONTEXT_LENGTH), 256, model=DEFAULT_MODEL)
 
     def test_context_keeps_english_history_longer_than_old_byte_budget(self):
         history = [
@@ -306,7 +311,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
         ]
         system = chat_messages([], "Hi", 512, model=DEFAULT_MODEL)[0]
         room = CONTEXT_LENGTH - 512 - CONTEXT_RESERVE - message_cost(system)
-        prompt = "x" * (room - message_cost({"role": "user", "content": ""}))
+        prompt = "1" * (room - message_cost({"role": "user", "content": ""}))  # one estimated token per digit
         messages = chat_messages(history, prompt, 512, model=DEFAULT_MODEL)
         self.assertEqual(messages, [system, {"role": "user", "content": prompt}])
 
@@ -467,7 +472,7 @@ class ReplyLimitTests(IsolatedEnvironmentTests):
     def test_no_retry_without_room_to_grow(self):
         system = {"role": "system", "content": "Be brief."}
         for name, args, prompt in [
-            ("huge prompt", auto_arguments(), "x" * 6000),
+            ("huge prompt", auto_arguments(), "x" * 8000),
             ("already at ceiling", auto_arguments(max_tokens=MAX_REPLY_TOKENS), "Hi"),
         ]:
             messages = [system, {"role": "user", "content": prompt}]
@@ -1085,8 +1090,23 @@ class LetterCountTests(IsolatedEnvironmentTests):
             with self.subTest(prompt=prompt):
                 self.assertEqual(letter_count_reply(prompt, "abc", "en"), "3 letters.")
 
+    def test_other_whole_wordings(self):
+        for prompt in [
+            "How many letters does it have?", "how many letters does your last reply have",
+            "How many letters does the previous answer have?!", "¿Cuántas letras tiene tu última respuesta?",
+            "cuantas letras tiene tu ultima respuesta", "¿Cuántas letras hay en tu última respuesta?",
+            "你上一条回复有多少个字母？", "上一条回答里有几个字母", "你的上一个回复中一共有多少个字母？",
+        ]:
+            for language, expected in [("en", "2 letters."), ("es", "2 letras."), ("zh", "共 2 个字母或汉字。")]:
+                with self.subTest(prompt=prompt, language=language):
+                    self.assertEqual(letter_count_reply(prompt, "A中1!", language), expected)
+            self.assertIsNone(letter_count_reply(prompt, None))
+
     def test_other_requests_are_left_to_the_model(self):
         for prompt in [
+            "How many letters are in 'strawberry'?", "how many letters does the alphabet have",
+            "how many letters does your name have", "¿Cuántas letras tiene la palabra casa?",
+            "¿Cuántas letras tiene tu nombre?", "你上一条回复有多少个字？", "中国有多少个字母？", "字母有多少个",
             "how many letters in the word banana?", "count the letters in banana", "how many lettersin it",
             "how many letters are in my last reply", "how many letters in your first answer",
             "count letters, then stop", "please count the letters", "how many words?", "how many letters\nin it",
@@ -1428,6 +1448,356 @@ class RepeatRetryTests(IsolatedEnvironmentTests):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(chat(arguments()), 0)
         self.assertEqual(seen, [None, "First", None, "Part\nDone"])
+
+
+def filtered(chunks):
+    """Run chunks through a ThinkFilter and return the visible text and whether a block opened."""
+    tagged = ThinkFilter()
+    visible = "".join([tagged.feed(chunk) for chunk in chunks]) + tagged.finish()
+    return visible, tagged.reasoned
+
+
+class ThinkFilterTests(unittest.TestCase):
+    def test_every_split_of_both_tags(self):
+        text = "<think>\nThe user </b> says <hi>.\n</think>\n\n  Hello <there>."
+        for first in range(len(text) + 1):
+            for second in range(first, len(text) + 1):
+                chunks = [text[:first], text[first:second], text[second:]]
+                self.assertEqual(filtered(chunks), ("Hello <there>.", True), chunks)
+        self.assertEqual(filtered(list(text)), ("Hello <there>.", True))
+
+    def test_answer_in_the_same_chunk_as_the_closing_tag(self):
+        tagged = ThinkFilter()
+        self.assertEqual(tagged.feed("<think>"), "")
+        self.assertEqual(tagged.feed("hmm</think>\n\nYes."), "Yes.")
+        self.assertEqual(tagged.feed("\n  More"), "\n  More")
+
+    def test_space_before_the_opening_tag(self):
+        self.assertEqual(filtered(["\n ", " <th", "ink>x</think>", "\n", "Hi"]), ("Hi", True))
+
+    def test_a_later_tag_is_part_of_the_answer(self):
+        for chunks in (["A <think> tag ", "marks </think> reasoning."], ["<think>a</think>b ", "<think>c</think>"]):
+            with self.subTest(chunks=chunks):
+                expected = "".join(chunks).removeprefix("<think>a</think>")
+                self.assertEqual(filtered(chunks)[0], expected)
+
+    def test_a_false_opener_is_released_unchanged(self):
+        for chunks in (["  <thread>"], ["<thi", "s"], ["  ", "<", "thinking>x"], ["<think", " >"], ["\n\nHello"]):
+            with self.subTest(chunks=chunks):
+                self.assertEqual(filtered(chunks), ("".join(chunks), False))
+
+    def test_a_possible_opener_at_the_end_is_released_by_finish(self):
+        tagged = ThinkFilter()
+        self.assertEqual(tagged.feed(" <thi"), "")
+        self.assertEqual(tagged.finish(), " <thi")
+        self.assertEqual(tagged.finish(), "")
+
+    def test_an_empty_block_before_the_real_one(self):
+        chunks = ["<think>", "\n", "</think>", "\n", "<think>", "\nreasoning\n", "</think>", "\n", "Answer."]
+        self.assertEqual(filtered(chunks), ("Answer.", True))
+        self.assertEqual(filtered(["<think></think>  <think>a</think>B"]), ("B", True))
+
+    def test_a_stray_closing_tag_that_opens_the_content_is_dropped(self):
+        self.assertEqual(filtered(["</think>", "\n", "A <think> tag."]), ("A <think> tag.", False))
+        self.assertEqual(filtered(["\n</thi", "nk>\n\nHi"]), ("Hi", False))
+        self.assertEqual(filtered(["Hi </think>"]), ("Hi </think>", False))
+
+    def test_whitespace_held_after_a_block_is_not_shown_by_finish(self):
+        tagged = ThinkFilter()
+        self.assertEqual(tagged.feed("<think>a</think>\n\n"), "")
+        self.assertEqual(tagged.finish(), "")
+
+    def test_an_unclosed_block_stays_hidden_and_keeps_little_text(self):
+        tagged = ThinkFilter()
+        self.assertEqual(tagged.feed("<think>" + "x" * 1000 + "</thi"), "")
+        self.assertEqual(tagged._held, "</thi")
+        self.assertEqual(tagged.finish(), "")
+        self.assertTrue(tagged.reasoned)
+
+
+def tagged_stream(*chunks, reason="stop"):
+    return chat_stream("<think>", "\n", "secret reasoning", *chunks, reason=reason)
+
+
+class ThinkTagReplyTests(IsolatedEnvironmentTests):
+    collect = RepeatRetryTests.collect
+    post_events = BrowserServerTests.post_events
+
+    def test_the_block_never_reaches_the_reply(self):
+        chunks, truncated, sent, _ = self.collect([tagged_stream("</think>", "\n", "Hello", " there")], previous=None)
+        self.assertEqual((chunks, truncated, len(sent)), (["Hello", " there"], False, 1))
+
+    def test_content_on_the_done_event(self):
+        for content, expected in [("<think>a</think>\nDone.", "Done."), ("<thi", "<thi")]:
+            body = json.dumps({"message": {"content": content}, "done": True, "done_reason": "stop"}).encode() + b"\n"
+            with self.subTest(content=content):
+                self.assertEqual(self.collect([body], previous=None)[0], [expected])
+
+    def test_only_reasoning_then_stop_is_retried(self):
+        for name, first in [("unclosed", tagged_stream()), ("closed", tagged_stream("</think>", "\n"))]:
+            with self.subTest(name=name):
+                chunks, truncated, sent, reasons = self.collect([first, chat_stream("Ok")], previous=None)
+                self.assertEqual((chunks, truncated, len(sent), reasons), (["Ok"], False, 2, [REASONING_ONLY]))
+                self.assertNotIn("secret reasoning", json.dumps(sent))
+
+    def test_a_retry_that_only_reasons_again_shows_nothing(self):
+        chunks, truncated, sent, _ = self.collect([tagged_stream(), tagged_stream()], previous=None)
+        self.assertEqual((chunks, truncated, len(sent)), ([], False, 2))
+        history = {"prompt": "Hi", "history": []}
+        with ollama_replies(tagged_stream(), tagged_stream()):
+            self.assertEqual(self.post_events(history), [{"error": "The model returned no answer. Try again."}])
+
+    def test_an_unclosed_block_at_the_limit(self):
+        chunks, truncated, sent, reasons = self.collect(
+            [tagged_stream(reason="length"), chat_stream("Ok")], previous=None,
+        )
+        self.assertEqual((chunks, truncated, reasons), (["Ok"], False, [CAP_NO_TEXT]))
+        self.assertGreater(sent[1]["options"]["num_predict"], sent[0]["options"]["num_predict"])
+        explicit = SimpleNamespace(**{**vars(auto_arguments()), "auto_max_tokens": False})
+        chunks, truncated, sent, reasons = self.collect([tagged_stream(reason="length")], previous=None, args=explicit)
+        self.assertEqual((chunks, truncated, len(sent), reasons), ([], True, 1, []))
+
+    def test_the_limit_after_visible_text_keeps_the_partial_reply(self):
+        chunks, truncated, sent, _ = self.collect([tagged_stream("</think>Part", reason="length")], previous=None)
+        self.assertEqual((chunks, truncated, len(sent)), (["Part"], True, 1))
+
+    def test_cancelling_during_an_unclosed_block(self):
+        with ollama_replies(tagged_stream()) as (_, (connection,)):
+            with self.assertRaises(ReplyCancelled):
+                list(stream_reply(
+                    arguments(), chat_messages([], "Hi", 256, model=DEFAULT_MODEL),
+                    cancelled=Mock(side_effect=[False, False, False, True]),
+                ))
+            connection.close.assert_called_once_with()
+
+    def test_a_filtered_exact_repeat_is_retried(self):
+        chunks, _, sent, reasons = self.collect([tagged_stream("</think>\n", PREVIOUS), chat_stream("New.")])
+        self.assertEqual((chunks, len(sent), reasons), (["New."], 2, [REPEAT]))
+
+
+class QuotedTagTests(IsolatedEnvironmentTests):
+    """With thinking on, a question about the tags made Ollama send reasoning after a quoted tag as content."""
+    collect = RepeatRetryTests.collect
+    QUESTION = "What does a <think> tag mean?"
+    LEAKED = ['? They typed "</think>".', "\n\nThus final.\n</think>\n", "It marks reasoning. ", "A “</think>” closes it."]
+
+    def leaked(self):
+        return chat_stream(*self.LEAKED, thinking="The user asks about <think>")
+
+    def messages(self, prompt):
+        return chat_messages([], prompt, DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+
+    def test_held_reply_drops_text_up_to_the_last_closing_tag_on_its_own_line(self):
+        tagged = ThinkFilter(hold=True)
+        text = "".join(self.LEAKED)
+        self.assertEqual(tagged.feed(text[:9]) + tagged.feed(text[9:]), "")
+        self.assertEqual(tagged.finish(), "It marks reasoning. A “</think>” closes it.")
+        self.assertTrue(tagged.reasoned)
+
+    def test_held_reply_without_a_closing_line(self):
+        for text, expected in [("A </think> tag ends reasoning.", "A </think> tag ends reasoning."),
+                               ("</think>\nA tag.", "A tag."), ("<think>x\n</think>\nHi", "Hi")]:
+            with self.subTest(text=text):
+                tagged = ThinkFilter(hold=True)
+                self.assertEqual(tagged.feed(text), "")
+                self.assertEqual(tagged.finish(), expected)
+
+    def test_a_closing_tag_inside_a_code_block_is_part_of_the_answer(self):
+        text = "Here is one:\n```xml\n<think>\n</think>\n```\nDone."
+        tagged = ThinkFilter(hold=True)
+        tagged.feed(text)
+        self.assertEqual(tagged.finish(), text)
+        self.assertFalse(tagged.reasoned)
+        tagged = ThinkFilter(hold=True)
+        tagged.feed("Use:\n```\n</think>\n```\nThus.\n</think>\nAnswer.")
+        self.assertEqual(tagged.finish(), "Answer.")
+
+    def test_a_held_reply_cut_off_before_a_closing_tag_is_hidden(self):
+        tagged = ThinkFilter(hold=True)
+        tagged.feed("Private reasoning that has not closed")
+        self.assertEqual(tagged.finish(cut_off=True), "")
+        self.assertTrue(tagged.reasoned)
+        tagged = ThinkFilter(hold=True)
+        tagged.feed("Reasoning\n</think>\nPart of the answer")
+        self.assertEqual(tagged.finish(cut_off=True), "Part of the answer")
+
+    def test_a_cut_off_held_reply_without_a_closing_tag_is_retried(self):
+        first = chat_stream("Private ", "reasoning", thinking="The user asks about <think>", reason="length")
+        chunks, truncated, sent, reasons = self.collect(
+            [first, chat_stream("Ok")], previous=None, messages=self.messages(self.QUESTION),
+        )
+        self.assertEqual((chunks, truncated, len(sent), reasons), (["Ok"], False, 2, [CAP_NO_TEXT]))
+        explicit = SimpleNamespace(**{**vars(auto_arguments()), "auto_max_tokens": False})
+        first = chat_stream("Private reasoning", thinking="The user asks about <think>", reason="length")
+        chunks, truncated, sent, _ = self.collect([first], previous=None, messages=self.messages(self.QUESTION), args=explicit)
+        self.assertEqual((chunks, truncated, len(sent)), ([], True, 1))
+
+    def test_a_held_reply_that_finishes_after_its_closing_tag_can_still_be_cut_off(self):
+        body = chat_stream("Thus.\n</think>\n", "Part", thinking="The user asks about <think>", reason="length")
+        chunks, truncated, sent, _ = self.collect([body], previous=None, messages=self.messages(self.QUESTION))
+        self.assertEqual((chunks, truncated, len(sent)), (["Part"], True, 1))
+
+    def test_a_question_about_the_tags_is_held_and_cleaned_with_thinking_on(self):
+        chunks, truncated, sent, _ = self.collect([self.leaked()], previous=None, messages=self.messages(self.QUESTION))
+        self.assertEqual(("".join(chunks), truncated, len(sent)), ("It marks reasoning. A “</think>” closes it.", False, 1))
+
+    def test_other_replies_still_stream(self):
+        chunks, *_ = self.collect([chat_stream("Hel", "lo")], previous=None, messages=self.messages("Hi"))
+        self.assertEqual(chunks, ["Hel", "lo"])
+        args = SimpleNamespace(**{**vars(auto_arguments()), "think": False})
+        chunks, *_ = self.collect([chat_stream("A ", "</think> tag")], previous=None,
+                                  messages=self.messages(self.QUESTION), args=args)
+        self.assertEqual(chunks, ["A ", "</think> tag"])
+
+
+class RepeatRequestTests(IsolatedEnvironmentTests):
+    post_events = BrowserServerTests.post_events
+
+    def test_requests_to_repeat(self):
+        for prompt in [
+            "Say that again exactly, word for word.", "say that again", "Say it again, please!", "Can you repeat that?",
+            "Repeat it.", "repeat your answer", "Repeat your last reply verbatim.", "Could you repeat the previous response?",
+            "Please repeat yourself", "One more time?", "Say that one more time.", "Tell me that joke again",
+            "Word for word, please", "Repeat what you just said.", "Repite", "Repítelo.", "repitelo por favor",
+            "¿Puedes repetirlo?", "Dilo otra vez", "dilo de nuevo", "Repítelo tal cual.", "Repite tu última respuesta",
+            "再说一遍", "请再说一次。", "你能再说一遍吗？", "重复一下", "重复你刚才的回答", "请重复一遍你刚才的回答。",
+        ]:
+            with self.subTest(prompt=prompt):
+                self.assertTrue(asks_to_repeat(prompt))
+
+    def test_other_requests(self):
+        for prompt in [
+            "try again with fewer words", "Don't repeat yourself.", "repeat the question", "Can you say something else?",
+            "again?", "Say that again but shorter", "repeat after me: hello", "Tell me one more joke",
+            "Why do you repeat yourself?", "say hi", "say it", "try one more time with a rhyme", "no repitas",
+            "repite la pregunta", "dilo de otra forma", "不要重复", "重复一下问题", "换个说法再说一遍", "",
+        ]:
+            with self.subTest(prompt=prompt):
+                self.assertFalse(asks_to_repeat(prompt))
+
+    def test_shortcut_reply_returns_the_previous_reply_verbatim(self):
+        previous = "Line one,\n  line *two*!"
+        self.assertEqual(shortcut_reply("Say that again, word for word.", previous), previous)
+        self.assertEqual(shortcut_reply("再说一遍", previous, "zh"), previous)
+        self.assertIsNone(shortcut_reply("Say that again.", None))
+        self.assertIsNone(shortcut_reply("Say that again.", ""))
+        self.assertIsNone(shortcut_reply("Tell me another one.", previous))
+        self.assertEqual(shortcut_reply("How many letters are in your last reply?", previous), "14 letters.")
+
+    def test_browser_repeats_without_ollama(self):
+        history = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": PREVIOUS}]
+        with ollama_replies() as (http, _):
+            events = self.post_events({"prompt": "Say that again.", "history": history})
+        self.assertEqual((events, http.call_count), ([{"text": PREVIOUS}, {"done": True}], 0))
+
+    def test_browser_first_message_or_continue_goes_to_the_model(self):
+        history = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": PREVIOUS}]
+        for request in ({"prompt": "Say that again.", "history": []},
+                        {"prompt": "Say that again.", "history": history, "partial": "Cut"}):
+            with self.subTest(request=request), ollama_replies(chat_stream("Model.")) as (http, _):
+                self.assertEqual(self.post_events(request), [{"text": "Model."}, {"done": True}])
+                self.assertEqual(http.call_count, 1)
+
+    def test_interactive_chat_repeats_without_ollama_and_saves_the_exchange(self):
+        output = io.StringIO()
+        prompts = ["Hello", "Say that again", "/exit"]
+        with ollama_replies(chat_stream(PREVIOUS)) as (http, _), patch("builtins.input", side_effect=prompts):
+            with redirect_stdout(output):
+                self.assertEqual(chat(arguments()), 0)
+            self.assertEqual(http.call_count, 1)
+        self.assertEqual(output.getvalue().count(PREVIOUS), 2)
+
+
+def calibration_samples():
+    """Rebuild calibration texts, each with its measured token count.
+
+    A count is Ollama's prompt_eval_count for the text as one message, less that for "a",
+    taking the larger of lfm2.5:8b and qwen3.5:4b. The random texts repeat the seeded
+    draws of the measuring run, so their order matters.
+    """
+    draw = random.Random(3)
+    words = ("the quick brown fox jumps over lazy dog while people talk about weather coffee music friends "
+             "yesterday unbelievable internationalization").split()
+    english = " ".join(draw.choice(words) for _ in range(600))
+    letters = " ".join(
+        "".join(draw.choice(string.ascii_lowercase) for _ in range(draw.randint(3, 12))) for _ in range(300)
+    )
+    for _ in range(600):
+        draw.randint(0x4E00, 0x9FFF)  # a rare Han sample, not repeated here
+    emoji = "".join(draw.choice("🎉😭👍🔥❤️🙂🤔🍕🚀✨") for _ in range(400))
+    digits = " ".join(str(draw.randint(0, 10**9)) for _ in range(200))
+    for _ in range(1500):
+        draw.choice("!@#$%^&*()_+-=[]{};:'\",.<>/?\\|`~")  # a punctuation sample
+    encoded = base64.b64encode(bytes(draw.getrandbits(8) for _ in range(1500))).decode()
+    hashes = " ".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(40))
+    return {
+        "english": (english, 680),
+        "random letters": (letters, 1258),
+        "emoji": (emoji, 859),
+        "digits": (digits, 1974),
+        "base64": (encoded, 1485),
+        "hex": (hashes, 2287),
+        "chinese": ("我今天去了公园，天气很好，我们一起吃了午饭，然后聊了很多关于工作和生活的事情。" * 15, 360),
+        "japanese": ("今日はとても良い天気ですね。私は友達と一緒に公園へ行って、お弁当を食べました。" * 12, 227),
+        "spanish": ("¿Qué tal estás? Mañana iré a la montaña con mis amigos y comeremos paella, también café. " * 15, 389),
+        "tagalog": ("Kumusta ka na? Ang saya ko ngayon kasi nakapagtapos na ako ng trabaho at pupunta kami sa dagat bukas. " * 15, 480),
+        "slang": ("wat r u doin 2nite lol idk tbh ngl its lowkey boring af fr fr smh " * 25, 626),
+        "capitals": ("WHY IS THIS NOT WORKING I HAVE TRIED EVERYTHING AND NOTHING HELPS PLEASE HELP ME NOW " * 20, 660),
+    }
+
+
+class TokenEstimateTests(IsolatedEnvironmentTests):
+    NATURAL = ("english", "chinese", "japanese", "spanish", "tagalog", "slang", "capitals")
+
+    def test_estimate_is_never_below_real_counts(self):
+        # The 32 for the chat template is left out: the measured counts do not include it.
+        for name, (text, real) in calibration_samples().items():
+            with self.subTest(name=name):
+                margin = 1.15 if name in self.NATURAL else 1.0
+                self.assertGreaterEqual(message_cost({"content": text}) - 32, margin * real)
+
+    def test_pieces_are_costed_by_kind(self):
+        for text, cost in [
+            ("the cat", 2), ("the  cat", 3), ("the ox", 3), ("a ", 2), ("\nthe", 2), ("aGVsbG", 5), ("Hello", 2), ("HELLO", 4),
+            ("qwrt", 4), ("xkcdab", 4), ("a" * 25, 20), ("a" * 24, 8), ("我们", 4), ("かな", 4), ("한글", 4), ("。", 3),
+            ("é", 2), ("🙂", 4), ("42", 2),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(message_cost({"content": text}), 32 + cost)
+
+    def test_long_pastes_fit_and_history_is_still_trimmed(self):
+        english = "The weather was lovely today, so we walked to the park and had lunch together. " * 160
+        chinese = "我今天去了公园，天气很好，我们一起吃了午饭，然后聊了很多关于工作和生活的事情。" * 52
+        history = [{"role": "user", "content": "Tell me more. " * 600}, {"role": "assistant", "content": "Sure."},
+                   {"role": "user", "content": "I play guitar."}, {"role": "assistant", "content": "Fun."}]
+        for prompt, language in [(english[:12000], "en"), (chinese[:2000], "zh")]:
+            with self.subTest(language=language):
+                self.assertIn(len(prompt), (12000, 2000))
+                messages = chat_messages(history, prompt, DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL, language=language)
+                self.assertEqual(conversation(messages), [*history[2:], {"role": "user", "content": prompt}])
+
+
+class LoneSurrogateTests(IsolatedEnvironmentTests):
+    post_events = BrowserServerTests.post_events
+
+    def sent(self, payload):
+        with ollama_replies(chat_stream("Ok")) as (_, (connection,)):
+            self.assertEqual(self.post_events(payload)[-1], {"done": True})
+        return [message["content"] for message in conversation(sent_body(connection)["messages"])]
+
+    def test_each_field_is_cleaned(self):
+        history = [{"role": "user", "content": "a\udc00"}, {"role": "assistant", "content": "\ud83db"}]
+        self.assertEqual(
+            self.sent({"prompt": "hi \ud83d", "history": history, "partial": "part \udfff"})[:4],
+            ["a\ufffd", "\ufffdb", "hi \ufffd", "part \ufffd"],
+        )
+
+    def test_a_lone_surrogate_alone_is_still_a_prompt(self):
+        self.assertEqual(self.sent({"prompt": "\ud83d", "history": []}), ["\ufffd"])
+
+    def test_a_valid_pair_is_kept(self):
+        # json.dumps sends the emoji as a surrogate pair of escapes.
+        self.assertEqual(self.sent({"prompt": "hi \U0001f600", "history": []}), ["hi \U0001f600"])
 
 
 class ClientGoneTests(unittest.TestCase):

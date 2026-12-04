@@ -5,6 +5,7 @@ from difflib import SequenceMatcher
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import ipaddress
 import json
+import math
 from pathlib import Path
 import os
 import re
@@ -35,6 +36,9 @@ REPEAT = "repeat"
 REPEAT_RATIO = 0.90
 # Replies after a longer previous reply are not checked, which bounds how long text is held back.
 REPEAT_CHECK_LIMIT = 600
+# Tags some models put around reasoning that they write into the reply content.
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
 VISIBLE_ANSWER_RULE = " Always put a visible answer after reasoning."
 NO_REPEAT_RULE = " Answer the latest message directly. Do not repeat your previous reply."
 # Friendly names for models the prompt mentions; other models appear by their Ollama tag.
@@ -150,26 +154,180 @@ _LETTER_COUNT = re.compile(
     r"(?:count (?:the )?(?:total |number of )?letters|how many letters(?: are(?: there)?)?)\b(.*?)[.!?]*",
     re.IGNORECASE | re.ASCII,
 )
-_PREVIOUS_REPLY = re.compile(
-    r"in (?:it|the whole thing|(?:your|the) (?:last |previous )?(?:answer|reply|response|essay))",
-    re.IGNORECASE | re.ASCII,
+_REPLY_NAME = r"(?:your|the) (?:last |previous )?(?:answer|reply|response|essay)"
+_PREVIOUS_REPLY = re.compile(rf"in (?:it|the whole thing|{_REPLY_NAME})", re.IGNORECASE | re.ASCII)
+# Other whole wordings of the same question; each one names the previous reply.
+_OTHER_LETTER_COUNTS = (
+    re.compile(rf"how many letters does (?:it|{_REPLY_NAME}) have[.!?]*", re.IGNORECASE | re.ASCII),
+    re.compile(r"¿?\s*cu[aá]ntas letras (?:tiene|hay en) (?:tu|la) [uú]ltima respuesta\s*[.!?]*", re.IGNORECASE),
+    # 字母 only: 多少个字 asks about characters, which is left to the model.
+    re.compile(r"(?:你的?)?(?:上一?条|上一个)(?:回复|回答)(?:里面?|中)?(?:一共|总共)?有(?:多少|几)个字母[？?。！!]*"),
 )
 
 
 def letter_count_reply(prompt, previous, language="en"):
     """Answer a request to count the letters of the previous reply, or return None for anything else."""
-    request = _LETTER_COUNT.fullmatch(prompt.strip())
-    if not request or not previous:
+    prompt = prompt.strip()
+    if not previous:
         return None
-    target = request[1].strip()
-    if target and not _PREVIOUS_REPLY.fullmatch(target):
-        return None
+    if not any(wording.fullmatch(prompt) for wording in _OTHER_LETTER_COUNTS):
+        request = _LETTER_COUNT.fullmatch(prompt)
+        if not request:
+            return None
+        target = request[1].strip()
+        if target and not _PREVIOUS_REPLY.fullmatch(target):
+            return None
     count = sum(character.isalpha() for character in previous)
     if language == "zh":
         return f"共 {count} 个字母或汉字。"
     if language == "es":
         return f"{count} {'letra' if count == 1 else 'letras'}."
     return f"{count} {'letter' if count == 1 else 'letters'}."
+
+
+# Requests to repeat the previous reply, matched against the whole message so that a request
+# with anything more to it ("say that again but shorter") keeps the repeat check. A bare
+# "again?" is left out: after a joke it as often asks for another one.
+_ENGLISH_REPLY = (
+    r"(?:that|it|this|what you (?:just )?said"
+    r"|(?:your|the|that) (?:(?:last|previous) )?(?:answer|reply|response|message|joke|sentence))"
+)
+_REPEAT_REQUESTS = (
+    re.compile(
+        r"(?:(?:ok|okay|please|pls|hey|now|sorry|(?:can|could|would|will) you) )*"
+        rf"(?:repeat (?:yourself|{_ENGLISH_REPLY})"
+        rf"|(?:say|tell me) {_ENGLISH_REPLY} (?:exactly )?(?:again|one more time|once more|word for word|verbatim)"
+        r"|one more time|once more|word for word|verbatim)"
+        r"(?: (?:again|exactly|word for word|verbatim|please|pls|for me|to me|back to me|one more time|once more"
+        r"|thanks|thank you))*"
+    ),
+    re.compile(
+        r"(?:(?:por favor|oye|vale|ok|perdón|perdon|me|puedes|podr[ií]as) )*"
+        r"(?:(?:rep[ií]te|repetir)(?:me)?(?:lo)?"
+        r"(?: (?:eso|esto|lo que (?:dijiste|has dicho|acabas de decir)|(?:tu|la) (?:(?:[uú]ltima) )?respuesta(?: anterior)?))?"
+        r"|(?:d[ií](?:melo|lo|me eso| eso)|dec[ií]r(?:melo|lo)) (?:otra vez|de nuevo|tal cual))"
+        r"(?: (?:otra vez|de nuevo|tal cual|exactamente|palabra por palabra|una vez más|por favor|gracias))*"
+    ),
+    re.compile(
+        r"(?:请|麻烦|能不能|可不可以|可以|能|你|帮我|跟我|给我|把(?:刚才|刚刚|上面|上一条)的?(?:话|回答|回复))*"
+        r"(?:(?:原样)?再说一[遍次]"
+        r"|(?:再)?重复(?:一下|一遍|一次)?(?:你?(?:刚才|刚刚|上一?条|上一?次)的?(?:回答|回复|话)|你说的话)?(?:一遍|一次)?)"
+        r"(?:好吗|可以吗|吗|吧|谢谢|一字不差)*"
+    ),
+)
+
+
+def asks_to_repeat(prompt):
+    """Report a clear request, in English, Spanish or Chinese, to repeat the previous reply."""
+    words = " ".join(re.sub(r"[.,!?;:¿¡\"“”()…—。，！？；：、-]", " ", prompt.lower()).split())
+    if _HAN.search(words):
+        words = words.replace(" ", "")
+    return any(request.fullmatch(words) for request in _REPEAT_REQUESTS)
+
+
+def shortcut_reply(prompt, previous, language="en"):
+    """Answer without the model, or return None.
+
+    A letter count of the previous reply, or the previous reply itself when the user asks
+    for it again: the model miscounts, and asked to repeat it sometimes repeated the
+    user's own message instead.
+    """
+    if not previous:
+        return None
+    counted = letter_count_reply(prompt, previous, language)
+    if counted is not None:
+        return counted
+    return previous if asks_to_repeat(prompt) else None
+
+
+class ThinkFilter:
+    """Hide a <think> block that opens a reply, fed one content chunk at a time.
+
+    Some models write their reasoning into the reply content when thinking is off.
+    Only blocks that open the reply are hidden; a later tag is part of the answer.
+    lfm2.5:8b sometimes writes an empty block before the real one, and with thinking
+    on, a stray closing tag can open the content, so that is dropped too.
+    """
+
+    def __init__(self, hold=False):
+        self.reasoned = False  # a block was opened
+        self._state = "start"  # "think" inside a block, and finally "answer"
+        self._closed = False  # a tag was dropped, so the whitespace after it goes too
+        self._held = ""
+        # With thinking on, a user message that mentions the tags can make the model quote
+        # "</think>" while reasoning. Ollama then ends the reasoning there and sends the rest,
+        # up to the real closing tag, as content. hold keeps the whole reply until finish().
+        self._hold = hold
+
+    def feed(self, chunk):
+        """Take the next chunk and return the text that can be shown now."""
+        if self._hold:
+            self._held += chunk
+            return ""
+        if self._state == "answer":
+            return chunk
+        text, self._held = self._held + chunk, ""
+        while True:
+            if self._state == "think":
+                _, closed, rest = text.partition(THINK_CLOSE)
+                if not closed:
+                    # Keep only an ending that the next chunk could complete into the closing tag.
+                    for size in range(len(THINK_CLOSE) - 1, 0, -1):
+                        if text.endswith(THINK_CLOSE[:size]):
+                            self._held = THINK_CLOSE[:size]
+                            break
+                    return ""
+                self._state, self._closed, text = "start", True, rest
+                continue
+            opening = text.lstrip()
+            if any(len(opening) < len(tag) and tag.startswith(opening) for tag in (THINK_OPEN, THINK_CLOSE)):
+                self._held = text  # could still become a tag
+                return ""
+            if opening.startswith(THINK_OPEN):
+                self.reasoned = True
+                self._state, text = "think", opening[len(THINK_OPEN):]
+            elif opening.startswith(THINK_CLOSE):
+                self._closed, text = True, opening[len(THINK_CLOSE):]
+            else:
+                self._state = "answer"
+                return opening if self._closed else text
+
+    def finish(self, cut_off=False):
+        """Return text held as a possible tag, or a held reply; an unclosed block stays hidden.
+
+        cut_off says the reply stopped at the token limit. A held reply without a closing tag
+        then counts as reasoning that never finished, so it is not shown.
+        """
+        if self._hold:
+            text, self._held, self._hold = self._held, "", False
+            # The real closing tag stands on its own line outside code; a quoted one sits in a
+            # sentence or a code block.
+            closers = [
+                match for match in _OWN_LINE_CLOSE.finditer(text)
+                if not len(_FENCE.findall(text, 0, match.start())) % 2
+            ]
+            if closers:
+                self.reasoned = self._closed = True
+                text = text[closers[-1].end():]
+            elif cut_off and text.strip():
+                self.reasoned = True
+                return ""
+            return self.feed(text) + self.finish()
+        held = self._held if self._state == "start" else ""
+        self._held = ""
+        return held.lstrip() if self._closed else held
+
+
+_OWN_LINE_CLOSE = re.compile(rf"(?:^|\n)[ \t]*{THINK_CLOSE}[ \t]*(?=\n|$)")
+_FENCE = re.compile(r"^[ \t]*```", re.MULTILINE)
+
+
+def mentions_think_tags(messages):
+    """Report a user or assistant message that contains a reasoning tag."""
+    return any(
+        THINK_OPEN in message["content"] or THINK_CLOSE in message["content"]
+        for message in messages if message["role"] != "system"
+    )
 
 
 class ChatError(Exception):
@@ -184,15 +342,41 @@ class ReplyCancelled(Exception):
     """The caller no longer wants the reply."""
 
 
+# Han, kana and Hangul, which take about two tokens at most rather than one per UTF-8 byte.
+_CJK = re.compile(r"[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]")
+_ASCII_LETTERS = re.compile(r"([A-Za-z]+)")
+_NO_VOWEL = re.compile(r"[^aeiouyAEIOUY]+")
+_CONSONANT_CLUSTER = re.compile(r"[^aeiouyAEIOUY]{4}")
+
+
+def _letters_cost(run):
+    """Estimate the tokens in a run of ASCII letters."""
+    length = len(run)
+    all_caps = run.isupper()
+    # Base64, ids and the like split into far more pieces than words do.
+    if length > 24 or (length >= 3 and _NO_VOWEL.fullmatch(run)) or (not all_caps and run[1:] != run[1:].lower()):
+        return math.ceil(length / 1.25)
+    # So do capitals and, less so, letters unusually packed with consonants, such as random ones.
+    if (length > 1 and all_caps) or _CONSONANT_CLUSTER.search(run):
+        return math.ceil(length / 1.5)
+    return (length + 2) // 3  # roughly three letters per token in ordinary words
+
+
 def message_cost(message):
-    # Allow roughly three letters per token in English words. Keep a byte
-    # estimate for other text and reserve room for the model's chat template.
+    """Estimate a message's tokens, erring high, including room for the model's chat template."""
     cost = 32
-    for segment in re.findall(r"[A-Za-z]+|[^A-Za-z]+", message["content"]):
-        if len(segment) <= 24 and segment.isascii() and segment.isalpha():
-            cost += (len(segment) + 2) // 3
-        else:
-            cost += len(segment.encode("utf-8"))
+    # The split alternates other text (even positions) with letter runs (odd positions).
+    pieces = _ASCII_LETTERS.split(message["content"])
+    for index, piece in enumerate(pieces):
+        if index % 2:
+            cost += _letters_cost(piece)
+            continue
+        # A space merges into the token of the word after it. Before one or two letters it is
+        # still charged, or text full of short words (Tagalog, chat slang) has too little margin.
+        if index + 1 < len(pieces) and len(pieces[index + 1]) > 2 and piece.endswith(" "):
+            piece = piece[:-1]
+        other, cjk = _CJK.subn("", piece)
+        cost += len(other.encode("utf-8")) + 2 * cjk
     return cost
 
 
@@ -592,6 +776,7 @@ def _stream_attempt(args, messages, num_predict, cancelled=None):
             if response.status != 200:
                 raise ChatError(f"Ollama{where} returned HTTP {response.status}. Check the Ollama server logs.")
             has_answer = has_reasoning = False
+            tagged = ThinkFilter(hold=bool(args.think) and mentions_think_tags(messages))
             leading = []  # whitespace held until visible text follows it
             for line in response:
                 _check_cancelled(cancelled)
@@ -605,8 +790,10 @@ def _stream_attempt(args, messages, num_predict, cancelled=None):
                 message = event.get("message", {})
                 if not isinstance(message, dict) or not isinstance(message.get("content", ""), str):
                     raise ChatError("Ollama sent invalid reply text. Check the Ollama server logs.")
-                has_reasoning = has_reasoning or bool(message.get("thinking"))
-                content = message.get("content", "")
+                content = tagged.feed(message.get("content", ""))
+                if event.get("done") is True:
+                    content += tagged.finish(cut_off=event.get("done_reason") == "length")
+                has_reasoning = has_reasoning or tagged.reasoned or bool(message.get("thinking"))
                 if has_answer:
                     if content:
                         yield content
@@ -700,7 +887,7 @@ def chat(args):
                 continue
             if partial is None:
                 last = pending[1] if pending else history[-1]["content"] if history else None
-                counted = letter_count_reply(prompt, last, language)
+                counted = shortcut_reply(prompt, last, language)
                 if counted is not None:
                     print(f"Bot> {counted}")
                     if pending:  # keep the counted cut-off text in the conversation
