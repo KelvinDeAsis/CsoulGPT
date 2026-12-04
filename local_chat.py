@@ -41,7 +41,7 @@ REPEAT_CHECK_LIMIT = 600
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 VISIBLE_ANSWER_RULE = " Always put a visible answer after reasoning."
-NO_REPEAT_RULE = " Answer the latest message directly, in different words from your previous reply."
+NO_REPEAT_RULE = " Answer the latest message directly. Do not repeat your previous reply."
 # Friendly names for models the prompt mentions; other models appear by their Ollama tag.
 MODEL_NAMES = {"lfm2.5:8b": "Liquid AI's LFM 2.5 8B model"}
 # Reply languages the code can build prompts for; evaluate_chat.py can test any of them.
