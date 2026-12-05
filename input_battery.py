@@ -31,6 +31,10 @@ REQUEST_TIMEOUT = 600
 TAGS = ("<think>", "</think>")
 # A tag alone on a line is the model's own; a question about the tags only quotes them.
 OWN_LINE_TAG = re.compile(r"(?m)^[ \t]*</?think>[ \t]*$")
+# A pipe-table header followed by its delimiter row, which the browser renders as a table.
+TABLE_PATTERN = r"(?m)^[ \t]*\|?[^\n]*\|[^\n]*\n[ \t]*\|?[ \t]*:?-+:?[ \t]*\|"
+# An http(s) address, which the browser renders as a link.
+LINK_PATTERN = r"https?://[^\s<>()]+"
 
 
 # Turn.suggest when the offered language is not checked; None means nothing may be offered.
@@ -82,6 +86,9 @@ def build_cases():
                       patterns=(r"(?i)subtract|minus|\+|[-−] ?b\b",))],
         "markdown": [Turn("Give me a short study plan in Markdown with two headings and a nested list.",
                           patterns=(r"(?m)^#+ ", r"(?m)^(?: {2,}|\t)(?:[-*]|\d+\.) "))],
+        "table": [Turn("Compare tea and coffee in a short Markdown table with three rows.",
+                       patterns=(TABLE_PATTERN,))],
+        "link": [Turn("Give me a link to the official Python website.", patterns=(LINK_PATTERN,))],
         "traceback": [Turn(f"{trace}\n\nWhat does this error mean?", patterns=(r"(?i)zero",))],
         "log": [Turn(f"{log}\n\nWhat went wrong in this log?", patterns=(r"(?i)space|disk|storage|full",))],
         "url": [Turn("What do you think of https://example.com/articles/how-to-sleep-better ?")],
