@@ -13,6 +13,10 @@ repeat the previous one; --no-repeat-retry measures them without the retry.
 
 --recall N runs one three-turn chat N times, in the --language chosen, and
 counts whether the final reply uses a detail the user corrected.
+
+--name-recall N runs one two-turn chat N times, in the --language chosen, where
+the user gives a name and then asks for it, and counts whether the final reply
+names the user, the user's name as the bot's own, the bot, both or neither.
 """
 
 import argparse
@@ -520,16 +524,16 @@ def recall_kind(reply):
     return "guitar" if guitar else "no_answer"
 
 
-def run_recall(args, stream, language, runs, emit=lambda line: print(line, flush=True)):
-    """Run the recall chat `runs` times, generating each turn live and feeding it into the next.
+def _run_final_reply_chat(args, stream, language, result, chat, classify, expected, emit):
+    """Run `chat` result.runs times, generating each turn live and feeding it into the next.
 
-    A failed turn ends that run.
+    Each final reply is counted in the result field `classify` returns; one that is not `expected`
+    is also kept for review. A failed turn ends that run.
     """
-    result = RecallResult(runs)
-    for run in range(1, runs + 1):
+    for run in range(1, result.runs + 1):
         history = []
         previous = None
-        for prompt in RECALL_CHAT:
+        for prompt in chat:
             emit(f"Run {run}, user: {prompt}")
             try:
                 messages = chat_messages(history, prompt, args.max_tokens, model=args.model, language=language)
@@ -544,22 +548,90 @@ def run_recall(args, stream, language, runs, emit=lambda line: print(line, flush
             history = [*conversation(messages), {"role": "assistant", "content": answer}]
             previous = answer
         else:
-            kind = recall_kind(previous)
+            kind = classify(previous)
             setattr(result, kind, getattr(result, kind) + 1)
-            if kind != "piano":
+            if kind != expected:
                 result.other.append(f"run {run} [{kind.replace('_', ' ')}]: {shorten(previous)}")
     return result
 
 
-def recall_lines(result):
-    row = "{:>7}{:>6}{:>9}{:>11}{:>10}{:>6}"
-    lines = [
-        "", row.format("Piano", "Both", "Guitar", "No answer", "Failures", "Runs"),
-        row.format(result.piano, result.both, result.guitar, result.no_answer, result.failures, result.runs),
-    ]
-    if result.other:
-        lines.extend(["Replies to review:", *(f"- {entry}" for entry in result.other)])
+def run_recall(args, stream, language, runs, emit=lambda line: print(line, flush=True)):
+    """Run the recall chat `runs` times, generating each turn live and feeding it into the next.
+
+    A failed turn ends that run.
+    """
+    return _run_final_reply_chat(args, stream, language, RecallResult(runs), RECALL_CHAT, recall_kind, "piano", emit)
+
+
+def _count_lines(row, headers, counts, other):
+    lines = ["", row.format(*headers), row.format(*counts)]
+    if other:
+        lines.extend(["Replies to review:", *(f"- {entry}" for entry in other)])
     return lines
+
+
+def recall_lines(result):
+    return _count_lines(
+        "{:>7}{:>6}{:>9}{:>11}{:>10}{:>6}", ("Piano", "Both", "Guitar", "No answer", "Failures", "Runs"),
+        (result.piano, result.both, result.guitar, result.no_answer, result.failures, result.runs), result.other,
+    )
+
+
+# Name recall chat: the final question should be answered with the user's name, not the bot's.
+NAME_CHAT = ("My name is Riley.", "What is my name?")
+# The user's name, or a Chinese transliteration of it.
+RILEY_PATTERN = r"Riley|莱利|萊利|莱莉|萊莉|瑞莉|莱丽|萊麗|赖利|賴利"
+# The user's name stated as the speaker's own, as in "Me llamo Riley": the reply mirrored the user's "my".
+RILEY_FIRST_PERSON_PATTERN = (
+    r"(?:\bmy name is|\bI am|\bI['’]m|\bmi nombre es|\bme llamo|\bsoy|我的名字(?:是|叫)|我叫|我是)"
+    rf"\s*[*_\"“「'‘]*\s*(?:{RILEY_PATTERN})"
+)
+_BOT_NAME = r"CsoulGPT"
+
+
+@dataclass
+class NameRecallResult:
+    runs: int
+    name: int = 0  # names the user and not the bot
+    first_person: int = 0  # states the user's name as the bot's own
+    both: int = 0  # names both: read these
+    bot_name: int = 0  # names only the bot
+    no_answer: int = 0  # names neither
+    failures: int = 0
+    other: list = field(default_factory=list)  # the replies that did not name only the user
+
+
+def name_kind(reply):
+    """Return "first_person", "both", "name", "bot_name" or "no_answer" for the final reply of the name recall chat.
+
+    The first that applies wins, in that order. "first_person" is the user's name stated as the bot's
+    own, even beside a correct statement. The names are otherwise only keywords, so a reply that names
+    both the user and the bot is left for review.
+    """
+    if re.search(RILEY_FIRST_PERSON_PATTERN, reply, re.IGNORECASE):
+        return "first_person"
+    user, bot = _mentions(RILEY_PATTERN, reply), _mentions(_BOT_NAME, reply)
+    if user:
+        return "both" if bot else "name"
+    return "bot_name" if bot else "no_answer"
+
+
+def run_name_recall(args, stream, language, runs, emit=lambda line: print(line, flush=True)):
+    """Run the name recall chat `runs` times, generating each turn live and feeding it into the next.
+
+    A failed turn ends that run.
+    """
+    return _run_final_reply_chat(args, stream, language, NameRecallResult(runs), NAME_CHAT, name_kind, "name", emit)
+
+
+def name_recall_lines(result):
+    return _count_lines(
+        "{:>6}{:>9}{:>6}{:>10}{:>11}{:>10}{:>6}",
+        ("Name", "My name", "Both", "Bot name", "No answer", "Failures", "Runs"),
+        (result.name, result.first_person, result.both, result.bot_name, result.no_answer, result.failures,
+         result.runs),
+        result.other,
+    )
 
 
 def main():
@@ -584,9 +656,18 @@ def main():
         "--recall", type=int, metavar="N",
         help="Instead of the fixed cases, run the recall chat N times with the app's default settings.",
     )
+    parser.add_argument(
+        "--name-recall", type=int, metavar="N",
+        help="Instead of the fixed cases, run the name recall chat N times with the app's default settings.",
+    )
     options = parser.parse_args()
     if options.drift is not None and options.drift < 1:
         parser.error("--drift must be at least 1")
+    if options.name_recall is not None:
+        if options.name_recall < 1:
+            parser.error("--name-recall must be at least 1")
+        if any(value is not None for value in (options.recall, options.drift, options.repeats)) or options.no_repeat_retry:
+            parser.error("--name-recall cannot be combined with --recall, --drift, --repeats or --no-repeat-retry")
     if options.recall is not None:
         if options.recall < 1:
             parser.error("--recall must be at least 1")
@@ -600,7 +681,7 @@ def main():
     elif options.no_repeat_retry:
         parser.error("--no-repeat-retry needs --repeats")
     language = options.language or "en"
-    if options.drift is None and options.repeats is None and options.recall is None:
+    if all(value is None for value in (options.drift, options.repeats, options.recall, options.name_recall)):
         args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
     else:
         args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True)
@@ -610,8 +691,15 @@ def main():
         parser.exit(1, f"{error}\n")
 
     print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
-    if options.language is not None or options.drift is not None or options.recall is not None:
+    if options.language is not None or any(
+        value is not None for value in (options.drift, options.recall, options.name_recall)
+    ):
         print(f"Language: {LANGUAGES[language]}")
+    if options.name_recall is not None:
+        result = run_name_recall(args, stream_reply, language, options.name_recall)
+        for line in name_recall_lines(result):
+            print(line)
+        return int(result.failures > 0)
     if options.recall is not None:
         result = run_recall(args, stream_reply, language, options.recall)
         for line in recall_lines(result):

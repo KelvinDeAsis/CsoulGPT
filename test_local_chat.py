@@ -1910,7 +1910,7 @@ class ReplyLanguageTests(IsolatedEnvironmentTests):
                 text = system_prompt(DEFAULT_MODEL, code)
                 rule = (
                     f"Write every reply in {LANGUAGES[code]}, including when the user writes in or requests another language. "
-                    "Use details the user gave in any language."
+                    "Use details the user gave in any language, such as their name."
                 )
                 examples = f"{TRANSLATED[code]} This example only shows the style. It is not part of this conversation."
                 self.assertEqual(text, english.replace(
@@ -1938,8 +1938,11 @@ class ReplyLanguageTests(IsolatedEnvironmentTests):
         for code in NON_ENGLISH:
             reminder = {"role": "system", "content": NATIVE_REMINDERS.get(code, (
                 f"Reply in {LANGUAGES[code]} only, even if the user writes in another language "
-                "or earlier replies were in another language."
+                "or earlier replies were in another language. Keep using what the user told you."
             ))}
+            self.assertTrue(reminder["content"].endswith(
+                "Sigue usando lo que el usuario te dijo." if code == "es" else "Keep using what the user told you."
+            ))
             for earlier, partial in [([], None), (history, None), (history * 2, None), (history, "Part one")]:
                 with self.subTest(code=code, turns=len(earlier), partial=partial):
                     messages = chat_messages(earlier, "Hi", 256, partial, model=DEFAULT_MODEL, language=code)

@@ -612,7 +612,7 @@ def system_prompt(model, language="en"):
         template = replace_required(
             template, ENGLISH_RULE,
             f"Write every reply in {name}, including when the user writes in or requests another language. "
-            "Use details the user gave in any language.",
+            "Use details the user gave in any language, such as their name.",
         )
         example = EXAMPLE_PAIR.format(*TRANSLATED_EXAMPLES[language])
         template = replace_required(template, ENGLISH_EXAMPLES, f"{example} {EXAMPLES_NOTE}")
@@ -623,8 +623,13 @@ def system_prompt(model, language="en"):
 # English wording. On December 3, 2026, "Please answer in English" got an English reply
 # 2 of 20 times in Spanish with this wording; the Chinese equivalent did worse than the
 # English wording, so Chinese keeps it.
+#
+# The last sentence of each non-English reminder keeps earlier details in use. Without it,
+# after "My name is Riley." in English, "What is my name?" was often answered with the
+# bot's own name or with the user's name as the bot's own ("Mi nombre es Riley.").
 NATIVE_REMINDERS = {
-    "es": "Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma.",
+    "es": "Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma. "
+          "Sigue usando lo que el usuario te dijo.",
 }
 
 
@@ -634,7 +639,9 @@ def language_reminder(language):
     if language == "en":
         return LANGUAGE_REMINDER
     content = NATIVE_REMINDERS.get(
-        language, f"Reply in {name} only, even if the user writes in another language or earlier replies were in another language.",
+        language,
+        f"Reply in {name} only, even if the user writes in another language or earlier replies were in another language. "
+        "Keep using what the user told you.",
     )
     return {"role": "system", "content": content}
 

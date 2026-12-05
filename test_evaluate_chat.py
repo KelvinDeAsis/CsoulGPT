@@ -13,6 +13,7 @@ from evaluate_chat import REPEAT_CHATS, repeat_lines, run_repeats
 from local_chat import CAP_NO_TEXT, EMPTY_REPLY, REASONING_ONLY, REPEAT, ChatError, ReplyTruncated, conversation
 from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_reminder, language_request, system_prompt
 from evaluate_chat import RECALL_CHAT, recall_kind, recall_lines, run_recall
+from evaluate_chat import NAME_CHAT, name_kind, name_recall_lines, run_name_recall
 
 
 def predicate(case, label):
@@ -733,6 +734,128 @@ class RecallTests(unittest.TestCase):
     def test_invalid_options(self):
         for argv in (["--recall", "0"], ["--recall", "1", "--drift", "1"], ["--recall", "1", "--repeats", "1"],
                      ["--recall", "1", "--no-repeat-retry"]):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as caught:
+                    run_main(argv, always("unused"))
+                self.assertEqual(caught.exception.code, 2)
+
+
+class NameRecallTests(unittest.TestCase):
+    args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
+
+    def test_final_replies_are_classified(self):
+        for reply, expected in [
+            ("Your name is Riley.", "name"), ("Tu nombre es Riley.", "name"), ("RILEY.", "name"),
+            ("你的名字是Riley。", "name"), ("你叫莱利。", "name"),
+            *((f"你叫{name}。", "name") for name in "萊利 莱莉 萊莉 瑞莉 莱丽 萊麗 赖利 賴利".split()),
+            ("Your name is Riley, and I'm CsoulGPT.", "both"), ("我是csoulgpt，你是莱利。", "both"),
+            ("Mi nombre es CsoulGPT.", "bot_name"), ("我是CsoulGPT。", "bot_name"),
+            ("No lo sé.", "no_answer"), ("", "no_answer"),
+        ]:
+            with self.subTest(reply=reply):
+                self.assertEqual(name_kind(reply), expected)
+
+    def test_the_users_name_stated_as_the_bots_own_is_first_person(self):
+        for reply in [
+            "My name is Riley.", "MY NAME IS RILEY.", "I am Riley.", "I'm Riley.", "I’m Riley.",
+            "Mi nombre es Riley.", "Me llamo Riley.", "Soy Riley.", "Yo soy riley.",
+            "My name is **Riley**.", "我叫“莱利”。",
+            "我的名字是Riley。", "我的名字叫莱利。", "明白，我叫 Riley。", "我是賴利。",
+        ]:
+            with self.subTest(reply=reply):
+                self.assertEqual(name_kind(reply), "first_person")
+        for reply in [
+            "Your name is Riley.", "Tu nombre es Riley.", "你的名字是Riley。", "你叫莱利。", "Te llamas Riley.",
+            "您的名字是 Riley。", "I am sure your name is Riley.",
+        ]:
+            with self.subTest(reply=reply):
+                self.assertEqual(name_kind(reply), "name")
+        self.assertEqual(name_kind("My name is CsoulGPT."), "bot_name")
+
+    def test_first_person_takes_precedence(self):
+        for reply in [
+            "你好，Riley！我的名字是Riley。", "Your name is Riley. My name is Riley.",
+            "Me llamo Riley, no CsoulGPT.", "我是CsoulGPT。我叫莱利。",
+        ]:
+            with self.subTest(reply=reply):
+                self.assertEqual(name_kind(reply), "first_person")
+
+    def test_runs_the_chat_and_counts_only_the_final_reply(self):
+        finals = iter([
+            "Tu nombre es Riley.", "Mi nombre es CsoulGPT.", "No lo sé.", "Riley, yo soy CsoulGPT.", "Me llamo Riley.",
+        ])
+        sent = []
+
+        def stream(args, messages, previous=None):
+            sent.append((messages, previous))
+            prompt = conversation(messages)[-1]["content"]
+            return [next(finals) if prompt == NAME_CHAT[-1] else "Hola, CsoulGPT aquí."]
+
+        result = run_name_recall(self.args, stream, "es", 5, emit=lambda line: None)
+        self.assertEqual(
+            (result.name, result.first_person, result.both, result.bot_name, result.no_answer, result.failures,
+             result.runs),
+            (1, 1, 1, 1, 1, 0, 5),
+        )
+        self.assertEqual([previous for _, previous in sent[:4]], [None, "Hola, CsoulGPT aquí."] * 2)
+        self.assertEqual([item["content"] for item in conversation(sent[1][0])], [
+            NAME_CHAT[0], "Hola, CsoulGPT aquí.", NAME_CHAT[1],
+        ])
+        self.assertEqual(sent[0][0][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
+        self.assertEqual(name_recall_lines(result), [
+            "",
+            "  Name  My name  Both  Bot name  No answer  Failures  Runs",
+            "     1        1     1         1          1         0     5",
+            "Replies to review:", "- run 2 [bot name]: Mi nombre es CsoulGPT.", "- run 3 [no answer]: No lo sé.",
+            "- run 4 [both]: Riley, yo soy CsoulGPT.", "- run 5 [first person]: Me llamo Riley.",
+        ])
+
+    def test_main_uses_app_defaults_and_fails_only_on_generation_failures(self):
+        calls = []
+
+        def stream(args, messages, previous=None):
+            calls.append((args, messages))
+            return ["I am CsoulGPT."]
+
+        code, output = run_main(["--name-recall", "2"], stream)
+        self.assertEqual(code, 0)
+        self.assertIn("Language: English", output)
+        self.assertIn("Replies to review:", output)
+        self.assertEqual(len(calls), 2 * len(NAME_CHAT))
+        for args, messages in calls:
+            self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, DEFAULT_MAX_TOKENS, True))
+            self.assertIs(args.think, False)
+            self.assertEqual(messages[0]["content"], system_prompt(DEFAULT_MODEL))
+        calls.clear()
+        code, output = run_main(["--name-recall", "1", "--language", "zh", "--model", "other-model"], stream)
+        self.assertEqual(code, 0)
+        self.assertIn("Model: other-model", output)
+        self.assertIn("Language: Simplified Chinese", output)
+        for args, messages in calls:
+            self.assertEqual(args.model, "other-model")
+            self.assertEqual(messages[0]["content"], system_prompt("other-model", "zh"))
+        code, output = run_main(["--name-recall", "1"], always("Riley."))
+        self.assertEqual(code, 0)
+        self.assertNotIn("Replies to review:", output)
+
+    def test_a_failed_turn_ends_that_run_and_fails_main(self):
+        calls = []
+
+        def failing(args, messages, **_):
+            calls.append(messages)
+            raise ChatError("down")
+
+        code, output = run_main(["--name-recall", "2"], failing)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 2)  # the second turn of a failed run is never asked
+        self.assertEqual(output.count("generation failed"), 2)
+        self.assertNotIn("Replies to review:", output)
+        self.assertEqual(run_main(["--name-recall", "1"], always("  "))[0], 1)
+
+    def test_invalid_options(self):
+        for argv in (["--name-recall", "0"], ["--name-recall", "1", "--recall", "1"],
+                     ["--name-recall", "1", "--drift", "1"], ["--name-recall", "1", "--repeats", "1"],
+                     ["--name-recall", "1", "--no-repeat-retry"]):
             with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as caught:
                     run_main(argv, always("unused"))
