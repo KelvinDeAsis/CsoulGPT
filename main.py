@@ -8,19 +8,25 @@ from local_chat import (
     APPROVED_LANGUAGES, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, chat, check_ollama,
     ollama_endpoint, supports_thinking,
 )
+from terminal_input import MAX_STDIN_BYTES, read_stdin
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
     conversation = subcommands.add_parser("chat", help="Chat with a local Ollama model.")
-    conversation.add_argument("--prompt")
+    source = conversation.add_mutually_exclusive_group()
+    source.add_argument("--prompt")
+    source.add_argument(
+        "--stdin", action="store_true", help="Read one message from piped input (UTF-8, up to 1 MiB) and print one reply.",
+    )
     conversation.add_argument(
         "--language", choices=APPROVED_LANGUAGES, default="en", help="Reply language (default: %(default)s).",
     )
     browser = subcommands.add_parser("web", help="Open CsoulGPT in a local browser.")
     browser.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser.")
-    browser.set_defaults(language="en")  # the browser sends its own language with each request
+    # The browser sends its own language with each request, and takes no piped message.
+    browser.set_defaults(language="en", stdin=False)
     for command in (conversation, browser):
         command.add_argument("--model", default=DEFAULT_MODEL)
         command.add_argument("--temperature", type=float, default=0.7)
@@ -62,6 +68,15 @@ def main():
         from browser_chat import serve
 
         return serve(args)
+    if args.stdin:
+        try:
+            args.prompt = read_stdin(sys.stdin.buffer, MAX_STDIN_BYTES)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("Reply cancelled.", file=sys.stderr)
+            return 130
     return chat(args)
 
 
