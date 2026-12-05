@@ -29,7 +29,7 @@ The launcher checks Python, Ollama, and the model, then starts the local server 
 
 If a reply hits the token limit after showing text, click **Continue** or ask a follow-up. A follow-up includes the visible part of the cut-off reply. If you see “The reply reached the token limit before producing text. Try again.”, click **Retry**.
 
-Finished replies format Markdown headings, nested lists, list continuation lines, fenced code blocks (including language labels and fences inside list items), horizontal rules, quotes, bold, italics, and inline code. Tables, links, images, and HTML stay as text.
+Finished replies format Markdown headings, nested lists, list continuation lines, fenced code blocks (including language labels and fences inside list items), horizontal rules, quotes, bold, italics, inline code, pipe tables, and links. Supported image markup appears as an “Image:” link without loading the image. HTML stays as text.
 
 “Say that again”, “repítelo”, and “再说一遍” return the previous reply word for word without calling Ollama. A request like “Say that again but shorter” goes to Ollama. To count Unicode letters in the last reply, ask “How many letters does it have?”, “How many letters does your last reply have?”, “¿Cuántas letras tiene tu última respuesta?”, “¿Cuántas letras hay en tu última respuesta?”, or “你上一条回复有多少个字母？”. Spaces, digits, and punctuation are excluded. A Chinese request about characters (多少个字) goes to Ollama.
 
@@ -172,7 +172,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 304 Python unit tests and 16 Node tests. All passed on December 5, 2026.
+From the repository root, run the 305 Python unit tests and 30 Node tests. All passed on December 5, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -183,7 +183,7 @@ GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Nod
 
 ### Run the input battery
 
-Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 41 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The new `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line.
+Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 43 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address.
 
 ```powershell
 python -B .\input_battery.py
@@ -380,7 +380,8 @@ A Chinese-language reminder yielded 12–16 wrong-language replies out of 20 in 
 - While Ollama loads the model or reads a long prompt, it sends no data, including headers. The browser path polls the Ollama socket with `select()` every 0.25 s (`CANCEL_POLL`) and checks for a browser disconnect after each quiet poll, within the 120 s wait (`CHAT_TIMEOUT`). Terminal chat skips polling. Over HTTPS, a TLS record without reply data, such as a TLS 1.3 session ticket, usually ends the first-output wait at once, so Stop may still wait for the first Ollama line.
 - A repeat retry adds one generation of delay and can still return the same reply. Recent runs had 1–4 repeats per 170 follow-ups.
 - Start a terminal paste with `/paste`. A line containing exactly `/end` ends the block. Use `--stdin` if that line is part of the message.
-- Markdown tables and links show as plain text in the browser.
+- Only absolute HTTP(S) addresses with a host, no username or password, and at most 2,048 characters become links. Unsupported destinations and bare `www.` addresses stay as text. Supported image markup appears only as a link.
+- Tables need a matching delimiter row and are limited to 1,000 columns and 20,000 cells, including headers. Material beyond those limits stays as text. Wide tables scroll sideways inside the reply. The thread redraw during a new streaming reply resets their sideways scroll position.
 - A pasted `SYSTEM:` line still changed the reply language in 2 of 20 English-chat runs and 7 of 20 Chinese-chat runs.
 - The model produced the requested nested list in 5 of 20 battery runs.
 - With thinking off, LFM still takes time to generate the reasoning that the app hides.
@@ -492,6 +493,25 @@ The English final replies scored **70 of 72** under the same rubric. Task fit wa
 Pasted logs and tracebacks used to produce one reply per line. Interactive `/paste` and piped `chat --stdin` now send them as one message. When a message is too long even without the language reminder, `chat_messages()` now rejects it before scanning it for language requests. Rejection on a roughly 1 MB message took 258 ms, down from 552 ms. With text full of language requests it took 242 ms, down from 1,701 ms. A stub model captured identical message lists for the 24 evaluation cases (33 user turns) replayed through the terminal on `main` (`1b4c2a1`) and the branch (27,681 bytes, SHA-256 `afa03a0a…`). All 99 `chat_messages()` outputs for those prompts in English, Spanish, and Chinese also matched. The live 24-case evaluation was not re-run, because the measured cases reach the model unchanged.
 
 Live checks used Windows 11, an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b` with thinking on. In the Windows console host with Windows PowerShell 5.1, a Ctrl+V paste of an 8-line `FileNotFoundError` traceback got one reply after `/end` (“I encountered a FileNotFoundError indicating that settings.json could not be found.”). Ctrl+C discarded a second paste containing `/exit`, printed “Paste cancelled.”, and the next one-line message (“Thanks, that fixed it.”) got a normal reply. `Get-Content traceback.txt | python -B main.py chat --stdin` gave one reply and exit code 0. The same pipe in line-by-line mode got 8 replies. Empty input and invalid UTF-8 both exited 1 with their input errors. All 304 Python unit tests (up from 262) and 16 Node tests passed. Linux and macOS terminal behavior was covered by unit tests, with CI running on Ubuntu. The live console check was on Windows.
+
+### Browser Markdown tables and links (PR #15, December 5, 2026)
+
+Finished replies render GitHub-style pipe tables with a header and delimiter such as `|---|:-:|`. Colons set alignment, short rows get empty cells, and extra cells are trimmed. Escaped pipes and pipes inside inline code stay in their cell. Cells support bold, italics, code, and links. Replies still stream as plain text and are formatted when finished. The parser in `web/markdown.js` works without the DOM. The browser builds elements and text nodes without interpreting HTML strings.
+
+Markdown links, angle-bracket links, and bare HTTP(S) addresses open in a new tab with `rel="noopener noreferrer"` and no referrer. Bare URLs exclude trailing punctuation and can start immediately after Chinese, Japanese, or Korean text. Unsupported links such as `javascript:`, `data:`, `file:`, `mailto:`, and relative paths stay as written. A supported image uses “Image: alt” as its link label, with the address in place of empty alt text. The page disables DNS prefetch, and rendered replies wait for a click before contacting a linked site.
+
+The live battery ran on Windows 11 with an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b` with thinking on.
+
+| Case | Result |
+| --- | --- |
+| `table` | 10 of 10 passed. One reply put the table inside a `markdown` code fence, which correctly displayed as code. |
+| `link` | 10 of 10 passed. All 10 replies gave a bare `https://www.python.org` address rather than a Markdown link. |
+| `markdown` nested list | 4 of 10 passed. Nested-list output remains a model limitation. |
+| `url` | 10 of 10 passed. |
+
+The parser took at most about 190 ms on the tested worst-case 1 MB inputs, including repeated brackets, backticks, pipes, URLs, and huge tables. Time roughly doubled from 1 to 2 MB and from 2 to 4 MB, consistent with linear scaling. In Chromium through T3 preview, a seven-column model reply rendered at 1,280 px and 375 px viewport widths. At 375 px, the 625 px table scrolled inside its 328 px area and the page kept its width. The python.org link had `target="_blank"` and `rel="noopener noreferrer"`. The page loaded only its own files, created no images, and stayed dark under the light setting.
+
+All 305 Python unit tests (up from 304) and 30 Node tests (up from 16) passed. CI uses Python 3.12 and Node 22 on Windows and Ubuntu. The Python changes are limited to `input_battery.py` and `test_input_battery.py`. The app sends the same messages to the model, so the 24-case evaluation was not re-run.
 
 ## Benchmark local generation
 
