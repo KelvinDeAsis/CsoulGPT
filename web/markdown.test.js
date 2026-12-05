@@ -150,7 +150,7 @@ test('normalizes links with angle destinations, titles, IDNs and balanced parent
 
 test('consumes every rejected link or image as one literal token', () => {
   for (const url of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'data:text/html,x', 'file:///x', 'mailto:a@x.org',
-    '/relative', 'https://user:pass@x.org', 'https://x.org\\@other.org', 'ht\ttps://x.org', 'htt\nps://x.org',
+    '/relative', 'https://user:pass@x.org', 'https://@x.org', 'HTTPS://user@x.org/a', 'https://x.org\\@other.org', 'ht\ttps://x.org', 'htt\nps://x.org',
     'https://', 'https:///path', 'https://x.org/' + 'a'.repeat(2048), 'https://x.org/((nested))', 'https://x.org/a b']) {
     for (const label of ['[https://example.org]', '![**alt**]']) {
       const source = `${label}(${url})`;
@@ -185,8 +185,11 @@ test('autolinks a URL written directly after Chinese, Japanese or Korean text', 
 });
 
 test('keeps rejected angle destinations atomic, including across lines', () => {
-  const source = '<https://x.org/\npath> <https://user:pass@x.org/> <https://x.org/\u0001x>';
+  const source = '<https://x.org/\npath> <https://user:pass@x.org/> <https://@x.org/> <https://x.org/\u0001x>';
   assert.deepEqual(parseReply(source), [paragraph(text(source))]);
+  assert.deepEqual(parseReply('See https://@x.org and https://x.org/a@b.'), [
+    paragraph(text('See https://@x.org and '), link('https://x.org/a@b', text('https://x.org/a@b')), text('.')),
+  ]);
 });
 
 test('keeps an unfinished link visible when a reply stops', () => {

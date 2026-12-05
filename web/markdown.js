@@ -29,7 +29,8 @@ const CsoulMarkdown = (() => {
   }
 
   function normalizeUrl(raw) {
-    if (raw.length > maxUrlLength || !/^https?:\/\/[^/?#]/i.test(raw) || /[\s\p{Cc}\\]/u.test(raw)) return null;
+    // Any user part, even an empty one before "@", keeps the address as text.
+    if (raw.length > maxUrlLength || !/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(raw) || /[\s\p{Cc}\\]/u.test(raw)) return null;
     try {
       const url = new URL(raw);
       if ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname && !url.username && !url.password) {
