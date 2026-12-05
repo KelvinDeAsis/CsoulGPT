@@ -26,6 +26,7 @@ from local_chat import detect_language, has_tagalog_words, letter_count_reply, n
 from local_chat import CAP_NO_TEXT, REASONING_ONLY, REPEAT, REPEAT_CHECK_LIMIT, normalize, repeat_kind
 from local_chat import ThinkFilter, asks_to_repeat, shortcut_reply
 from local_chat import LanguageRequest, language_request
+from terminal_input import collect_paste
 
 
 def arguments(prompt=None):
@@ -2031,7 +2032,7 @@ class ReplyLanguageTests(IsolatedEnvironmentTests):
 
     def test_language_command_shows_switches_and_rejects(self):
         sent, output = self.run_chat(["/language", "Hi", "/language es", "/language xx", "/language", "Again"])
-        self.assertIn("/language", output.splitlines()[1])
+        self.assertIn("/language", output.splitlines()[2])  # the second help line
         self.assertIn("Reply language: English (en). Available: en, es, zh, pt.", output)
         self.assertIn("Reply language: Spanish.", output)
         self.assertIn("Unknown reply language. Use /language with one of: en, es, zh, pt.", output)
@@ -2507,7 +2508,230 @@ class LanguageRequestPlacementTests(IsolatedEnvironmentTests):
         self.assertEqual(sent_body(connections[1])["messages"][1:], messages[1:])
 
 
+TRACEBACK = [
+    "Traceback (most recent call last):",
+    '  File "app.py", line 3, in <module>',
+    "",
+    "    main()",
+    "",
+    "ZeroDivisionError: division by zero",
+]
+
+
+class PasteChatTests(IsolatedEnvironmentTests):
+    def run_chat(self, inputs, replies=()):
+        """Run the interactive loop; each input is a line or an exception, each reply text or None for a cut-off one."""
+        sent = []
+        replies = iter(replies)
+
+        def stream(args, messages, **_):
+            sent.append(messages)
+            text = next(replies, "Reply")
+            yield text or "Part"
+            if text is None:
+                raise ReplyTruncated()
+
+        output, errors = io.StringIO(), io.StringIO()
+        with approved(), patch("builtins.input", side_effect=inputs) as read, \
+                patch("local_chat.stream_reply", side_effect=stream), redirect_stdout(output), redirect_stderr(errors):
+            self.assertEqual(chat(arguments()), 0)
+        self.assertEqual(read.call_count, len(inputs))
+        return sent, output.getvalue(), errors.getvalue()
+
+    def test_start_up_help_mentions_paste(self):
+        _, output, _ = self.run_chat(["/exit"])
+        self.assertEqual(output.splitlines()[1:], [
+            "Type /paste to send several lines as one message (end with /end), /continue after a cut-off reply,",
+            "/language to see or change the reply language, /reset to clear the conversation, or /exit to quit.",
+        ])
+
+    def test_a_pasted_traceback_is_one_message(self):
+        sent, output, _ = self.run_chat([" /paste ", "", *TRACEBACK, "", "/end", "Thanks", "/exit"])
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0][-1], {"role": "user", "content": "\n".join(TRACEBACK)})
+        self.assertIn("Paste your text, then type /end on its own line to send it. Ctrl+C cancels.", output)
+        self.assertEqual([item["content"] for item in conversation(sent[1])], ["\n".join(TRACEBACK), "Reply", "Thanks"])
+
+    def test_paste_lines_are_read_with_their_own_prompt(self):
+        with patch("builtins.input", side_effect=["/paste", "a", "/end", "/exit"]) as read, \
+                patch("local_chat.stream_reply", return_value=iter(["ok"])), redirect_stdout(io.StringIO()):
+            self.assertEqual(chat(arguments()), 0)
+        self.assertEqual([call.args[0] for call in read.call_args_list], ["You> ", "... ", "... ", "You> "])
+
+    def test_a_pasted_exit_is_sent_as_text(self):
+        sent, _, _ = self.run_chat(["/paste", "/exit", "/end", "Still there?", "/exit"])
+        self.assertEqual([messages[-1]["content"] for messages in sent], ["/exit", "Still there?"])
+
+    def test_a_pasted_language_command_is_sent_as_text(self):
+        lines = ["/language es", *TRACEBACK]
+        sent, output, _ = self.run_chat(["/paste", *lines, "/end", "/language", "/exit"])
+        self.assertEqual(sent[0][-1]["content"], "\n".join(lines))
+        self.assertEqual(sent[0][0]["content"], system_prompt(DEFAULT_MODEL))
+        self.assertIn("Reply language: English (en).", output)
+        self.assertNotIn("Reply language: Spanish", output)
+
+    def test_unsent_pastes_keep_history_and_the_cut_off_reply(self):
+        for name, paste, message in [
+            ("cancelled", ["half", KeyboardInterrupt()], "Paste cancelled."),
+            ("empty", ["", "  ", "/end"], "Nothing to send."),
+            ("too long", ["x" * 20, "/reset", "/end"], "That paste is longer than 1,048,576 characters, so it was not sent."),
+            ("too long, cancelled", ["x" * 20, KeyboardInterrupt()], "That paste is longer than"),
+        ]:
+            def limited(read_line, collect=collect_paste):
+                return collect(read_line, limit=10)
+
+            with self.subTest(name), patch("local_chat.collect_paste", limited):
+                sent, output, _ = self.run_chat(
+                    ["Hi", "/paste", *paste, "/continue", "What did you say?", "/exit"], replies=[None, "Fin"],
+                )
+                self.assertIn(message, output)
+                self.assertNotIn("Conversation reset.", output)
+                self.assertEqual(len(sent), 3)
+                self.assertEqual(
+                    [item["content"] for item in conversation(sent[1])], ["Hi", "Part", CONTINUE_PROMPT],
+                )
+                self.assertEqual(
+                    [item["content"] for item in conversation(sent[2])], ["Hi", "Part\nFin", "What did you say?"],
+                )
+
+    def test_the_real_paste_limit_applies(self):
+        sent, output, _ = self.run_chat(["/paste", "x" * 1_048_577, "/reset", "/end", "/exit"])
+        self.assertEqual(sent, [])
+        self.assertIn("That paste is longer than 1,048,576 characters, so it was not sent.", output)
+        self.assertNotIn("Conversation reset.", output)
+
+    def test_end_of_input_mid_paste_exits_without_sending(self):
+        for lines, expected in [
+            (["half"], "Ctrl+C cancels.\n\n"),
+            (["x" * 1_048_577], "so it was not sent.\n"),
+        ]:
+            with self.subTest(expected=expected):
+                sent, output, _ = self.run_chat(["/paste", *lines, EOFError()])
+                self.assertEqual(sent, [])
+                self.assertTrue(output.endswith(expected), output[-200:])
+
+    def test_shortcuts_answer_a_pasted_message(self):
+        sent, output, _ = self.run_chat(
+            ["Hi", "/paste", "", "count the letters in it", "/end", "/paste", "say that again", "/end", "/exit"],
+            replies=["Hello"],
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(output.count("Bot> 5 letters."), 2)
+
+    def test_a_paste_after_a_cut_off_reply_drops_continue(self):
+        sent, output, _ = self.run_chat(
+            ["Tell a story", "/paste", "/continue", "/end", "/continue", "/exit"], replies=[None, "Sure."],
+        )
+        self.assertEqual([item["content"] for item in conversation(sent[1])], ["/continue"])
+        self.assertIn("There is no cut-off reply to continue.", output)
+
+    def test_a_cut_off_reply_to_a_paste_can_be_continued(self):
+        sent, _, _ = self.run_chat(["/paste", *TRACEBACK, "/end", "/continue", "/exit"], replies=[None, "Fin"])
+        self.assertEqual(
+            [item["content"] for item in conversation(sent[1])], ["\n".join(TRACEBACK), "Part", CONTINUE_PROMPT],
+        )
+
+    def test_commands_still_work_after_a_paste(self):
+        sent, output, _ = self.run_chat(
+            ["/paste", "one", "two", "/end", "/continue", "/reset", "/language es", "Hi", "/exit"], replies=[None, "Fin"],
+        )
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[1][-1]["content"], CONTINUE_PROMPT)
+        self.assertIn("Conversation reset.", output)
+        self.assertIn("Reply language: Spanish.", output)
+        self.assertEqual(sent[2][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
+        self.assertEqual([item["content"] for item in conversation(sent[2])], ["Hi"])
+
+    def test_a_paste_too_long_for_the_context_is_reported(self):
+        sent, _, errors = self.run_chat(["/paste", *["word " * 100] * 100, "/end", "Hi", "/exit"])
+        self.assertIn("That message is too long for the chat context. Shorten it and try again.", errors)
+        self.assertEqual([item["content"] for item in conversation(sent[0])], ["Hi"])
+
+    def test_a_huge_message_is_rejected_before_the_language_scan(self):
+        with patch("local_chat.language_request", side_effect=AssertionError), \
+                self.assertRaisesRegex(ChatError, "too long for the chat context"):
+            chat_messages([], "x" * (2 * CONTEXT_LENGTH), 256, model=DEFAULT_MODEL)
+
+    def test_one_shot_prompt_keeps_its_newlines(self):
+        with patch("local_chat.stream_reply", return_value=iter(["ok"])) as stream, redirect_stdout(io.StringIO()):
+            self.assertEqual(chat(arguments("\n".join(TRACEBACK) + "\n")), 0)
+        self.assertEqual(stream.call_args.args[1][-1]["content"], "\n".join(TRACEBACK))
+
+
+class UnreadableInput:
+    def read(self, *_):
+        raise AssertionError("stdin was read")
+
+
 class CommandLineTests(IsolatedEnvironmentTests):
+    def run_main(self, argv, stdin, **chat_patch):
+        """Run main with stdin holding the given bytes or object; return the code, chat mock and output."""
+        import main
+
+        buffer = io.BytesIO(stdin) if isinstance(stdin, bytes) else stdin
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("sys.argv", ["main.py", *argv]), patch("sys.stdin", SimpleNamespace(buffer=buffer, read=buffer.read)), \
+                patch("main.supports_thinking", return_value=False), patch("main.check_ollama", return_value=False), \
+                patch("main.chat", **(chat_patch or {"return_value": 0})) as chat_command, \
+                patch("browser_chat.serve", return_value=0), redirect_stdout(output), redirect_stderr(errors):
+            code = main.main()
+        return code, chat_command, output.getvalue(), errors.getvalue()
+
+    def test_stdin_becomes_one_prompt(self):
+        code, chat_command, _, _ = self.run_main(["chat", "--stdin"], "\r\n".join(TRACEBACK).encode() + b"\r\n")
+        self.assertEqual(code, 0)
+        chat_command.assert_called_once()
+        self.assertEqual(chat_command.call_args.args[0].prompt, "\n".join(TRACEBACK) + "\n")
+
+    def test_stdin_exit_codes_follow_the_chat(self):
+        for expected in (1, 130):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.run_main(["chat", "--stdin"], b"Hi", return_value=expected)[0], expected)
+
+    def test_blank_stdin_is_an_empty_prompt(self):
+        for data in (b"", b" \r\n\t\n"):
+            with self.subTest(data=data), patch("local_chat.stream_reply") as stream:
+                code, _, _, errors = self.run_main(["chat", "--stdin"], data, side_effect=chat)
+                self.assertEqual(code, 1)
+                self.assertIn("Enter a nonempty prompt.", errors)
+                stream.assert_not_called()
+
+    def test_bad_stdin_fails_without_a_chat(self):
+        for data, message in [
+            (b"Hi \xff", "Piped input is not valid UTF-8."),
+            (b"x" * 1_048_577, "Piped input is larger than 1 MiB."),
+        ]:
+            with self.subTest(message=message):
+                code, chat_command, output, errors = self.run_main(["chat", "--stdin"], data)
+                self.assertEqual((code, output, errors), (1, "", message + "\n"))
+                chat_command.assert_not_called()
+
+    def test_ctrl_c_while_reading_stdin(self):
+        code, chat_command, _, errors = self.run_main(["chat", "--stdin"], Mock(read=Mock(side_effect=KeyboardInterrupt)))
+        self.assertEqual((code, errors), (130, "Reply cancelled.\n"))
+        chat_command.assert_not_called()
+
+    def test_stdin_and_prompt_cannot_be_combined(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.run_main(["chat", "--stdin", "--prompt", "Hi"], UnreadableInput())
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_web_has_no_stdin_flag(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.run_main(["web", "--stdin"], UnreadableInput())
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_other_commands_never_read_stdin(self):
+        for argv in (
+            ["chat"], ["chat", "--prompt", "Hi"], ["chat", "--prompt", "-"], ["chat", "--check"],
+            ["chat", "--check", "--stdin"], ["chat", "--check", "--prompt", "Hi"], ["web", "--no-browser"], ["web", "--check"],
+        ):
+            with self.subTest(argv=argv):
+                code, chat_command, _, _ = self.run_main(argv, UnreadableInput())
+                self.assertEqual(code, 0)
+                if argv[-1] == "-":
+                    self.assertEqual(chat_command.call_args.args[0].prompt, "-")
+
     def test_invalid_ollama_host_fails_cleanly_in_every_path(self):
         import main
 

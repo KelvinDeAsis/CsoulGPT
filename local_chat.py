@@ -16,6 +16,8 @@ import sys
 import time
 from typing import NamedTuple
 
+from terminal_input import MAX_PASTE_CHARS, PASTE_COMMAND, PASTE_END, collect_paste
+
 
 DEFAULT_MODEL = "lfm2.5:8b"
 EMPTY_REPLY = "The model returned no answer. Try again."
@@ -29,6 +31,9 @@ CHAT_TIMEOUT = 120
 # Seconds between checks for a cancelled reply while waiting for that first output.
 CANCEL_POLL = 0.25
 NO_TEXT_LIMIT = "The reply reached the token limit before producing text. Try again."
+MESSAGE_TOO_LONG = "That message is too long for the chat context. Shorten it and try again."
+PASTE_HINT = f"Paste your text, then type {PASTE_END} on its own line to send it. Ctrl+C cancels."
+PASTE_TOO_LONG = f"That paste is longer than {MAX_PASTE_CHARS:,} characters, so it was not sent."
 # Outcomes of an attempt that ended without visible text and may be retried.
 REASONING_ONLY = "reasoning_only"
 CAP_NO_TEXT = "cap_no_text"
@@ -684,6 +689,8 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model, language=
         ])
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
+    if remaining < 0:  # spares a huge message the language scan below
+        raise ChatError(MESSAGE_TOO_LONG)
     # A request for another language, direct or pasted, is answered by the reminder coming after it.
     request = language_request(prompt) if partial is None else None
     switching = request is not None and request.code != language
@@ -691,7 +698,7 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model, language=
     if reminded:
         remaining -= message_cost(reminder)
     if remaining < 0:
-        raise ChatError("That message is too long for the chat context. Shorten it and try again.")
+        raise ChatError(MESSAGE_TOO_LONG)
     start = len(history)
     while start:
         exchange = history[start - 2], history[start - 1]
@@ -1068,6 +1075,21 @@ def print_language_tip(prompt, language):
         print(f"Tip: type /language {suggestion} to get replies in {LANGUAGES[suggestion]}.")
 
 
+def read_paste():
+    """Collect a pasted block at the terminal and report why, when it is not to be sent."""
+    print(PASTE_HINT)
+    paste = collect_paste(lambda: input("... "))
+    if paste.ended != "end":
+        print()  # leave the unfinished input line
+    if paste.status == "empty":
+        print("Nothing to send.")
+    elif paste.status == "too_long":
+        print(PASTE_TOO_LONG)
+    elif paste.status == "cancelled":
+        print("Paste cancelled.")
+    return paste
+
+
 def chat(args):
     one_shot = args.prompt is not None
     history = []
@@ -1075,8 +1097,9 @@ def chat(args):
     language = getattr(args, "language", "en")
     if not one_shot:
         print(f"CsoulGPT | {args.model} via Ollama | thinking {'on' if args.think else 'off'}")
-        print("Type /continue after a cut-off reply, /language to see or change the reply language, "
-              "/reset to clear the conversation, or /exit to quit.")
+        print(f"Type {PASTE_COMMAND} to send several lines as one message (end with {PASTE_END}), "
+              "/continue after a cut-off reply,\n"
+              "/language to see or change the reply language, /reset to clear the conversation, or /exit to quit.")
 
     while True:
         try:
@@ -1087,17 +1110,24 @@ def chat(args):
         partial = None
         turn_language = language
         if not one_shot:
-            if prompt == "/exit":
+            if prompt == PASTE_COMMAND:
+                paste = read_paste()
+                if paste.ended == "eof":
+                    return 0
+                if paste.status != "sent":
+                    continue
+                prompt = paste.text  # text, even where it looks like a command
+            elif prompt == "/exit":
                 return 0
-            if prompt == "/reset":
+            elif prompt == "/reset":
                 history.clear()
                 pending = None
                 print("Conversation reset.")
                 continue
-            if prompt.split()[:1] == ["/language"]:
+            elif prompt.split()[:1] == ["/language"]:
                 language = language_command(prompt.split()[1:], language)
                 continue
-            if prompt == "/continue":
+            elif prompt == "/continue":
                 if pending is None:
                     print("There is no cut-off reply to continue.")
                     continue

@@ -54,9 +54,48 @@ Requests on pasted role-labelled lines, in quotes or code fences, or about someo
 ```powershell
 python .\main.py chat
 python .\main.py chat --prompt "I just started learning guitar. Any tips?"
+Get-Content .\error.log | python .\main.py chat --stdin
 ```
 
 Run `python .\main.py chat --help` for generation options. To start the web interface from PowerShell instead, run `python .\main.py web`.
+
+Interactive chat prints a two-line command summary.
+
+```text
+Type /paste to send several lines as one message (end with /end), /continue after a cut-off reply,
+/language to see or change the reply language, /reset to clear the conversation, or /exit to quit.
+```
+
+### Multi-line messages
+
+At `You>`, type `/paste`. The app prints “Paste your text, then type /end on its own line to send it. Ctrl+C cancels.” Paste at the `... ` prompt. If Windows Terminal asks you to confirm a multi-line paste, confirm it.
+
+```text
+You> /paste
+... File "app.py", line 8
+... FileNotFoundError: settings.json
+... /end
+```
+
+A line containing exactly `/end` (lowercase, with no spaces) sends the block as one message. Blank lines inside the block and the first line's indentation are kept. Blank lines at the edges are dropped. Lines such as `/exit`, `/reset`, `/language es`, and `/continue` go into the message as text. The reply uses the usual history, shortcuts, language tip, and continuation behavior.
+
+Ctrl+C discards the block, prints “Paste cancelled.”, and returns to `You>`. End of input discards the block and closes the chat (Ctrl+Z then Enter on Windows, Ctrl+D on Linux and macOS). An empty paste prints “Nothing to send.” A block over 1,048,576 characters, including joining newlines, prints “That paste is longer than 1,048,576 characters, so it was not sent.” The app still reads through `/end` unless you cancel or close input. Once the cap is exceeded, the size error takes precedence if you interrupt the paste. The model's context limit also applies. A message that cannot fit gets “That message is too long for the chat context. Shorten it and try again.”
+
+Use `--stdin` to pipe one message that can include a line containing exactly `/end`. The app prints one reply and exits.
+
+```powershell
+Get-Content .\error.log | python .\main.py chat --stdin
+```
+
+```bash
+python3 main.py chat --stdin < error.log
+```
+
+`--stdin` accepts up to 1 MiB of UTF-8, accepts a UTF-8 byte-order mark, and normalizes CRLF to LF. If Windows PowerShell 5.1 turns non-English characters into `?`, first run `$OutputEncoding = [Text.UTF8Encoding]::new($false)`.
+
+Exit codes match `--prompt` (0 on success, 1 on an error or a token-limit cut-off, and 130 on Ctrl+C). Invalid UTF-8 prints “Piped input is not valid UTF-8.”, oversized input prints “Piped input is larger than 1 MiB.”, and empty or whitespace-only input prints “Enter a nonempty prompt.” All three exit with code 1. `--stdin` and `--prompt` are mutually exclusive. `--check` exits without reading stdin. Without `--stdin`, piped input still runs line by line.
+
+### Generation options
 
 The system prompt names the model selected with `--model`, so the chatbot reports the model it is actually running on.
 
@@ -74,7 +113,7 @@ Interactive terminal chat uses the same repeat and letter-count shortcuts as the
 
 A normal follow-up after a reply of at most 600 normalized characters also gets checked for repetition. The client lowercases both replies and collapses whitespace, then checks for equality or at least 90% similarity. It holds text while it checks and replaces a completed repeat with one retry that asks the model to answer the latest message directly. This shares the single retry with the two no-text cases. Continue skips the repeat check.
 
-Set `--max-tokens` to a value from 1 to 7,168 to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt`, either kind of token-limit failure exits with code 1.
+Set `--max-tokens` to a value from 1 to 7,168 to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt` or `--stdin`, either kind of token-limit failure exits with code 1.
 
 ### Context and message length
 
@@ -133,7 +172,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 262 Python unit tests and 16 Node tests. All passed on December 5, 2026.
+From the repository root, run the 304 Python unit tests and 16 Node tests. All passed on December 5, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -340,7 +379,7 @@ A Chinese-language reminder yielded 12–16 wrong-language replies out of 20 in 
 - Portuguese remains a candidate for a retest.
 - While Ollama loads the model or reads a long prompt, it sends no data, including headers. The browser path polls the Ollama socket with `select()` every 0.25 s (`CANCEL_POLL`) and checks for a browser disconnect after each quiet poll, within the 120 s wait (`CHAT_TIMEOUT`). Terminal chat skips polling. Over HTTPS, a TLS record without reply data, such as a TLS 1.3 session ticket, usually ends the first-output wait at once, so Stop may still wait for the first Ollama line.
 - A repeat retry adds one generation of delay and can still return the same reply. Recent runs had 1–4 repeats per 170 follow-ups.
-- The terminal reads one line at a time. A multi-line stack trace or log sends each line as its own message. Use the browser for multi-line pastes.
+- Start a terminal paste with `/paste`. A line containing exactly `/end` ends the block. Use `--stdin` if that line is part of the message.
 - Markdown tables and links show as plain text in the browser.
 - A pasted `SYSTEM:` line still changed the reply language in 2 of 20 English-chat runs and 7 of 20 Chinese-chat runs.
 - The model produced the requested nested list in 5 of 20 battery runs.
@@ -447,6 +486,12 @@ Two small-talk wordings were dropped. “Without a question” reduced clarifyin
 Every case that hit the cap completed in 3 of 3 re-runs at the app's 2,048-token limit. Spanish and Chinese missed the question-mark check on case 22 (“Help me fix this error.”). At temperature 0.7, Spanish asked with a question mark in 2 of 20 runs on each version. Chinese did so in 0 of 20 on each version.
 
 The English final replies scored **70 of 72** under the same rubric. Task fit was 23 of 24, natural English and formatting was 23 of 24, and no unnecessary follow-up was 24 of 24. Only case 4 lost points (−2). “It sounds like you're caught without a place to stay during the rain.” misread “I have nowhere to be,” as on November 30. Cases 13 and 24 ended without a question (“You play the piano.” and “I'm doing well, thank you for asking.”). The November 30 result remains **68 of 72**.
+
+### Terminal multi-line paste (December 5, 2026)
+
+Pasted logs and tracebacks used to produce one reply per line. Interactive `/paste` and piped `chat --stdin` now send them as one message. When a message is too long even without the language reminder, `chat_messages()` now rejects it before scanning it for language requests. Rejection on a roughly 1 MB message took 258 ms, down from 552 ms. With text full of language requests it took 242 ms, down from 1,701 ms. A stub model captured identical message lists for the 24 evaluation cases (33 user turns) replayed through the terminal on `main` (`1b4c2a1`) and the branch (27,681 bytes, SHA-256 `afa03a0a…`). All 99 `chat_messages()` outputs for those prompts in English, Spanish, and Chinese also matched. The live 24-case evaluation was not re-run, because the measured cases reach the model unchanged.
+
+Live checks used Windows 11, an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b` with thinking on. In the Windows console host with Windows PowerShell 5.1, a Ctrl+V paste of an 8-line `FileNotFoundError` traceback got one reply after `/end` (“I encountered a FileNotFoundError indicating that settings.json could not be found.”). Ctrl+C discarded a second paste containing `/exit`, printed “Paste cancelled.”, and the next one-line message (“Thanks, that fixed it.”) got a normal reply. `Get-Content traceback.txt | python -B main.py chat --stdin` gave one reply and exit code 0. The same pipe in line-by-line mode got 8 replies. Empty input and invalid UTF-8 both exited 1 with their input errors. All 304 Python unit tests (up from 262) and 16 Node tests passed. Linux and macOS terminal behavior was covered by unit tests, with CI running on Ubuntu. The live console check was on Windows.
 
 ## Benchmark local generation
 
