@@ -64,6 +64,11 @@
   .sidebar-toggle { display: none; }
   .user { white-space: pre-wrap; overflow-wrap: anywhere; }
   .assistant { overflow-wrap: anywhere; }
+  .assistant a { color: #c7c7c7; text-decoration: underline; }
+  .table-wrap { min-width: 0; max-width: 100%; margin: 0 0 14px; overflow-x: auto; overflow-wrap: normal; }
+  .table-wrap table { width: 100%; border-collapse: collapse; }
+  .table-wrap :is(th, td) { padding: 5px 9px; border: 1px solid #474747; text-align: left; }
+  .table-wrap th { background: #303030; }
   .assistant ul { margin: 0 0 14px; padding-left: 22px; }
   .assistant li > :is(ol, ul) { margin: 4px 0 0; }
   .assistant code { font-family: "Cascadia Mono", Consolas, monospace; background: #303030; border-radius: 4px; padding: 2px 4px; }

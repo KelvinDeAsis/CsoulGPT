@@ -9,6 +9,8 @@ const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});
 const strong = (...children) => ({type: 'strong', children});
 const em = (...children) => ({type: 'em', children});
+const link = (href, ...children) => ({type: 'link', href, children});
+const table = (align, header, rows = []) => ({type: 'table', align, header, rows});
 const paragraph = (...inline) => ({type: 'paragraph', inline});
 const heading = (level, value) => ({type: 'heading', level, inline: [text(value)]});
 const item = (value, ...children) => ({inline: [text(value)], children});
@@ -83,9 +85,127 @@ test('leaves ordinary asterisks, intraword underscores, and escaped stars litera
   ]);
 });
 
-test('leaves links, images, tables, and HTML in text', () => {
-  const value = '[link](/path) ![image](/img) <b>HTML</b>\n| A | B |\n| --- | --- |';
+test('leaves literal HTML and its attribute URLs as text', () => {
+  const value = '<b title="https://example.org">HTML</b>';
   assert.deepEqual(parseReply(value), [paragraph(text(value))]);
+});
+
+test('parses aligned tables with inline formatting and ragged rows', () => {
+  assert.deepEqual(parseReply('A | B | C | D\n:--- | :---: | ---: | ---\n| **a *b* `c`** | [d](https://x.org) |\n| e | f | g | h | [drop](https://x.org) |'), [
+    table(['left', 'center', 'right', null], [[text('A')], [text('B')], [text('C')], [text('D')]], [
+      [[strong(text('a '), em(text('b')), text(' '), code('c'))], [link('https://x.org/', text('d'))], [], []],
+      [[text('e')], [text('f')], [text('g')], [text('h')]],
+    ]),
+  ]);
+});
+
+test('allows header-only and one-column tables to interrupt paragraphs', () => {
+  assert.deepEqual(parseReply('Here it is:\r\n| A |\r\n|---|\r\n| first |\r\nAfter\r\n\r\n| B |\r\n|---|'), [
+    paragraph(text('Here it is:')), table([null], [[text('A')]], [[[text('first')]]]),
+    paragraph(text('After')), table([null], [[text('B')]]),
+  ]);
+  assert.deepEqual(parseReply('| A |\n|---|\n\n| B |\n|---|'), [
+    table([null], [[text('A')]]), table([null], [[text('B')]]),
+  ]);
+});
+
+test('recognizes tables in quotes and on indented, same-line, or post-list starts', () => {
+  const expected = table([null, null], [[text('A')], [text('B')]], [[[text('a')], [text('b')]]]);
+  assert.deepEqual(parseReply('> | A | B |\n> |---|---|\n> |a|b|'), [{type: 'quote', blocks: [expected]}]);
+  assert.deepEqual(parseReply('- item\n  | A | B |\n  |---|---|\n  |a|b|'), [list(false, 1, item('item', expected))]);
+  assert.deepEqual(parseReply('- | A | B |\n  |---|---|\n  |a|b|'), [list(false, 1, {inline: [], children: [expected]})]);
+  assert.deepEqual(parseReply('- item\n| A | B |\n|---|---|\n|a|b|'), [list(false, 1, item('item')), expected]);
+});
+
+test('requires a complete matching delimiter and gives existing block markers precedence', () => {
+  assert.deepEqual(parseReply('| A | B |\n|---|'), [paragraph(text('| A | B |\n|---|'))]);
+  assert.deepEqual(parseReply('| A |\n---'), [paragraph(text('| A |')), {type: 'hr'}]);
+  assert.deepEqual(parseReply('| A |\n|---|\n# heading |'), [table([null], [[text('A')]]), heading(1, 'heading |')]);
+  assert.deepEqual(parseReply('| A | B |\n|---|:'), [paragraph(text('| A | B |\n|---|:'))]);
+});
+
+test('splits table cells at structural pipes and decodes escaped pipes once', () => {
+  const source = '| ``a`|b`` | `unmatched | a\\|b | c\\\\| d\\\\\\|e |\n|---|---|---|---|---|';
+  assert.deepEqual(parseReply(source), [table([null, null, null, null, null], [
+    [code('a`|b')], [text('`unmatched')], [text('a|b')], [text('c\\')], [text('d\\|e')],
+  ])]);
+  assert.deepEqual(parseReply('| `a\\|b` |\n|---|'), [table([null], [[code('a|b')]])]);
+});
+
+test('bounds table cells and columns and preserves excess material', () => {
+  const column = '| A |\n|---|\n' + '| a |\n'.repeat(20000);
+  const blocks = parseReply(column);
+  assert.equal(blocks[0].rows.length, 19999);
+  assert.deepEqual(blocks[1], paragraph(text('| a |')));
+  const wide = 'A|'.repeat(1000) + 'A\n' + '---|'.repeat(1000) + '---';
+  assert.deepEqual(parseReply(wide), [paragraph(text(wide))]);
+});
+
+test('normalizes links with angle destinations, titles, IDNs and balanced parentheses', () => {
+  assert.deepEqual(parseReply('[a](hTtP://Example.org) [b](HTTPS://x.org/p "title") [c](<https://例子.测试>) [d](https://x.org/Python_(language)).'), [
+    paragraph(link('http://example.org/', text('a')), text(' '), link('https://x.org/p', text('b')), text(' '),
+      link('https://xn--fsqu00a.xn--0zwm56d/', text('c')), text(' '), link('https://x.org/Python_(language)', text('d')), text('.')),
+  ]);
+});
+
+test('consumes every rejected link or image as one literal token', () => {
+  for (const url of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'data:text/html,x', 'file:///x', 'mailto:a@x.org',
+    '/relative', 'https://user:pass@x.org', 'https://@x.org', 'HTTPS://user@x.org/a', 'https://x.org\\@other.org', 'ht\ttps://x.org', 'htt\nps://x.org',
+    'https://', 'https:///path', 'https://x.org/' + 'a'.repeat(2048), 'https://x.org/((nested))', 'https://x.org/a b']) {
+    for (const label of ['[https://example.org]', '![**alt**]']) {
+      const source = `${label}(${url})`;
+      assert.deepEqual(parseReply(source), [paragraph(text(source))]);
+    }
+  }
+});
+
+test('renders images as link text and suppresses link forms in formatted link labels', () => {
+  assert.deepEqual(parseReply('![a](https://x.org) ![](https://x.org) [**see [other](https://a.org) ![alt](https://b.org) <https://c.org> https://d.org `code`**](https://x.org)'), [
+    paragraph(link('https://x.org/', text('Image: a')), text(' '), link('https://x.org/', text('Image: https://x.org/')), text(' '),
+      link('https://x.org/', strong(text('see [other](https://a.org) ![alt](https://b.org) <https://c.org> https://d.org '), code('code')))),
+  ]);
+  assert.deepEqual(parseReply('\\[literal](https://x.org)'), [paragraph(text('[literal]('), link('https://x.org/', text('https://x.org')), text(')'))]);
+});
+
+test('autolinks HTTP URLs while preserving punctuation, emphasis, code and Unicode text', () => {
+  assert.deepEqual(parseReply('<https://x.org> https://x.org/path.,:;!?\'" https://x.org/Python_(language)). https://x.org/路径。后 abchttps://x.org www.x.org `https://x.org` **https://example.org/a_b** https://x.org/file_'), [
+    paragraph(link('https://x.org/', text('https://x.org')), text(' '), link('https://x.org/path', text('https://x.org/path')), text('.,:;!?\'" '),
+      link('https://x.org/Python_(language)', text('https://x.org/Python_(language)')), text('). '),
+      link('https://x.org/%E8%B7%AF%E5%BE%84', text('https://x.org/路径')), text('。后 abchttps://x.org www.x.org '), code('https://x.org'), text(' '),
+      strong(link('https://example.org/a_b', text('https://example.org/a_b'))), text(' '), link('https://x.org/file_', text('https://x.org/file_'))),
+  ]);
+});
+
+test('autolinks a URL written directly after Chinese, Japanese or Korean text', () => {
+  assert.deepEqual(parseReply('网址是https://example.com。谢谢 サイトhttps://a.jp 주소https://b.kr cafébhttps://c.fr'), [
+    paragraph(text('网址是'), link('https://example.com/', text('https://example.com')), text('。谢谢 サイト'),
+      link('https://a.jp/', text('https://a.jp')), text(' 주소'), link('https://b.kr/', text('https://b.kr')),
+      text(' cafébhttps://c.fr')),
+  ]);
+});
+
+test('keeps rejected angle destinations atomic, including across lines', () => {
+  const source = '<https://x.org/\npath> <https://user:pass@x.org/> <https://@x.org/> <https://x.org/\u0001x>';
+  assert.deepEqual(parseReply(source), [paragraph(text(source))]);
+  assert.deepEqual(parseReply('See https://@x.org and https://x.org/a@b.'), [
+    paragraph(text('See https://@x.org and '), link('https://x.org/a@b', text('https://x.org/a@b')), text('.')),
+  ]);
+});
+
+test('keeps an unfinished link visible when a reply stops', () => {
+  assert.deepEqual(parseReply('[Python](https://www.pyth'), [
+    paragraph(text('[Python]('), link('https://www.pyth/', text('https://www.pyth'))),
+  ]);
+});
+
+test('keeps megabyte-scale malformed sources in one paragraph', () => {
+  for (const pattern of ['[', '](', '|', '`|', '\\|', 'http://', 'https://a.b/(((', '![', '<https://', '[a](https://x.org/']) {
+    const source = pattern.repeat(Math.ceil(1000000 / pattern.length));
+    const blocks = parseReply(source);
+    assert.equal(blocks.length, 1, pattern);
+    assert.equal(blocks[0].type, 'paragraph', pattern);
+    if (pattern === '[') assert.deepEqual(blocks, [paragraph(text(source))]);
+  }
 });
 
 const exchange = value => [{role: 'user', content: value}, {role: 'assistant', content: 'answer'}];

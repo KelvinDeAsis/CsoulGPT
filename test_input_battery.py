@@ -114,6 +114,18 @@ class CaseTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(suggested_language(turn.prompt, turn.language), turn.suggest)
 
+    def test_table_and_link_cases_match_what_the_browser_renders(self):
+        cases = build_cases()
+        table, link = cases["table"][0], cases["link"][0]
+        self.check_patterns(table, "Here it is:\n| Drink | Caffeine |\n|:---|---:|\n| Tea | Less |", True)
+        self.check_patterns(table, "Drink | Caffeine\n--- | ---\nTea | Less", True)
+        self.check_patterns(table, "Tea | Coffee\nTea has less caffeine.", False)
+        self.check_patterns(link, "Visit [Python](https://www.python.org).", True)
+        self.check_patterns(link, "Visit python.org for details.", False)
+
+    def check_patterns(self, turn, text, passes):
+        self.assertEqual(check_turn(turn, result(text)), [] if passes else ["expect"])
+
     def test_paste_cases_sit_on_the_expected_side_of_the_context_limit(self):
         cases = build_cases()
         for name, length in [("paste-12k", 12000), ("paste-29k", 29000)]:

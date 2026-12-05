@@ -201,12 +201,33 @@ function startChat() {
 
   function renderInline(node, runs) {
     for (const run of runs) {
-      const element = document.createElement(run.type === 'text' ? 'span' : run.type);
-      if (run.type === 'text') element.className = 'reply-text';
+      let element;
+      if (run.type === 'link') {
+        element = document.createElement('a');
+        element.href = run.href;
+        element.target = '_blank';
+        element.rel = 'noopener noreferrer';
+        element.referrerPolicy = 'no-referrer';
+      } else {
+        element = document.createElement(run.type === 'text' ? 'span' : run.type);
+        if (run.type === 'text') element.className = 'reply-text';
+      }
       if (run.children) renderInline(element, run.children);
       else element.textContent = run.text;
       node.append(element);
     }
+  }
+
+  function renderTableRow(section, cells, align, header = false) {
+    const row = document.createElement('tr');
+    for (const [column, runs] of cells.entries()) {
+      const cell = document.createElement(header ? 'th' : 'td');
+      if (header) cell.scope = 'col';
+      if (align[column]) cell.style.textAlign = align[column];
+      renderInline(cell, runs);
+      row.append(cell);
+    }
+    section.append(row);
   }
 
   function renderBlocks(node, blocks) {
@@ -245,6 +266,18 @@ function startChat() {
           element = document.createElement('blockquote');
           renderBlocks(element, block.blocks);
           break;
+        case 'table': {
+          element = document.createElement('div');
+          element.className = 'table-wrap';
+          const table = document.createElement('table');
+          const head = document.createElement('thead');
+          const body = document.createElement('tbody');
+          renderTableRow(head, block.header, block.align, true);
+          for (const row of block.rows) renderTableRow(body, row, block.align);
+          table.append(head, body);
+          element.append(table);
+          break;
+        }
       }
       node.append(element);
     }
@@ -259,6 +292,8 @@ function startChat() {
     button.addEventListener('click', onClick);
     return button;
   }
+
+  const parsedReplies = new WeakMap();
 
   function renderThread() {
     const chat = active;
@@ -282,7 +317,12 @@ function startChat() {
         streaming.textContent = text || '…';
         reply.append(streaming);
       } else {
-        renderBlocks(reply, window.CsoulMarkdown.parseReply(text));
+        let parsed = parsedReplies.get(turn);
+        if (parsed?.text !== text) {
+          parsed = {text, blocks: window.CsoulMarkdown.parseReply(text)};
+          parsedReplies.set(turn, parsed);
+        }
+        renderBlocks(reply, parsed.blocks);
         let restartLanguage;
         if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
           const retry = turn.error || !turn.answer;
