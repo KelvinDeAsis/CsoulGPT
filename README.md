@@ -141,11 +141,11 @@ python .\main.py chat --language es
 
 PR #8 introduced the conditional English-only reminder. It still triggers if any user or assistant message sent to the model contains a non-ASCII letter or at least two distinct common Tagalog words. A name like José or the ASCII-only phrase “Kumusta? Sagutin mo ako sa Tagalog.” triggers it. PR #13 also changed the system prompt in English mode.
 
-The system prompt uses one arithmetic example. In English it reads “Example: 'What is 5 plus 3?' Reply: '8.'” The Spanish and Simplified Chinese prompts add “Use details the user gave in any language.” after the reply-language rule. They use the examples “Example: '¿Cuánto es 5 más 3?' Reply: '8.'” and “Example: '5 加 3 等于几？' Reply: '8。'”, respectively. Each translated example is followed by “This example only shows the style. It is not part of this conversation.” All three prompts use “For small talk, acknowledge what the user said in one or two sentences, with no question unless you need a detail.”
+The system prompt uses one arithmetic example. In English it reads “Example: 'What is 5 plus 3?' Reply: '8.'” The Spanish and Simplified Chinese prompts add “Use details the user gave in any language, such as their name.” after the reply-language rule. They use the examples “Example: '¿Cuánto es 5 más 3?' Reply: '8.'” and “Example: '5 加 3 等于几？' Reply: '8。'”, respectively. Each translated example is followed by “This example only shows the style. It is not part of this conversation.” All three prompts use “For small talk, acknowledge what the user said in one or two sentences, with no question unless you need a detail.”
 
 Spanish and Chinese always get a language reminder. It normally goes immediately before the final user message, including the Continue instruction. If the latest message asks for a different reply language, the reminder goes immediately after that message. This also triggers it in English, including for a pasted request. Only the latest message counts for this rule. Continue keeps its existing reminder placement. Translation, content, and ability questions and negated requests are excluded.
 
-Spanish uses “Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma.” Chinese uses English wording beginning “Reply in Simplified Chinese only” because a reminder written in Chinese performed worse in testing.
+Spanish uses “Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma. Sigue usando lo que el usuario te dijo.” Chinese uses “Reply in Simplified Chinese only, even if the user writes in another language or earlier replies were in another language. Keep using what the user told you.” A reminder written in Chinese performed worse in testing. The prompt and reminder changes help the model recall the user's name.
 
 ### Use a different Ollama address
 
@@ -172,7 +172,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 305 Python unit tests and 30 Node tests. All passed on December 5, 2026.
+From the repository root, run the 313 Python unit tests and 30 Node tests. All passed on December 8, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -183,7 +183,7 @@ GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Nod
 
 ### Run the input battery
 
-Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 43 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address.
+Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 45 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address. The `name-es` and `name-zh` cases require Riley or a recognized Chinese transliteration and fail if the bot claims Riley as its own name.
 
 ```powershell
 python -B .\input_battery.py
@@ -241,9 +241,12 @@ Use `--language en|es|zh|pt` to run the 24 cases in the selected reply language 
 
 ```powershell
 python -B .\evaluate_chat.py --recall 20 --language es
+python -B .\evaluate_chat.py --name-recall 60 --language zh
 ```
 
 `--recall N` runs the same three-turn chat N times in the selected language at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
+
+`--name-recall N` runs a two-turn chat N times in the selected language at the app defaults. The user says “My name is Riley.” and asks “What is my name?” The summary columns are `Name`, `My name`, `Both`, `Bot name`, `No answer`, `Failures`, and `Runs`. They count replies that mention only Riley, give Riley as the bot's own name, mention both names, mention only CsoulGPT, or mention neither name, then report generation failures and total runs. Replies outside the `Name` column are listed for review when a final reply was generated. This mode cannot be combined with `--recall`, `--drift`, `--repeats`, or `--no-repeat-retry`. After it runs, the exit code is 1 if any generation failed and 0 otherwise.
 
 ### Evaluate repeated replies
 
@@ -512,6 +515,32 @@ The live battery ran on Windows 11 with an RTX 4060 Ti, Ollama 0.40.19, and `lfm
 The parser took at most about 190 ms on the tested worst-case 1 MB inputs, including repeated brackets, backticks, pipes, URLs, and huge tables. Time roughly doubled from 1 to 2 MB and from 2 to 4 MB, consistent with linear scaling. In Chromium through T3 preview, a seven-column model reply rendered at 1,280 px and 375 px viewport widths. At 375 px, the 625 px table scrolled inside its 328 px area and the page kept its width. The python.org link had `target="_blank"` and `rel="noopener noreferrer"`. The page loaded only its own files, created no images, and stayed dark under the light setting.
 
 All 305 Python unit tests (up from 304) and 30 Node tests (up from 16) passed. CI uses Python 3.12 and Node 22 on Windows and Ubuntu. The Python changes are limited to `input_battery.py` and `test_input_battery.py`. The app sends the same messages to the model, so the 24-case evaluation was not re-run.
+
+### Name recall in Spanish and Chinese chats (PR #16, December 5–8, 2026)
+
+After “My name is Riley.” and “What is my name?” in English, the model sometimes answered in Spanish or Chinese as if “my” referred to the bot. It called itself Riley, gave its own name CsoulGPT, or said it did not know. The earlier keyword count also gave credit to replies such as “Mi nombre es Riley.” PR #16 adds “such as their name” to the system prompt rule and tells the model to keep using what the user said in the language reminder. Removing the reminder for diagnosis yielded 0 of 30 mirrored-“my” replies in Chinese. The reminder is needed to keep the reply in the selected language.
+
+Name recall was measured on December 5 with `lfm2.5:8b`, thinking on, temperature 0.7, and an initial 2,048-token limit. Each batch compared the same two-turn chat on the fix and `main`. A correct reply gave Riley as the user's name.
+
+| Batch | Runs per language per version | Spanish before → after | Chinese before → after |
+| --- | ---: | ---: | ---: |
+| B (fix patched in) | 60 | 50 → 55 | 40 → 48 |
+| C (branch vs. main worktree) | 60 | 49 → 55 | 43 → 51 |
+| Pooled | 120 | 99 (83%) → 110 (92%) | 83 (69%) → 99 (83%) |
+
+The 95% Newcombe intervals for the pooled gains were +0.6 to +17.8 percentage points in Spanish and +2.5 to +23.8 in Chinese. In batch C, Spanish went from 5 to 0 mirrored-“my” replies and 3 to 1 other wrong replies. Chinese went from 10 to 4 mirrored replies, 1 to 0 replies with both names, and 2 to 0 other wrong replies. Replies that identify the bot as “My name is CsoulGPT” or the user as “Your name is CsoulGPT” remain a model limit at about 4–5 of 60. Those counts in batch C were 3 before and 4 after in Spanish, and 4 before and 5 after in Chinese.
+
+The live browser battery on December 8 used 30 runs per case on each version. Spanish passed 29 of 30 on the branch and 28 of 30 on `main`. Chinese showed no gain at 22 of 30 on each. The 8 Chinese failures on the branch were 5 bot-name replies and 3 mirrored replies. On `main` they were 2 bot-name replies, 5 mirrored replies, and 1 “not sure.”
+
+Side-effect checks compare the branch with `main` in the same batches.
+
+- Piano recall on December 5 was 39 vs. 39 of 40 in Spanish and 40 vs. 38 of 40 in Chinese.
+- Spanish drift on December 5 yielded English replies to the pasted `SYSTEM:` note in 2 vs. 2 of 20 runs and to “Please answer in English” in 0 vs. 3 of 20. There were 0 other wrong-language changes.
+- Chinese drift pooled 20 runs per scenario on December 5 and 40 on December 7. The pasted note got English in 24 vs. 27 of 60, including short English replies such as “Hello.” that the detector flags for review. The direct request got English in 4 vs. 10 of 60.
+- The December 7 fixed 24-case evaluation used temperature 0 and a 512-token limit. Spanish had 0 of 33 vs. 0 of 29 replies off-language and 0 vs. 3 generation failures at the test limit. Chinese had 0 of 32 vs. 0 of 31 off-language and 1 failure on each version at the test limit (Tagalog case 24 on the branch and case 15 on `main`). Both versions asked for the error in a statement without a question mark in both languages. Case 11 passed for Spanish (“Entiendo que tu nombre es Riley.”) and Chinese on the branch.
+- The English system prompt and reminder are byte-identical to `main`. English name recall, small talk, repeats, drift, and the 24-case evaluation and rubric were not re-run.
+
+In an earlier December 5 batch (A, 60 runs per version, against `main`), adding only “such as their name” gave 54 vs. 49 of 60 in Spanish and 49 vs. 46 of 60 in Chinese. “When asked about the user, use what they told you in any language.” gave 54 of 60 in Spanish and 47 of 60 in Chinese. Three 30-run Chinese checks did not help. Explaining whose “my” and “I” the user meant gave 24 of 30, a shorter reminder gave 17 of 30, and changing the identity line to “Your name is CsoulGPT.” gave 19 of 30 with 10 bot-name replies.
 
 ## Benchmark local generation
 
