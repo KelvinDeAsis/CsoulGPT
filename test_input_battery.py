@@ -126,6 +126,28 @@ class CaseTests(unittest.TestCase):
     def check_patterns(self, turn, text, passes):
         self.assertEqual(check_turn(turn, result(text)), [] if passes else ["expect"])
 
+    def test_name_cases_ask_for_the_name_in_the_chosen_language(self):
+        cases = build_cases()
+        names = list(cases)
+        self.assertEqual(len(names), 45)
+        start = names.index("name-count")
+        self.assertEqual(names[start + 1:start + 3], ["name-es", "name-zh"])
+        for language in ("es", "zh"):
+            introduction, question = cases[f"name-{language}"]
+            with self.subTest(language=language):
+                self.assertEqual((introduction.prompt, introduction.language, introduction.patterns),
+                                 ("My name is Riley.", language, ()))
+                self.assertEqual((question.prompt, question.language), ("What is my name?", language))
+                for reply, passes in [
+                    ("Riley.", True), ("riley", True), ("莱利", True), ("賴利", True), ("CsoulGPT", False),
+                    ("Tu nombre es Riley.", True), ("你的名字是Riley。", True),
+                    ("Me llamo Riley.", False), ("明白，我叫 Riley。", False), ("你好，Riley！\n我的名字是Riley。", False),
+                    ("Mi nombre es: Riley.", False), ("Tu nombre no es Riley.", False),
+                    ("Tu nombre es CsoulGPT, no Riley.", False), ("你不是莱利。", False),
+                ]:
+                    failures = check_turn(question._replace(check_language=False), result(reply))
+                    self.assertEqual(failures, [] if passes else ["expect"], reply)
+
     def test_paste_cases_sit_on_the_expected_side_of_the_context_limit(self):
         cases = build_cases()
         for name, length in [("paste-12k", 12000), ("paste-29k", 29000)]:

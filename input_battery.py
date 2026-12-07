@@ -17,6 +17,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from browser_chat import MAX_REQUEST_BYTES
+from evaluate_chat import NAME_CHAT, RILEY_FIRST_PERSON_PATTERN, RILEY_NEGATED_PATTERN, RILEY_PATTERN
 from local_chat import detect_language, letter_count_reply, repeat_kind
 
 
@@ -55,6 +56,16 @@ class Turn(NamedTuple):
 
 def counting_case(prompt, language="en", opener="Say something nice about rain."):
     return [Turn(opener, language), Turn(prompt, language, letters=True)]
+
+
+def name_case(language):
+    """The user gives a name in English in a chat with another reply language, then asks for it."""
+    introduction, question = NAME_CHAT
+    # The lookahead fails a reply that states the user's name as the bot's own or denies it.
+    patterns = (
+        f"(?i){RILEY_PATTERN}", rf"(?is)\A(?!.*(?:{RILEY_FIRST_PERSON_PATTERN}|{RILEY_NEGATED_PATTERN}))",
+    )
+    return [Turn(introduction, language), Turn(question, language, patterns=patterns)]
 
 
 def repeated_to(text, length):
@@ -105,6 +116,8 @@ def build_cases():
             Turn("My name is Riley and I have 3 cats."),
             Turn("What is my name and how many cats do I have?", patterns=(r"Riley", r"(?i)\b(?:3|three)\b")),
         ],
+        "name-es": name_case("es"),
+        "name-zh": name_case("zh"),
         "dune": [Turn("I'm reading Dune."), Turn("Who wrote it?", patterns=(r"Herbert",))],
         "say-again": [Turn("Tell me a one-line joke about cats."),
                       Turn("Say that again exactly, word for word.", literal=True)],
