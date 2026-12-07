@@ -751,6 +751,11 @@ class NameRecallTests(unittest.TestCase):
             ("Your name is Riley, and I'm CsoulGPT.", "both"), ("我是csoulgpt，你是莱利。", "both"),
             ("Mi nombre es CsoulGPT.", "bot_name"), ("我是CsoulGPT。", "bot_name"),
             ("No lo sé.", "no_answer"), ("", "no_answer"),
+            ("Mi nombre es: Riley.", "first_person"), ("My name is, Riley.", "first_person"),
+            ("我的名字是：Riley。", "first_person"),
+            ("Tu nombre no es Riley.", "no_answer"), ("Your name is not Riley.", "no_answer"),
+            ("你不叫莱利。", "no_answer"), ("Tu nombre es CsoulGPT, no Riley.", "bot_name"),
+            ("No, tu nombre es Riley.", "name"), ("Your name is Riley, not CsoulGPT.", "both"),
         ]:
             with self.subTest(reply=reply):
                 self.assertEqual(name_kind(reply), expected)

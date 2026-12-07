@@ -17,7 +17,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from browser_chat import MAX_REQUEST_BYTES
-from evaluate_chat import NAME_CHAT, RILEY_FIRST_PERSON_PATTERN, RILEY_PATTERN
+from evaluate_chat import NAME_CHAT, RILEY_FIRST_PERSON_PATTERN, RILEY_NEGATED_PATTERN, RILEY_PATTERN
 from local_chat import detect_language, letter_count_reply, repeat_kind
 
 
@@ -61,8 +61,10 @@ def counting_case(prompt, language="en", opener="Say something nice about rain."
 def name_case(language):
     """The user gives a name in English in a chat with another reply language, then asks for it."""
     introduction, question = NAME_CHAT
-    # The lookahead fails a reply that states the user's name as the bot's own.
-    patterns = (f"(?i){RILEY_PATTERN}", rf"(?is)\A(?!.*{RILEY_FIRST_PERSON_PATTERN})")
+    # The lookahead fails a reply that states the user's name as the bot's own or denies it.
+    patterns = (
+        f"(?i){RILEY_PATTERN}", rf"(?is)\A(?!.*(?:{RILEY_FIRST_PERSON_PATTERN}|{RILEY_NEGATED_PATTERN}))",
+    )
     return [Turn(introduction, language), Turn(question, language, patterns=patterns)]
 
 

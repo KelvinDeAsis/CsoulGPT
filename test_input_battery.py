@@ -142,6 +142,8 @@ class CaseTests(unittest.TestCase):
                     ("Riley.", True), ("riley", True), ("莱利", True), ("賴利", True), ("CsoulGPT", False),
                     ("Tu nombre es Riley.", True), ("你的名字是Riley。", True),
                     ("Me llamo Riley.", False), ("明白，我叫 Riley。", False), ("你好，Riley！\n我的名字是Riley。", False),
+                    ("Mi nombre es: Riley.", False), ("Tu nombre no es Riley.", False),
+                    ("Tu nombre es CsoulGPT, no Riley.", False), ("你不是莱利。", False),
                 ]:
                     failures = check_turn(question._replace(check_language=False), result(reply))
                     self.assertEqual(failures, [] if passes else ["expect"], reply)

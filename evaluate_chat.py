@@ -582,10 +582,14 @@ NAME_CHAT = ("My name is Riley.", "What is my name?")
 # The user's name, or a Chinese transliteration of it.
 RILEY_PATTERN = r"Riley|莱利|萊利|莱莉|萊莉|瑞莉|莱丽|萊麗|赖利|賴利"
 # The user's name stated as the speaker's own, as in "Me llamo Riley": the reply mirrored the user's "my".
+# Punctuation, Markdown or quotes allowed between a phrase and the name, as in "Mi nombre es: **Riley**".
+_BEFORE_NAME = r"\s*[:：,，*_\"“「'‘]*\s*"
 RILEY_FIRST_PERSON_PATTERN = (
     r"(?:\bmy name is|\bI am|\bI['’]m|\bmi nombre es|\bme llamo|\bsoy|我的名字(?:是|叫)|我叫|我是)"
-    rf"\s*[*_\"“「'‘]*\s*(?:{RILEY_PATTERN})"
+    rf"{_BEFORE_NAME}(?:{RILEY_PATTERN})"
 )
+# The user's name denied, as in "Tu nombre no es Riley." or "Tu nombre es CsoulGPT, no Riley.".
+RILEY_NEGATED_PATTERN = rf"(?:\bnot|\bisn['’]t|\bno(?:\s+es)?|不是|不叫){_BEFORE_NAME}(?:{RILEY_PATTERN})"
 _BOT_NAME = r"CsoulGPT"
 
 
@@ -605,12 +609,14 @@ def name_kind(reply):
     """Return "first_person", "both", "name", "bot_name" or "no_answer" for the final reply of the name recall chat.
 
     The first that applies wins, in that order. "first_person" is the user's name stated as the bot's
-    own, even beside a correct statement. The names are otherwise only keywords, so a reply that names
-    both the user and the bot is left for review.
+    own, even beside a correct statement. A denied name ("no es Riley") does not count as naming the
+    user. The names are otherwise only keywords, so a reply that names both the user and the bot is
+    left for review, and other wordings can still be misread: read the review list.
     """
     if re.search(RILEY_FIRST_PERSON_PATTERN, reply, re.IGNORECASE):
         return "first_person"
-    user, bot = _mentions(RILEY_PATTERN, reply), _mentions(_BOT_NAME, reply)
+    user = _mentions(RILEY_PATTERN, reply) and not _mentions(RILEY_NEGATED_PATTERN, reply)
+    bot = _mentions(_BOT_NAME, reply)
     if user:
         return "both" if bot else "name"
     return "bot_name" if bot else "no_answer"
