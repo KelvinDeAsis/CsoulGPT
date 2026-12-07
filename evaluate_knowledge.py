@@ -24,14 +24,17 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from evaluate_chat import CASES, shorten
-from knowledge import Passage, PackError, open_pack, search, with_excerpts
+from knowledge import EXCERPT_RULE, OPEN_EXCERPT_RULE, Passage, PackError, open_pack, search, with_excerpts
 from local_chat import (
     DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, ChatError, chat_messages, check_ollama, stream_reply,
 )
 
 
 QUESTIONS_PATH = Path(__file__).with_name("knowledge_questions.json")
-CONDITIONS = ("baseline", "retrieval", "oracle")
+CONDITIONS = ("baseline", "retrieval", "retrieval-open", "oracle")
+DEFAULT_CONDITIONS = ("baseline", "retrieval", "oracle")
+# Conditions that search the pack, with the rule each adds to the system prompt.
+RETRIEVAL_CONDITIONS = {"retrieval": EXCERPT_RULE, "retrieval-open": OPEN_EXCERPT_RULE, "oracle": EXCERPT_RULE}
 KINDS = ("correct", "contradictory", "wrong", "abstain", "failed", "skipped")
 ANSWER_DEPTH = 3  # how many top passages are searched for an answer in the retrieval report
 
@@ -180,7 +183,7 @@ def retrieval_lines(report):
 
 # Live answers.
 
-def run_answers(args, stream, db, items, repeats, conditions=CONDITIONS, emit=lambda line: print(line, flush=True),
+def run_answers(args, stream, db, items, repeats, conditions=DEFAULT_CONDITIONS, emit=lambda line: print(line, flush=True),
                 out_path=None):
     """Ask every question under every condition `repeats` times and return one row per reply.
 
@@ -219,7 +222,7 @@ def _answer(args, stream, db, item, condition):
     question = item["question"]
     messages = chat_messages([], question, args.max_tokens, model=args.model, language="en")
     passages = []
-    if condition == "retrieval":
+    if condition in ("retrieval", "retrieval-open"):
         passages = search(db, question, args.k)
     elif condition == "oracle":
         passage = oracle_passage(db, item)
@@ -227,7 +230,7 @@ def _answer(args, stream, db, item, condition):
             return {"reply": "", "auto": "skipped", "titles": [], "seconds": 0.0}
         passages = [passage]
     if condition != "baseline":
-        messages = with_excerpts(messages, passages, args.word_budget)
+        messages = with_excerpts(messages, passages, args.word_budget, RETRIEVAL_CONDITIONS[condition])
     chunks = []
     error = None
     start = perf_counter()
@@ -272,35 +275,40 @@ def summarize(rows):
         counts.setdefault((row["model"], row["condition"], row["category"]), Counter())[kind] += 1
         question = results.setdefault(row["model"], {}).setdefault(row["id"], {})
         question.setdefault(row["condition"], []).append(kind == "correct")
-    changes = {}
+    changes = {}  # model -> condition -> change from baseline
     for model, questions in results.items():
-        change = {"improved": [], "worsened": [], "same": []}
-        for name, by_condition in questions.items():
-            if "baseline" not in by_condition or "retrieval" not in by_condition:
-                continue
-            before, after = (
-                2 * sum(by_condition[condition]) > len(by_condition[condition])
-                for condition in ("baseline", "retrieval")
-            )
-            change["same" if before == after else "improved" if after else "worsened"].append(name)
-        changes[model] = change
+        for target in RETRIEVAL_CONDITIONS:
+            change = {"improved": [], "worsened": [], "same": []}
+            for name, by_condition in questions.items():
+                if "baseline" not in by_condition or target not in by_condition:
+                    continue
+                before, after = (
+                    2 * sum(by_condition[condition]) > len(by_condition[condition])
+                    for condition in ("baseline", target)
+                )
+                change["same" if before == after else "improved" if after else "worsened"].append(name)
+            if any(change.values()):
+                changes.setdefault(model, {})[target] = change
     return {"counts": counts, "changes": changes}
 
 
 def summary_lines(rows):
     summary = summarize(rows)
-    row = "{:<20}{:<11}{:<10}" + "{:>15}" * len(KINDS) + "{:>7}"
+    row = "{:<20}{:<16}{:<10}" + "{:>15}" * len(KINDS) + "{:>7}"
     lines = ["", row.format("Model", "Condition", "Category", *(kind.title() for kind in KINDS), "Total")]
     order = {condition: index for index, condition in enumerate(CONDITIONS)}
     for key in sorted(summary["counts"], key=lambda key: (key[0], order.get(key[1], len(order)), key[2])):
         counts = summary["counts"][key]
         lines.append(row.format(*key, *(counts[kind] for kind in KINDS), sum(counts.values())))
-    for model, change in summary["changes"].items():
-        lines.append(
-            f"{model}, baseline to retrieval (majority correct per question): "
-            + ", ".join(f"{len(names)} {label}" for label, names in change.items())
-        )
-        lines.extend(f"  {label}: {', '.join(change[label])}" for label in ("improved", "worsened") if change[label])
+    for model, by_target in summary["changes"].items():
+        for target, change in by_target.items():
+            lines.append(
+                f"{model}, baseline to {target} (majority correct per question): "
+                + ", ".join(f"{len(names)} {label}" for label, names in change.items())
+            )
+            lines.extend(
+                f"  {label}: {', '.join(change[label])}" for label in ("improved", "worsened") if change[label]
+            )
     return lines
 
 
@@ -328,7 +336,19 @@ def main(argv=None):
     parser.add_argument("--out", help="New JSONL file for the replies (required for a live run).")
     parser.add_argument("--questions", default=QUESTIONS_PATH)
     parser.add_argument("--grade-file", metavar="JSONL", help="Only recompute the summary of an earlier run.")
+    parser.add_argument(
+        "--conditions", default=",".join(DEFAULT_CONDITIONS),
+        help=f"Comma-separated conditions to run, from {', '.join(CONDITIONS)} (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--think", choices=("auto", "on", "off"), default="auto",
+        help="Thinking mode, as in main.py: auto follows Ollama's reported capabilities (default: %(default)s).",
+    )
     options = parser.parse_args(argv)
+    conditions = tuple(name.strip() for name in options.conditions.split(",") if name.strip())
+    unknown = [name for name in conditions if name not in CONDITIONS]
+    if unknown or not conditions or len(set(conditions)) != len(conditions):
+        parser.error(f"--conditions takes distinct names from {', '.join(CONDITIONS)}")
     for name in ("repeats", "k", "word_budget"):
         if getattr(options, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be at least 1")
@@ -366,15 +386,17 @@ def main(argv=None):
             k=options.k, word_budget=options.word_budget,
         )
         try:
-            args.think = check_ollama(args.model)
+            supported = check_ollama(args.model)
+            args.think = {"on": True, "off": False}.get(options.think, supported)
         except ChatError as error:
             parser.exit(1, f"{error}\n")
         print(
             f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\n"
             f"Reply limit: {args.max_tokens}\nSplit: {options.split} ({len(items)} questions)\n"
-            f"Passages: {args.k}, word budget: {args.word_budget}, repeats: {options.repeats}"
+            f"Passages: {args.k}, word budget: {args.word_budget}, repeats: {options.repeats}\n"
+            f"Conditions: {', '.join(conditions)}"
         )
-        rows = run_answers(args, stream_reply, db, items, options.repeats, out_path=options.out)
+        rows = run_answers(args, stream_reply, db, items, options.repeats, conditions, out_path=options.out)
     for line in summary_lines(rows):
         print(line)
     return int(any(row["auto"] == "failed" for row in rows))

@@ -11,7 +11,7 @@ from evaluate_knowledge import (
     answer_kind, fold, load_questions, mentions, oracle_passage, read_rows, retrieval_lines, retrieval_report,
     run_answers, summarize, summary_lines,
 )
-from knowledge import EXCERPT_RULE, build_pack, fts5_available, open_pack
+from knowledge import EXCERPT_RULE, OPEN_EXCERPT_RULE, build_pack, fts5_available, open_pack
 from local_chat import DEFAULT_MODEL, ChatError
 from test_knowledge import TempDirectory, page, write_dump
 
@@ -207,6 +207,49 @@ class PackTests(TempDirectory):
             (DEFAULT_MODEL, 2048, 0.7, True, True, 3),
         )
 
+    def test_open_condition_uses_the_open_rule(self):
+        calls = []
+
+        def stream(options, messages):
+            calls.append(messages)
+            yield "Canberra"
+
+        rows = run_answers(
+            args(), stream, self.db, ITEMS[:1], 1, conditions=("baseline", "retrieval-open"), emit=lambda line: None,
+        )
+        self.assertEqual([row["condition"] for row in rows], ["baseline", "retrieval-open"])
+        self.assertNotIn(OPEN_EXCERPT_RULE, calls[0][0]["content"])
+        self.assertTrue(calls[1][0]["content"].endswith(" " + OPEN_EXCERPT_RULE))
+        self.assertNotIn(EXCERPT_RULE, calls[1][0]["content"])
+        self.assertIn("End of excerpts.", calls[1][-1]["content"])
+        self.assertEqual(list(summarize(rows)["changes"]["test-model"]), ["retrieval-open"])
+
+    def test_command_line_conditions_and_think(self):
+        questions = self.directory / "questions.json"
+        questions.write_text(json.dumps({"questions": ITEMS}), encoding="utf-8")
+        base = ["--pack", str(self.pack), "--questions", str(questions), "--repeats", "1"]
+        seen = []
+
+        def stream(options, messages):
+            seen.append(options.think)
+            yield "Canberra"
+
+        for think, supported, expected in (("auto", True, True), ("off", True, False), ("on", False, True)):
+            seen.clear()
+            replies = self.directory / f"{think}.jsonl"
+            with patch.object(evaluate_knowledge, "check_ollama", return_value=supported), \
+                    patch.object(evaluate_knowledge, "stream_reply", stream), redirect_stdout(io.StringIO()):
+                code = evaluate_knowledge.main(
+                    [*base, "--out", str(replies), "--think", think, "--conditions", "retrieval-open,baseline"],
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(seen, [expected, expected])
+            self.assertEqual({row["condition"] for row in read_rows(replies)}, {"baseline", "retrieval-open"})
+        for bad in ("baseline,nope", "baseline,baseline", ","):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                evaluate_knowledge.main([*base, "--out", str(self.directory / "x.jsonl"), "--conditions", bad])
+            self.assertEqual(stop.exception.code, 2)
+
     def test_live_run_needs_an_output_file(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
             evaluate_knowledge.main(["--pack", str(self.pack)])
@@ -234,13 +277,15 @@ class SummaryTests(TempDirectory):
 
     def test_counts_and_paired_change(self):
         summary = summarize(self.rows())
-        self.assertEqual(summary["changes"]["m"], {"improved": ["up"], "worsened": ["down"], "same": ["flat"]})
+        self.assertEqual(
+            summary["changes"]["m"], {"retrieval": {"improved": ["up"], "worsened": ["down"], "same": ["flat"]}},
+        )
         self.assertEqual(summary["counts"]["m", "baseline", "common"], {"correct": 7, "wrong": 2})
         self.assertIn("1 improved, 1 worsened, 1 same", "\n".join(summary_lines(self.rows())))
 
     def test_grade_overrides_auto(self):
         rows = [row("a", "baseline", "wrong", grade="correct"), row("a", "retrieval", "correct", grade="wrong")]
-        self.assertEqual(summarize(rows)["changes"]["m"]["worsened"], ["a"])
+        self.assertEqual(summarize(rows)["changes"]["m"]["retrieval"]["worsened"], ["a"])
         path = self.directory / "graded.jsonl"
         path.write_text("".join(json.dumps(entry) + "\n" for entry in rows), encoding="utf-8")
         with redirect_stdout(io.StringIO()) as out:
