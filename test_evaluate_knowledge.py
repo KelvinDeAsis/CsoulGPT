@@ -33,7 +33,7 @@ class ScoringTests(unittest.TestCase):
     def test_numbers_are_not_part_of_longer_numbers(self):
         for text in ("50", "It is 50, I think.", "The number is 50.", "(50)", "No. 50!", "April 26,50"):
             self.assertTrue(mentions(text, "50"), text)
-        for text in ("1950", "500", "50.5", "50,000", "2.50", "1,950", "50,5"):
+        for text in ("1950", "500", "50.5", "50,000", "2.50", "1,950", "50,5", "ISO50", "50th", "v50x"):
             self.assertFalse(mentions(text, "50"), text)
 
     def test_answer_kinds(self):

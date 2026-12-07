@@ -557,16 +557,17 @@ This research asked how users can look things up with no internet connection. It
 
 The chosen pack is one portable file with no extra dependency. Model only cannot know recent events, and Kiwix adds a native library.
 
-Building needs the internet once, to download the 362 MB [Simple English Wikipedia dump](https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2). Building and searching never need it. The commands also assume Python is already installed.
+Building needs the internet once, to download the 362 MB [Simple English Wikipedia dump](https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2). Building and searching never need it. The commands also assume Python is already installed. A dated file name, such as `simplewiki-20261201-pages-articles.xml.bz2`, is recorded in the pack as its dump date. The `latest` name records no date.
 
 ```powershell
-python -B knowledge.py build simplewiki-latest-pages-articles.xml.bz2 simplewiki.db
+python -B knowledge.py build simplewiki-20261201-pages-articles.xml.bz2 simplewiki.db
 python -B knowledge.py search simplewiki.db "What is the capital of Palau?" --limit 3
 python -B evaluate_knowledge.py --pack simplewiki.db --retrieval-only
-python -B evaluate_knowledge.py --pack simplewiki.db --out replies.jsonl
+python -B evaluate_knowledge.py --pack simplewiki.db --out replies.jsonl --repeats 2 --conditions baseline,retrieval,retrieval-open,oracle
+python -B evaluate_knowledge.py --grade-file replies.jsonl
 ```
 
-The last command needs Ollama and the model. The measured pack came from the December 1 dump: 281,035 articles in 783,827 passages, built in 230 s with 103 MB peak memory, 525.2 MB on disk. Over 55 questions, search took a median 28.5 ms (maximum 181 ms) and peaked at 31 MB of memory. An answer was in the top 3 passages for 40 of 55 (73%), but only 1 of 10 Spanish and 0 of 10 Chinese questions.
+The fourth command, the run 2 setup, needs Ollama and the model. The last one recomputes the tables after manual `grade` fields are added. The measured pack came from the December 1, 2026 dump (`simplewiki-20261201-pages-articles.xml.bz2`, SHA-1 `45d9dbd784f43f9d046787f218cc9adb7cac0e1b`): 281,035 articles in 783,827 passages, built in 230 s with 103 MB peak memory, 525.2 MB on disk. Over the 55 common and harder test questions, search took a median 28.5 ms (maximum 181 ms) and peaked at 31 MB of memory. An answer was in the top 3 passages for 40 of 55 (73%), but only 1 of 10 Spanish and 0 of 10 Chinese questions.
 
 Accuracy was measured on December 8 on Windows 11 with an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b` with thinking on and temperature 0.7. Each question started a fresh chat. The model got up to 3 passages and 250 words. The strict rule says to use relevant facts from the excerpts. The open rule says to use them when they answer the question, and otherwise answer from what the model knows. The oracle setup gives the best passage. Each reply got an automatic word match and a blind grade with the setup hidden, then every disagreement was reviewed.
 

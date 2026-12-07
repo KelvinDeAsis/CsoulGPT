@@ -62,14 +62,14 @@ def fold(text):
 def mentions(text, alias):
     """Report whether the text holds the alias as whole words, ignoring case and accents.
 
-    A number must not be part of a longer number: "50" is not in "1950", "2.50", "50.5" or "50,000".
-    A comma before it is allowed, as in "April 26,1986".
+    A number must not be part of a longer number or word: "50" is not in "1950", "2.50", "50.5",
+    "50,000" or "ISO50". A comma before it is allowed, as in "April 26,1986".
     """
     alias = fold(alias).strip()
     if not alias:
         return False
     if _NUMBER.fullmatch(alias):
-        pattern = rf"(?<!\d)(?<!\d\.){re.escape(alias)}(?![.,]?\d)"
+        pattern = rf"(?<![^\W_])(?<!\d\.){re.escape(alias)}(?![.,]?\d)(?![^\W_])"
     else:
         words = r"\s+".join(map(re.escape, alias.split()))
         pattern = rf"(?<![^\W_]){words}(?![^\W_])"  # underscores are Markdown, not part of a word
