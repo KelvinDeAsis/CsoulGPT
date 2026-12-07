@@ -172,7 +172,7 @@ The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `1
 
 ### Run the unit tests
 
-From the repository root, run the 313 Python unit tests and 30 Node tests. All passed on December 8, 2026.
+From the repository root, run the 366 Python unit tests and 30 Node tests. All passed on December 8, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -541,6 +541,66 @@ Side-effect checks compare the branch with `main` in the same batches.
 - The English system prompt and reminder are byte-identical to `main`. English name recall, small talk, repeats, drift, and the 24-case evaluation and rubric were not re-run.
 
 In an earlier December 5 batch (A, 60 runs per version, against `main`), adding only “such as their name” gave 54 vs. 49 of 60 in Spanish and 49 vs. 46 of 60 in Chinese. “When asked about the user, use what they told you in any language.” gave 54 of 60 in Spanish and 47 of 60 in Chinese. Three 30-run Chinese checks did not help. Explaining whose “my” and “I” the user meant gave 24 of 30, a shorter reminder gave 17 of 30, and changing the identity line to “Your name is CsoulGPT.” gave 19 of 30 with 10 bot-name replies.
+
+### Offline knowledge research (PR #17, December 8, 2026)
+
+This research asked how users can look things up with no internet connection. It adds a prototype “knowledge pack”, a question set, and an evaluation. The chat does not use the pack yet, and what the app's model sees is unchanged, so the 24-case evaluation was not re-run.
+
+| Option | One-time download | Notes |
+| --- | --- | --- |
+| Model only (`lfm2.5:8b`) | none beyond the model | Nothing after its training; guesses obscure facts |
+| Kiwix ZIM, Simple English Wikipedia | 0.53–3.12 GB | Needs the native `libzim` library; not measured |
+| Kiwix ZIM, full English Wikipedia | 14.4–127 GB | Far too big for phones |
+| Kiwix ZIM, English “top” selection | 0.30 GB (intros) or 2.75 GB (no pictures) | Narrow selection; needs `libzim` |
+| SQLite FTS5 pack, Simple English Wikipedia (chosen) | 362 MB; 525 MB on disk | Python standard library only |
+| Wikivoyage | 133 MB dump or 260 MB ZIM | Travel only; a possible second pack |
+
+The chosen pack is one portable file with no extra dependency. Model only cannot know recent events, and Kiwix adds a native library.
+
+Building needs the internet once, to download the 362 MB [Simple English Wikipedia dump](https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2). Building and searching never need it. The commands also assume Python is already installed. A dated file name, such as `simplewiki-20261201-pages-articles.xml.bz2`, is recorded in the pack as its dump date. The `latest` name records no date.
+
+```powershell
+python -B knowledge.py build simplewiki-20261201-pages-articles.xml.bz2 simplewiki.db
+python -B knowledge.py search simplewiki.db "What is the capital of Palau?" --limit 3
+python -B evaluate_knowledge.py --pack simplewiki.db --retrieval-only
+python -B evaluate_knowledge.py --pack simplewiki.db --out replies.jsonl --repeats 2 --conditions baseline,retrieval,retrieval-open,oracle
+python -B evaluate_knowledge.py --grade-file replies.jsonl
+```
+
+The fourth command, the run 2 setup, needs Ollama and the model. The last one recomputes the tables after manual `grade` fields are added. The measured pack came from the December 1, 2026 dump (`simplewiki-20261201-pages-articles.xml.bz2`, SHA-1 `45d9dbd784f43f9d046787f218cc9adb7cac0e1b`): 281,035 articles in 783,827 passages, built in 230 s with 103 MB peak memory, 525.2 MB on disk. Over the 55 common and harder test questions, search took a median 28.5 ms (maximum 181 ms) and peaked at 31 MB of memory. An answer was in the top 3 passages for 40 of 55 (73%), but only 1 of 10 Spanish and 0 of 10 Chinese questions.
+
+Accuracy was measured on December 8 on Windows 11 with an RTX 4060 Ti, Ollama 0.40.19, and `lfm2.5:8b` with thinking on and temperature 0.7. Each question started a fresh chat. The model got up to 3 passages and 250 words. The strict rule says to use relevant facts from the excerpts. The open rule says to use them when they answer the question, and otherwise answer from what the model knows. The oracle setup gives the best passage. Each reply got an automatic word match and a blind grade with the setup hidden, then every disagreement was reviewed.
+
+Run 1 used 55 common and harder questions, 3 runs each:
+
+| Setup | Correct | Abstain | Wrong or mixed |
+| --- | ---: | ---: | ---: |
+| No excerpts | 162 of 165 (98%) | 0 | 3 |
+| Excerpts, strict rule | 119 of 165 (72%) | 40 | 6 |
+| Oracle | 153 of 162 (94%) | 9 | 0 |
+
+Run 2 added 22 recent and obscure questions, 77 in all, 2 runs each:
+
+| Setup | All | Common and harder (of 110) | Recent and obscure (of 44) | Wrong or mixed |
+| --- | ---: | ---: | ---: | ---: |
+| No excerpts | 111 of 154 (72%) | 109 | 2 | 9 |
+| Excerpts, strict rule | 113 of 154 (73%) | 78 | 35 | 5 |
+| Excerpts, open rule | 120 of 154 (78%) | 85 | 35 | 6 |
+| Oracle | 145 of 152 (95%) | 103 | 42 | 0 |
+
+The oracle skips one question the pack cannot answer, so its totals are slightly smaller. Excerpts helped with facts the model did not know and hurt when search missed. The recent and obscure questions were added after run 1 and mostly name their article, so search finds them more easily than a real user's question.
+
+`qwen3.5:4b-q4_K_M` with thinking off, a stand-in for a phone model, got 49 of 77 without excerpts, 60 with the strict rule, 62 with the open rule, and 74 of 76 with the oracle.
+
+Wikipedia text is licensed [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). A shared pack must use the same licence, credit [Wikipedia](https://simple.wikipedia.org) with a link, and say the text was changed (converted to plain text and split into passages). The pack stores this note. The app's code licence is unaffected.
+
+The next roadmap step, item 4, will:
+
+1. Look things up only when the user asks, with a command or button. Search scores cannot tell small talk from questions.
+2. Use the open rule.
+3. Improve search first.
+4. Show the article titles consulted with the CC BY-SA 4.0 credit, and keep excerpts out of saved history and inside the context budget.
+5. Keep the pack English only for now.
 
 ## Benchmark local generation
 
