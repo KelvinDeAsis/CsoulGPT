@@ -1,5 +1,6 @@
 import bz2
 import io
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -10,8 +11,9 @@ from xml.sax.saxutils import escape, quoteattr
 
 import knowledge
 from knowledge import (
-    EXCERPT_RULE, Passage, PackError, article_passages, build_pack, clean_wikitext, excerpt_block, fts5_available,
-    iter_pages, open_pack, query_terms, search, with_excerpts,
+    EXCERPT_RULE, NO_PACK, Passage, PackError, article_passages, build_pack, clean_wikitext, excerpt_block, find_pack,
+    fit_excerpts, fts5_available, iter_pages, lookup, open_pack, pack_status, query_terms, search, sources_note,
+    with_excerpts,
 )
 
 
@@ -102,6 +104,125 @@ class CleanWikitextTests(unittest.TestCase):
 
     def test_self_closing_dropped_tag_does_not_swallow_text(self):
         self.assertEqual(clean_wikitext("A <source /> kept <source>gone</source>."), "A kept.")
+
+
+class BrokenMarkupTests(unittest.TestCase):
+    def test_unclosed_comment_runs_to_the_end(self):
+        self.assertEqual(clean_wikitext("Before. <!-- one --> Middle. <!-- never\n== Gone ==\nAfter."), "Before. Middle.")
+
+    def test_unclosed_elements_keep_the_text_after_them(self):
+        self.assertEqual(clean_wikitext("A <ref>kept words."), "A kept words.")
+        self.assertEqual(clean_wikitext("A <gallery>\nkept words."), "A\nkept words.")
+        self.assertEqual(clean_wikitext("A <ref>x</ref> B <ref>kept <math>y</math>."), "A B kept.")
+        self.assertEqual(clean_wikitext("<gallery> <pre>gone</pre> kept"), "kept")
+        self.assertEqual(clean_wikitext("A <ref name=a kept"), "A <ref name=a kept")
+        self.assertEqual(clean_wikitext("<a> b <i unfinished"), "b <i unfinished")
+        self.assertEqual(clean_wikitext("See [http://a.org x] or [http://b.org y"), "See x or [http://b.org y")
+
+    def test_references_in_any_case_and_self_closing(self):
+        self.assertEqual(clean_wikitext('A<ref name="x" /> B<REF>gone</Ref> C<ref name="a/b">gone</ref>.'), "A B C.")
+        self.assertEqual(clean_wikitext("<PRE>gone</pre>kept<ref>one <br/> two</ref>."), "kept.")
+
+    def test_unclosed_file_link_drops_only_its_line(self):
+        self.assertEqual(
+            clean_wikitext("Start. [[File:a.jpg|thumb|A [[view]]\nNext line [[stays]].\n[[Image:b|open\nLast."),
+            "Start.\nNext line stays.\nLast.",
+        )
+        self.assertEqual(clean_wikitext("[[File:a|one [[File:b|two]]\nEnd."), "End.")
+        self.assertEqual(clean_wikitext("[[File:a|a caption\nover lines]]Kept."), "Kept.")
+
+    def test_headings_and_parentheses_with_unusual_spaces(self):
+        self.assertEqual(article_passages("==\u2003Old\u2003times ==\u2003\nText."), [("Old\u2003times", "Text.")])
+        self.assertEqual(clean_wikitext("Rome (\u2003;\u2003) is old\u2003\u2003."), "Rome is old.")
+
+
+class FindPackTests(TempDirectory):
+    def test_precedence(self):
+        folder = self.directory / "packs"
+        self.assertIsNone(find_pack(environ={}, folder=folder))
+        folder.mkdir()
+        self.assertIsNone(find_pack(environ={}, folder=folder))
+        for name in ("wiki-20261201.sqlite", "wiki-20260101.sqlite", "zzz.txt", "wiki-20269999.sqlite.tmp"):
+            (folder / name).write_bytes(b"")
+        (folder / "x-folder.sqlite").mkdir()
+        self.assertEqual(find_pack(environ={}, folder=folder), folder / "wiki-20261201.sqlite")
+        self.assertEqual(find_pack(environ={"CSOULGPT_PACK": ""}, folder=folder), folder / "wiki-20261201.sqlite")
+        environ = {"CSOULGPT_PACK": "from-env.sqlite"}
+        self.assertEqual(find_pack(environ=environ, folder=folder), Path("from-env.sqlite"))
+        self.assertEqual(find_pack("missing.sqlite", environ, folder), Path("missing.sqlite"))
+
+    def test_defaults(self):
+        self.assertEqual(knowledge.DEFAULT_PACK_DIR, Path(knowledge.__file__).resolve().parent / "packs")
+        with patch.dict(os.environ, {knowledge.PACK_ENV: "env.sqlite"}):
+            self.assertEqual(find_pack(), Path("env.sqlite"))
+
+
+@unittest.skipUnless(fts5_available(), "SQLite has no FTS5")
+class LookupTests(TempDirectory):
+    def build(self, name="pack.sqlite"):
+        pack = self.directory / name
+        build_pack(write_dump(self.directory), pack)
+        return pack
+
+    def test_lookup_and_status_with_an_awkward_path(self):
+        folder = self.directory / "my packs #1 é 蒙"
+        folder.mkdir()
+        pack = folder / "wiki 100% #2.sqlite"
+        build_pack(write_dump(self.directory), pack)
+        self.assertEqual(lookup(pack, "Where is Canberra?")[0].title, "Canberra")
+        self.assertEqual(len(lookup(pack, "Where is Canberra?", limit=1)), 1)
+        self.assertEqual(pack_status(pack), (True, f"Knowledge pack: {pack} (4 articles)"))
+
+    def test_each_lookup_closes_its_own_connection(self):
+        pack = self.build()
+        opened = []
+
+        def recording(path):
+            opened.append(open_pack(path))
+            return opened[-1]
+
+        with patch.object(knowledge, "open_pack", recording):
+            lookup(pack, "Canberra")
+            lookup(pack, "Sydney")
+        self.assertEqual(len(opened), 2)
+        for db in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+
+    def test_unusable_packs(self):
+        missing = self.directory / "missing.sqlite"
+        garbage = self.directory / "garbage.sqlite"
+        garbage.write_bytes(b"not a database" * 100)
+        unindexed = self.directory / "plain.sqlite"  # passes open_pack, but cannot be searched
+        with closing(sqlite3.connect(unindexed)) as db:
+            db.executescript(
+                "CREATE TABLE passages(title, aliases, section, body); CREATE TABLE meta(key, value);"
+                "INSERT INTO meta VALUES ('schema_version', '1');"
+            )
+        for path, message in (
+            (None, NO_PACK), (missing, f"No knowledge pack at {missing}."),
+            (garbage, "is not a knowledge pack"), (unindexed, "could not be searched"),
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(PackError) as caught:
+                    lookup(path, "Canberra")
+                self.assertIn(message, str(caught.exception))
+                available, status = pack_status(path)
+                self.assertFalse(available)
+                self.assertIn(message, status)
+
+    def test_no_pack_message_names_the_ways_to_give_one(self):
+        for part in ("packs folder", "--pack PATH", "CSOULGPT_PACK", '"Offline knowledge" in README.md'):
+            self.assertIn(part, NO_PACK)
+
+
+class SourcesNoteTests(unittest.TestCase):
+    def test_notes(self):
+        found = [Passage("Canberra", "", "x", -1.0), Passage("Australia", "", "y", -1.0)]
+        self.assertEqual(
+            sources_note(found), "Articles consulted: Canberra; Australia (Simple English Wikipedia, CC BY-SA 4.0)",
+        )
+        self.assertEqual(sources_note([]), knowledge.NO_SOURCES_NOTE)
 
 
 class IterPagesTests(TempDirectory):
@@ -281,7 +402,7 @@ class PackTests(TempDirectory):
         self.assertIn("4 articles, 6 passages", out.getvalue())
         self.assertIn("\n1. Canberra", out.getvalue())
         self.assertIn("[score ", out.getvalue())
-        self.assertIn("1 passages in", out.getvalue())
+        self.assertIn("1 passage in", out.getvalue())
         with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop:
             knowledge.main(["build", str(dump), pack])
         self.assertEqual(stop.exception.code, 1)
@@ -312,6 +433,43 @@ class LeadBoostTests(unittest.TestCase):
         self.assertAlmostEqual(boosted[1].score, plain[0].score)
 
 
+@unittest.skipUnless(fts5_available(), "SQLite has no FTS5")
+class CoverageBoostTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript(knowledge.SCHEMA)
+        rows = [
+            ("One term", "x", "quokka quokka quokka quokka quokka quokka"),
+            ("Both terms", "x", "quokka wombat " + "padding " * 5),
+            *((f"Wombat {i}", "x", "wombat " + "other " * 30) for i in range(3)),
+            *((f"Filler {i}", "x", "unrelated words only here") for i in range(12)),
+        ]
+        self.db.executemany("INSERT INTO passages(title, aliases, section, body) VALUES (?, '', ?, ?)", rows)
+
+    def titles(self, boost, question="quokka wombats"):
+        with patch.object(knowledge, "COVERAGE_BOOST", boost):
+            return search(self.db, question, limit=2)
+
+    def test_matching_more_terms_moves_a_passage_up(self):
+        plain = self.titles(0)
+        boosted = self.titles(0.5)
+        self.assertEqual([found.title for found in plain], ["One term", "Both terms"])
+        self.assertEqual([found.title for found in boosted], ["Both terms", "One term"])
+        # "wombats" is counted through the index's stemming.
+        self.assertAlmostEqual(boosted[0].score, plain[1].score * 1.5)
+        self.assertAlmostEqual(boosted[1].score, plain[0].score * 1.25)
+        self.assertEqual(search(self.db, "quokka wombats", limit=2), boosted)  # the default is 0.5
+
+    def test_zero_leaves_the_bm25_ranking(self):
+        rows = self.db.execute(
+            "SELECT title, bm25(passages, ?, ?, ?, ?) AS score FROM passages WHERE passages MATCH ? "
+            "ORDER BY score, rowid LIMIT 2",
+            (*knowledge.BM25_WEIGHTS, '"quokka" OR "wombats"'),
+        ).fetchall()
+        self.assertEqual([(found.title, found.score) for found in self.titles(0)], rows)
+
+
 def passage(title, words, prefix="w"):
     return Passage(title, "", " ".join(f"{prefix}{i}" for i in range(words)), -1.0)
 
@@ -339,6 +497,14 @@ class ExcerptTests(unittest.TestCase):
         self.assertEqual(excerpt_block([]), "")
         self.assertEqual(excerpt_block([Passage("A", "", "  ", 0.0)]), "")
         self.assertEqual(excerpt_block([passage("A", 3)], word_budget=0), "")
+
+    def test_fit_excerpts_reports_only_the_passages_shown(self):
+        found = [passage("A", 6), Passage("Empty", "", " ", 0.0), passage("B", 6), passage("C", 6)]
+        block, used = fit_excerpts(found, word_budget=8)
+        self.assertEqual([item.title for item in used], ["A", "B"])
+        self.assertEqual(block, excerpt_block(found, word_budget=8))
+        self.assertEqual(fit_excerpts([]), ("", []))
+        self.assertEqual(fit_excerpts(found, word_budget=0), ("", []))
 
     def test_with_excerpts_adds_rule_and_block_without_mutating(self):
         reminder = {"role": "system", "content": "Reply in English only."}

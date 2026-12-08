@@ -2546,6 +2546,7 @@ class PasteChatTests(IsolatedEnvironmentTests):
         self.assertEqual(output.splitlines()[1:], [
             "Type /paste to send several lines as one message (end with /end), /continue after a cut-off reply,",
             "/language to see or change the reply language, /reset to clear the conversation, or /exit to quit.",
+            "Type /lookup <question> to look something up in the offline knowledge pack.",
         ])
 
     def test_a_pasted_traceback_is_one_message(self):

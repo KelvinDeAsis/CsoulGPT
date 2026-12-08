@@ -16,6 +16,7 @@ import sys
 import time
 from typing import NamedTuple
 
+import knowledge
 from terminal_input import MAX_PASTE_CHARS, PASTE_COMMAND, PASTE_END, collect_paste
 
 
@@ -34,6 +35,8 @@ NO_TEXT_LIMIT = "The reply reached the token limit before producing text. Try ag
 MESSAGE_TOO_LONG = "That message is too long for the chat context. Shorten it and try again."
 PASTE_HINT = f"Paste your text, then type {PASTE_END} on its own line to send it. Ctrl+C cancels."
 PASTE_TOO_LONG = f"That paste is longer than {MAX_PASTE_CHARS:,} characters, so it was not sent."
+LOOKUP_COMMAND = "/lookup"
+LOOKUP_USAGE = f"Type {LOOKUP_COMMAND} followed by a question, for example: {LOOKUP_COMMAND} What is the capital of Australia?"
 # Outcomes of an attempt that ended without visible text and may be retried.
 REASONING_ONLY = "reasoning_only"
 CAP_NO_TEXT = "cap_no_text"
@@ -685,7 +688,11 @@ def needs_reminder(language, messages):
     )
 
 
-def chat_messages(history, prompt, max_tokens, partial=None, *, model, language="en"):
+def _build_messages(history, prompt, max_tokens, partial, *, model, language, excerpts=""):
+    """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
+
+    Language checks read the user's own words, never the excerpts.
+    """
     system = {"role": "system", "content": system_prompt(model, language)}
     reminder = language_reminder(language)
     latest = [{"role": "user", "content": prompt}]
@@ -694,6 +701,10 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model, language=
             {"role": "assistant", "content": partial},
             {"role": "user", "content": CONTINUE_PROMPT},
         ])
+    own_words = list(latest)
+    if excerpts:
+        system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
+        latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
     if remaining < 0:  # spares a huge message the language scan below
@@ -701,7 +712,7 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model, language=
     # A request for another language, direct or pasted, is answered by the reminder coming after it.
     request = language_request(prompt) if partial is None else None
     switching = request is not None and request.code != language
-    reminded = switching or needs_reminder(language, latest)
+    reminded = switching or needs_reminder(language, own_words)
     if reminded:
         remaining -= message_cost(reminder)
     if remaining < 0:
@@ -722,6 +733,34 @@ def chat_messages(history, prompt, max_tokens, partial=None, *, model, language=
     if reminded:
         latest.insert(len(latest) if switching else -1, reminder)
     return [system, *history[start:], *latest]
+
+
+def chat_messages(history, prompt, max_tokens, partial=None, *, model, language="en"):
+    """Return the messages to send for a prompt, or to continue its cut-off reply `partial`."""
+    return _build_messages(history, prompt, max_tokens, partial, model=model, language=language)
+
+
+def lookup_messages(history, prompt, max_tokens, passages, partial=None, *, model, language="en"):
+    """Return (messages, used): chat_messages() with looked-up passages, and the passages it includes.
+
+    The excerpts go with the original question, also when continuing, and take their room before
+    earlier exchanges do. Passages are dropped from the end until the question fits with them; with
+    none left, or none given, the messages are those of chat_messages().
+    """
+    used = list(passages or ())
+    while used:
+        excerpts, used = knowledge.fit_excerpts(used)
+        if not excerpts:
+            break
+        try:
+            messages = _build_messages(
+                history, prompt, max_tokens, partial, model=model, language=language, excerpts=excerpts,
+            )
+        except ChatError:
+            used = used[:-1]
+        else:
+            return messages, used
+    return chat_messages(history, prompt, max_tokens, partial, model=model, language=language), []
 
 
 def conversation(messages):
@@ -1102,11 +1141,13 @@ def chat(args):
     history = []
     pending = None
     language = getattr(args, "language", "en")
+    pack = getattr(args, "pack", None)
     if not one_shot:
         print(f"CsoulGPT | {args.model} via Ollama | thinking {'on' if args.think else 'off'}")
         print(f"Type {PASTE_COMMAND} to send several lines as one message (end with {PASTE_END}), "
               "/continue after a cut-off reply,\n"
               "/language to see or change the reply language, /reset to clear the conversation, or /exit to quit.")
+        print(f"Type {LOOKUP_COMMAND} <question> to look something up in the offline knowledge pack.")
 
     while True:
         try:
@@ -1116,6 +1157,8 @@ def chat(args):
             return 0
         partial = None
         turn_language = language
+        passages = None  # a list on a lookup turn: the excerpts that go with the question
+        looking = one_shot and getattr(args, "lookup", False)  # the pack is still to be searched
         if not one_shot:
             if prompt == PASTE_COMMAND:
                 paste = read_paste()
@@ -1134,14 +1177,20 @@ def chat(args):
             elif prompt.split()[:1] == ["/language"]:
                 language = language_command(prompt.split()[1:], language)
                 continue
+            elif prompt.split()[:1] == [LOOKUP_COMMAND]:
+                words = prompt.split(maxsplit=1)
+                if len(words) == 1:
+                    print(LOOKUP_USAGE)
+                    continue
+                prompt, looking = words[1], True
             elif prompt == "/continue":
                 if pending is None:
                     print("There is no cut-off reply to continue.")
                     continue
-                prompt, partial, turn_language = pending
+                prompt, partial, turn_language, passages = pending
             if not prompt:
                 continue
-            if partial is None:
+            if partial is None and not looking:
                 last = pending[1] if pending else history[-1]["content"] if history else None
                 counted = shortcut_reply(prompt, last, language)
                 if counted is not None:
@@ -1153,13 +1202,25 @@ def chat(args):
                     continue
 
         chunks = []
-        previous = history[-1]["content"] if history and partial is None else None
+        note = None  # names the articles behind a lookup reply
+        # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
+        previous = history[-1]["content"] if history and partial is None and not looking else None
         try:
             if not prompt:
                 raise ChatError("Enter a nonempty prompt.")
-            messages = chat_messages(
-                history, prompt, args.max_tokens, partial, model=args.model, language=turn_language,
-            )
+            if looking:
+                passages = knowledge.lookup(pack, prompt)
+            if passages is None:
+                messages = chat_messages(
+                    history, prompt, args.max_tokens, partial, model=args.model, language=turn_language,
+                )
+            else:
+                messages, used = lookup_messages(
+                    history, prompt, args.max_tokens, passages, partial, model=args.model, language=turn_language,
+                )
+                note = knowledge.sources_note(used)
+                if looking:
+                    passages = used  # what /continue sends again
             for chunk in stream_reply(args, messages, previous=previous):
                 if not chunks and not one_shot:
                     print("Bot> ", end="")
@@ -1172,6 +1233,8 @@ def chat(args):
             if chunks:
                 print()
             segment = "".join(chunks).strip()
+            if segment and note:
+                print(note)
             if not segment:
                 print(NO_TEXT_LIMIT, file=sys.stderr)
                 if one_shot:
@@ -1180,14 +1243,16 @@ def chat(args):
             if one_shot:
                 print("Reply reached the token limit. Rerun with a larger --max-tokens value.", file=sys.stderr)
                 return 1
-            pending = prompt, f"{partial}\n{segment}" if partial is not None else segment, turn_language
+            pending = prompt, f"{partial}\n{segment}" if partial is not None else segment, turn_language, passages
             print("Reply reached the token limit. Type /continue to keep going.")
             if partial is None:
                 print_language_tip(prompt, turn_language)
             continue
-        except (ChatError, KeyboardInterrupt) as error:
+        except (ChatError, knowledge.PackError, KeyboardInterrupt) as error:
             if chunks:
                 print()
+                if note:
+                    print(note)
             interrupted = isinstance(error, KeyboardInterrupt)
             print("Reply cancelled." if interrupted else error, file=sys.stderr)
             if one_shot:
@@ -1195,11 +1260,18 @@ def chat(args):
             continue
 
         print()
+        if note:
+            print(note)
         if one_shot:
             return 0
         turns = conversation(messages)
         if partial is not None:
             turns = turns[:-2]  # the cut-off part and the continue request
+        if passages is not None:
+            # Keep the user's own words, and every earlier exchange: the excerpts that crowded
+            # some out of this request are not sent again.
+            turns = [*history, {"role": "user", "content": prompt}]
+        if partial is not None:
             answer = f"{partial}\n{answer}"
         else:
             print_language_tip(prompt, turn_language)

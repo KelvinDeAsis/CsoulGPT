@@ -11,14 +11,20 @@ from evaluate_knowledge import (
     answer_kind, fold, load_questions, mentions, oracle_passage, read_rows, retrieval_lines, retrieval_report,
     run_answers, summarize, summary_lines,
 )
-from knowledge import EXCERPT_RULE, OPEN_EXCERPT_RULE, build_pack, fts5_available, open_pack
-from local_chat import DEFAULT_MODEL, ChatError
+from knowledge import EXCERPT_RULE, OPEN_EXCERPT_RULE, build_pack, fts5_available, open_pack, search
+from local_chat import DEFAULT_MODEL, ChatError, lookup_messages
 from test_knowledge import TempDirectory, page, write_dump
 
 
 class ScoringTests(unittest.TestCase):
     def test_fold(self):
         self.assertEqual(fold("Perú – Iceland’s CO₂"), "peru - iceland's co2")
+
+    def test_fold_letters_without_a_decomposition(self):
+        self.assertEqual(fold("Łódź złoty Øresund Đorđe Ħal ısı Æsir Œuvre ǿ"), "lodz zloty oresund dorde hal isi aesir oeuvre o")
+        self.assertTrue(mentions("The złoty.", "zloty"))
+        self.assertTrue(mentions("The Øresund bridge", "Oresund"))
+        self.assertTrue(mentions("The Oresund bridge", "Øresund"))
 
     def test_whole_words_and_accents(self):
         self.assertTrue(mentions("The answer is **Asmara**.", "asmara"))
@@ -250,6 +256,52 @@ class PackTests(TempDirectory):
                 evaluate_knowledge.main([*base, "--out", str(self.directory / "x.jsonl"), "--conditions", bad])
             self.assertEqual(stop.exception.code, 2)
 
+    def test_lookup_condition_builds_the_app_messages_and_times_the_search(self):
+        calls, events = [], []
+        clock = iter(range(0, 1000, 10))
+
+        def stream(options, messages):
+            events.append("reply")
+            calls.append(messages)
+            yield "Canberra"
+
+        def timer():
+            events.append("clock")
+            return next(clock)
+
+        def searching(db, question, limit):
+            events.append(f"search {limit}")
+            return search(db, question, limit)
+
+        with patch.object(evaluate_knowledge, "perf_counter", timer), \
+                patch.object(evaluate_knowledge, "search", searching):
+            rows = run_answers(
+                args(k=1, word_budget=1), stream, self.db, ITEMS[:1], 1, conditions=("lookup",), emit=lambda line: None,
+            )
+        self.assertEqual(events, ["clock", "search 3", "reply", "clock"])
+        expected, used = lookup_messages(
+            [], ITEMS[0]["question"], 64, search(self.db, ITEMS[0]["question"], 3), model="test-model",
+        )
+        self.assertEqual(calls, [expected])
+        self.assertEqual(rows[0]["titles"], [passage.title for passage in used])
+        self.assertTrue(rows[0]["titles"])
+        self.assertEqual(rows[0]["seconds"], 10)
+
+    def test_pack_defaults_to_the_app_pack(self):
+        questions = self.directory / "questions.json"
+        questions.write_text(json.dumps({"questions": ITEMS}), encoding="utf-8")
+        base = ["--questions", str(questions), "--retrieval-only"]
+        with patch.object(evaluate_knowledge, "find_pack", return_value=self.pack) as find, \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(evaluate_knowledge.main(base), 0)
+        find.assert_called_once_with(None)
+        self.assertIn("Questions: article recall", out.getvalue())
+        with patch.object(evaluate_knowledge, "find_pack", return_value=None), \
+                redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop:
+            evaluate_knowledge.main(base)
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("No knowledge pack found", errors.getvalue())
+
     def test_live_run_needs_an_output_file(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
             evaluate_knowledge.main(["--pack", str(self.pack)])
@@ -282,6 +334,22 @@ class SummaryTests(TempDirectory):
         )
         self.assertEqual(summary["counts"]["m", "baseline", "common"], {"correct": 7, "wrong": 2})
         self.assertIn("1 improved, 1 worsened, 1 same", "\n".join(summary_lines(self.rows())))
+
+    def test_fractional_scores_show_partial_changes(self):
+        rows = [
+            row("half", "baseline", "wrong", 1), row("half", "baseline", "wrong", 2),
+            row("half", "lookup", "correct", 1), row("half", "lookup", "wrong", 2),
+            row("same", "baseline", "correct", 1), row("same", "lookup", "correct", 1),
+            row("none", "baseline", "correct", 1), row("none", "oracle", "skipped", 1),
+        ]
+        summary = summarize(rows)
+        self.assertEqual(summary["score_changes"]["m"], {"lookup": {"half": (0, 0.5)}})
+        self.assertEqual(summary["scores"], {("m", "baseline"): (2, 3), ("m", "lookup"): (1.5, 2)})
+        self.assertEqual(summary["changes"]["m"]["lookup"]["same"], ["half", "same"])
+        text = "\n".join(summary_lines(rows))
+        self.assertIn("m, baseline summed score: 2 of 3", text)
+        self.assertIn("m, lookup summed score: 1.5 of 2", text)
+        self.assertIn("m, baseline to lookup (score changes): half 0 -> 0.5", text)
 
     def test_grade_overrides_auto(self):
         rows = [row("a", "baseline", "wrong", grade="correct"), row("a", "retrieval", "correct", grade="wrong")]
