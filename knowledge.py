@@ -19,6 +19,7 @@ import tempfile
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,9 @@ CHUNK_MAX_WORDS = 120  # and never holds more than this many
 SCHEMA_VERSION = 1
 BM25_WEIGHTS = (10.0, 6.0, 2.0, 1.0)  # title, aliases, section, body
 LEAD_BOOST = 1.5  # a lead passage's (negative) bm25 score is multiplied by this
+# A candidate's score is also multiplied by 1 + COVERAGE_BOOST * (the share of the query terms it matches); 0 turns
+# this off. Tuned on the dev split on December 8, 2026 (dev answer in top 3: 13 -> 16 of 16; test 58 -> 60 of 77).
+COVERAGE_BOOST = 0.5
 CANDIDATES_PER_RESULT = 8  # passages re-ranked for each result asked for
 MAX_QUERY_TERMS = 12
 MAX_ALIASES = 30
@@ -48,6 +52,14 @@ OPEN_EXCERPT_RULE = (
 )
 EXCERPT_HEADER = "Encyclopedia excerpts (Simple English Wikipedia):"
 EXCERPT_FOOTER = "End of excerpts."
+SOURCE_CREDIT = "Simple English Wikipedia, CC BY-SA 4.0"
+NO_SOURCES_NOTE = "No article from the knowledge pack was used, so this reply comes from the model's own knowledge."
+DEFAULT_PACK_DIR = Path(__file__).resolve().parent / "packs"
+PACK_ENV = "CSOULGPT_PACK"
+NO_PACK = (
+    "No knowledge pack found. Put a pack file in the packs folder next to the app, start with --pack PATH, "
+    f'or set {PACK_ENV}. See "Offline knowledge" in README.md.'
+)
 
 STOPWORDS = frozenset("""
 a an the of in on at to for from by with about as into than then and or but not no is are was were be been being am
@@ -65,23 +77,26 @@ CREATE VIRTUAL TABLE passages USING fts5(
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
-_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-_REF = re.compile(r"<ref[^>/]*?/>|<ref[^>]*?>.*?</ref>", re.DOTALL | re.IGNORECASE)
+# The cleanup stays linear on broken pages: a pattern is never left to rescan the rest of the text for each
+# unclosed opener.
+_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)  # as in MediaWiki, an unclosed comment runs to the end
+# Opening tags of elements dropped with their content; group 1 is the tag name.
+_REF = re.compile(r"<(ref)[^>]*>", re.IGNORECASE)
 _DROP_TAGS = re.compile(
-    r"<(gallery|math|score|timeline|syntaxhighlight|source|pre|chem|graph|mapframe)\b[^>]*(?<!/)>.*?</\1>",
-    re.DOTALL | re.IGNORECASE,
+    r"<(gallery|math|score|timeline|syntaxhighlight|source|pre|chem|graph|mapframe)\b[^>]*>", re.IGNORECASE,
 )
+_LINK_BRACKETS = re.compile(r"\[\[|\]\]")
 _INNER_TEMPLATE = re.compile(r"\{\{([^{}]*)\}\}")
 _INNER_TABLE = re.compile(r"\{\|(?:(?!\{\|).)*?\|\}", re.DOTALL)
 _EXTERNAL = re.compile(r"\[(?:https?:)?//[^\s\]]+(?:\s([^\]]*))?\]")
 _LINK = re.compile(r"\[\[([^\[\]|]*)(?:\|((?:[^\[\]]|\[[^\[\]]*\])*))?\]\]")  # a label may hold [brackets]
 _TAG = re.compile(r"</?[A-Za-z][^>]*>")
-_HEADING = re.compile(r"^(={2,6})\s*(.*?)\s*\1\s*$")
+_HEADING = re.compile(r"^(={2,6})(.*?)\1\s*$")  # group 2 still holds the spaces around the heading
 _LIST_MARKER = re.compile(r"^[*#:;]+\s*")
 _SPACES = re.compile(r"[ \t\xa0]+")
-_EMPTY_PARENTHESES = re.compile(r"\(\s*[,;:\s]*\)")
+_EMPTY_PARENTHESES = re.compile(r"\([,;:\s]*\)")
 _LEADING_PUNCTUATION = re.compile(r"\(\s*[,;:]+\s*")
-_SPACE_BEFORE_PUNCTUATION = re.compile(r"\s+([,.;:])")
+_SPACE_BEFORE_PUNCTUATION = re.compile(r"(?<!\s)\s+([,.;:])")  # tried only where a run of spaces starts
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
 _TOKEN = re.compile(r"\w+")
 _CONTRACTION = re.compile(r"['’](?:s|t|re|ve|ll|d|m)\b")
@@ -97,14 +112,14 @@ _SKIP_SECTIONS = frozenset((
 
 
 class PackError(Exception):
-    """A knowledge pack cannot be opened."""
+    """A knowledge pack cannot be opened or searched."""
 
 
 class Passage(NamedTuple):
     title: str
     section: str
     text: str
-    score: float  # bm25, boosted for a lead passage: lower is a better match
+    score: float  # bm25, boosted for a lead passage and for matched query terms: lower is a better match
 
 
 # Wikitext to plain text.
@@ -123,7 +138,17 @@ def _template(match):
 
 
 def _drop_namespaced_links(text):
-    """Remove [[File:...]], [[Image:...]], [[Media:...]] and [[Category:...]] links, which may nest other links."""
+    """Remove [[File:...]], [[Image:...]], [[Media:...]] and [[Category:...]] links, which may nest other links.
+
+    A link that is never closed is removed up to the end of its line.
+    """
+    ends = {}  # position of each closed "[[" -> position after its "]]"
+    opened = []
+    for match in _LINK_BRACKETS.finditer(text):
+        if match.group() == "[[":
+            opened.append(match.start())
+        elif opened:
+            ends[opened.pop()] = match.end()
     out = []
     i = 0
     while True:
@@ -137,21 +162,51 @@ def _drop_namespaced_links(text):
             i = j + 2
             continue
         out.append(text[i:j])
-        depth = 0
-        k = j
-        while k < len(text):
-            if text.startswith("[[", k):
-                depth += 1
-                k += 2
-            elif text.startswith("]]", k):
-                depth -= 1
-                k += 2
-                if depth == 0:
-                    break
-            else:
-                k += 1
-        i = k
+        i = ends.get(j)
+        if i is None:
+            i = text.find("\n", j)
+            if i < 0:
+                break
     return "".join(out)
+
+
+def _drop_elements(text, opener, drop_empty=False):
+    """Remove each element that `opener` starts, up to its closing tag; an unclosed opening tag stays.
+
+    A tag ending in "/>" starts no element. With drop_empty (for references), one with no other "/" is
+    removed on its own, and one with another "/" is read as an opening tag.
+    """
+    tags_end = text.rfind(">") + 1  # no tag ends later, and trying each "<" there would be quadratic
+    out = []
+    done = 0
+    closers = {}  # tag name -> its next closing tag, or None when there is none left
+    for match in opener.finditer(text, 0, tags_end):
+        if match.start() < done:
+            continue
+        tag = match.group()
+        empty = tag.endswith("/>")
+        if empty and not drop_empty:
+            continue
+        if empty and tag.count("/") == 1:
+            end = match.end()
+        else:
+            name = match.group(1).lower()
+            closer = closers.get(name)
+            if name not in closers or closer is not None and closer.start() < match.end():
+                closer = closers[name] = re.compile(f"</{name}>", re.IGNORECASE).search(text, match.end())
+            if closer is None:
+                continue
+            end = closer.end()
+        out.append(text[done:match.start()])
+        done = end
+    out.append(text[done:])
+    return "".join(out)
+
+
+def _sub_up_to_last(pattern, replacement, last, text):
+    """Substitute a pattern whose every match ends with `last`, without trying it after the last one."""
+    end = text.rfind(last) + 1
+    return pattern.sub(replacement, text[:end]) + text[end:]
 
 
 def _link_text(match):
@@ -162,8 +217,8 @@ def clean_wikitext(text):
     """Return wikitext as plain text, keeping '== Heading ==' lines."""
     text = html.unescape(text)
     text = _COMMENT.sub("", text)
-    text = _REF.sub("", text)
-    text = _DROP_TAGS.sub("", text)
+    text = _drop_elements(text, _REF, drop_empty=True)
+    text = _drop_elements(text, _DROP_TAGS)
     # Links are resolved before templates, so a link's "|" is not read as a template argument separator.
     text = _drop_namespaced_links(text)
     text = _LINK.sub(_link_text, text)
@@ -175,10 +230,10 @@ def clean_wikitext(text):
         text, count = _INNER_TABLE.subn("", text)
         if not count:
             break
-    text = _EXTERNAL.sub(lambda match: match.group(1) or "", text)
+    text = _sub_up_to_last(_EXTERNAL, lambda match: match.group(1) or "", "]", text)
     text = _LINK.sub(_link_text, text)  # links that only became complete above
     text = text.replace("'''", "").replace("''", "")
-    text = _TAG.sub("", text)
+    text = _sub_up_to_last(_TAG, "", ">", text)
     lines = []
     for line in text.splitlines():
         line = line.strip()
@@ -240,7 +295,7 @@ def _sections(plain):
             yield heading, " ".join(body)
         body = []
         level = len(match.group(1))
-        heading = match.group(2)
+        heading = match.group(2).strip()
         if skipped_level is None or level <= skipped_level:
             skipped_level = level if heading.lower() in _SKIP_SECTIONS else None
     if body:
@@ -413,6 +468,16 @@ def query_terms(question):
     return terms
 
 
+def _terms_matched(db, terms, rowids):
+    """Count the query terms each of these passages matches, with the index's own tokenizing and stemming."""
+    matched = Counter()
+    if rowids:
+        query = f"SELECT rowid FROM passages WHERE passages MATCH ? AND rowid IN ({', '.join('?' * len(rowids))})"
+        for term in terms:
+            matched.update(rowid for rowid, in db.execute(query, (f'"{term}"', *rowids)))
+    return matched
+
+
 def search(db, question, limit=3):
     """Return up to `limit` passages that best match the question, at most one per article."""
     terms = query_terms(question)
@@ -424,8 +489,13 @@ def search(db, question, limit=3):
         "WHERE passages MATCH ? ORDER BY score, rowid LIMIT ?",
         (*BM25_WEIGHTS, match, limit * CANDIDATES_PER_RESULT),
     ).fetchall()
+    covered = _terms_matched(db, terms, [row[0] for row in candidates]) if COVERAGE_BOOST else Counter()
     ranked = sorted(
-        (score * LEAD_BOOST if section == "" else score, rowid, title) for rowid, title, section, score in candidates
+        (
+            (score * LEAD_BOOST if section == "" else score) * (1 + COVERAGE_BOOST * covered[rowid] / len(terms)),
+            rowid, title,
+        )
+        for rowid, title, section, score in candidates
     )
     best = {}  # title -> (rowid, score)
     for score, rowid, title in ranked:
@@ -439,11 +509,61 @@ def search(db, question, limit=3):
     return found
 
 
+# Finding a pack and looking things up in it.
+
+def find_pack(explicit=None, environ=os.environ, folder=DEFAULT_PACK_DIR):
+    """Return the pack to use, or None.
+
+    The explicit path (even a missing one, so the error can name it), else the CSOULGPT_PACK variable, else the
+    last .sqlite file by name in the packs folder, which is the newest when the names hold dump dates.
+    """
+    if explicit is not None:
+        return Path(explicit)
+    if environ.get(PACK_ENV):
+        return Path(environ[PACK_ENV])
+    packs = (path for path in Path(folder).glob("*.sqlite") if path.is_file())
+    return max(packs, key=lambda path: path.name, default=None)
+
+
+def lookup(path, question, limit=3):
+    """Search the pack at `path` on a connection of its own; raise PackError when it cannot be used."""
+    if path is None:
+        raise PackError(NO_PACK)
+    with closing(open_pack(path)) as db:
+        try:
+            return search(db, question, limit)
+        except sqlite3.Error as error:
+            raise PackError(f"{path} could not be searched ({error}).") from error
+
+
+def pack_status(path):
+    """Return (available, message) for the pack at `path`, which may be None."""
+    if path is None:
+        return False, NO_PACK
+    try:
+        with closing(open_pack(path)) as db:
+            db.execute("SELECT rowid FROM passages WHERE passages MATCH ? LIMIT 1", ('"water"',)).fetchone()
+            articles = db.execute("SELECT value FROM meta WHERE key = 'articles'").fetchone()
+    except PackError as error:
+        return False, str(error)
+    except (sqlite3.Error, OSError) as error:
+        return False, f"{path} could not be searched ({error})."
+    return True, f"Knowledge pack: {path} ({articles[0] if articles else 'unknown'} articles)"
+
+
+def sources_note(passages):
+    """Return the line that names the articles behind a looked-up reply."""
+    if not passages:
+        return NO_SOURCES_NOTE
+    return f"Articles consulted: {'; '.join(passage.title for passage in passages)} ({SOURCE_CREDIT})"
+
+
 # Giving passages to the model.
 
-def excerpt_block(passages, word_budget=250):
-    """Return the passages as one delimited block holding at most `word_budget` words of excerpt text, or ''."""
+def fit_excerpts(passages, word_budget=250):
+    """Return (block, used): the excerpt block, or '', and the passages that appear in it."""
     lines = []
+    used = []
     left = word_budget
     for passage in passages:
         words = passage.text.split()
@@ -454,9 +574,15 @@ def excerpt_block(passages, word_budget=250):
         text = " ".join(words[:left]) + ("…" if len(words) > left else "")
         left -= len(words)
         lines.append(f"[{len(lines) + 1}] {passage.title}: {text}")
+        used.append(passage)
     if not lines:
-        return ""
-    return "\n".join((EXCERPT_HEADER, *lines, EXCERPT_FOOTER))
+        return "", []
+    return "\n".join((EXCERPT_HEADER, *lines, EXCERPT_FOOTER)), used
+
+
+def excerpt_block(passages, word_budget=250):
+    """Return the passages as one delimited block holding at most `word_budget` words of excerpt text, or ''."""
+    return fit_excerpts(passages, word_budget)[0]
 
 
 def with_excerpts(messages, passages, word_budget=250, rule=EXCERPT_RULE):
@@ -513,7 +639,7 @@ def main(argv=None):
         for rank, passage in enumerate(found, 1):
             heading = f" ({passage.section})" if passage.section else ""
             print(f"{rank}. {passage.title}{heading} [score {passage.score:.2f}]\n   {passage.text}")
-        print(f"{len(found)} passages in {milliseconds:.1f} ms")
+        print(f"{len(found)} passage{'' if len(found) == 1 else 's'} in {milliseconds:.1f} ms")
         return 0
     except (PackError, OSError, EOFError, ET.ParseError, sqlite3.Error) as error:
         parser.exit(1, f"{error}\n")

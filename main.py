@@ -4,6 +4,7 @@ import argparse
 import math
 import sys
 
+from knowledge import find_pack, pack_status
 from local_chat import (
     APPROVED_LANGUAGES, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, chat, check_ollama,
     ollama_endpoint, supports_thinking,
@@ -23,12 +24,20 @@ def main():
     conversation.add_argument(
         "--language", choices=APPROVED_LANGUAGES, default="en", help="Reply language (default: %(default)s).",
     )
+    conversation.add_argument(
+        "--lookup", action="store_true",
+        help="Look the --prompt or --stdin message up in the offline knowledge pack before replying.",
+    )
     browser = subcommands.add_parser("web", help="Open CsoulGPT in a local browser.")
     browser.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser.")
     # The browser sends its own language with each request, and takes no piped message.
-    browser.set_defaults(language="en", stdin=False)
+    browser.set_defaults(language="en", stdin=False, lookup=False)
     for command in (conversation, browser):
         command.add_argument("--model", default=DEFAULT_MODEL)
+        command.add_argument(
+            "--pack", metavar="PATH",
+            help="Knowledge pack for lookups (default: CSOULGPT_PACK, else the last .sqlite file by name in the packs folder)",
+        )
         command.add_argument("--temperature", type=float, default=0.7)
         command.add_argument(
             "--max-tokens", type=int,
@@ -41,6 +50,9 @@ def main():
             help="Use the model's thinking mode: auto follows Ollama's reported capabilities (default: %(default)s).",
         )
     args = parser.parse_args()
+    if args.lookup and args.prompt is None and not args.stdin:
+        parser.error("--lookup needs --prompt or --stdin")
+    args.pack = find_pack(args.pack)
     args.auto_max_tokens = args.max_tokens is None
     if args.auto_max_tokens:
         args.max_tokens = DEFAULT_MAX_TOKENS
@@ -63,6 +75,7 @@ def main():
     args.think = {"on": True, "off": False}.get(args.think, supported)
     if args.check:
         print(f"Ready: {args.model} via Ollama (thinking {'on' if args.think else 'off'}).")
+        print(pack_status(args.pack)[1])
         return 0
     if args.command == "web":
         from browser_chat import serve

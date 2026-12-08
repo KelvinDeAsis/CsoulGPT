@@ -15,8 +15,9 @@ function clipTitle(prompt, segmenter = titleSegmenter) {
 
 const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
 
-function buildRequestBody({prompt, history, partial, language}) {
+function buildRequestBody({prompt, history, partial, language, lookup}) {
   const request = {prompt, history: [], partial, language};
+  if (lookup === true) request.lookup = true;
   const emptyBody = JSON.stringify(request);
   const encoder = new TextEncoder();
   let size = encoder.encode(emptyBody).length;
@@ -50,12 +51,14 @@ function startChat() {
   const languageButton = document.querySelector('#reply-language');
   const languageCode = document.querySelector('#reply-language-code');
   const languageMenu = document.querySelector('#reply-language-menu');
+  const lookupButton = document.querySelector('#lookup');
   const send = document.querySelector('.send');
   const status = document.querySelector('#status');
   const toggle = document.querySelector('.sidebar-toggle');
 
   const chats = [];
   let active = newChat();
+  let lookupAvailable = false;
 
   function newChat() {
     return {turns: [], draft: '', busy: false, controller: null, language: 'en'};
@@ -323,6 +326,13 @@ function startChat() {
           parsedReplies.set(turn, parsed);
         }
         renderBlocks(reply, parsed.blocks);
+        if (turn.answer && turn.note) {
+          const note = document.createElement('p');
+          note.className = 'lookup-note';
+          note.lang = 'en';
+          note.textContent = turn.note;
+          reply.append(note);
+        }
         let restartLanguage;
         if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
           const retry = turn.error || !turn.answer;
@@ -348,13 +358,13 @@ function startChat() {
 
   async function restartReply(chat, turn, code) {
     if (chat.busy) return;
-    const {answer, language, truncated, stopped, suggest} = turn;
+    const {answer, language, truncated, stopped, suggest, note, sources} = turn;
     chat.language = turn.language = code;
     turn.answer = '';
     await requestReply(chat, turn);
     if (turn.answer) return;
     // Keep the original reply when the new one fails or is stopped before any text.
-    Object.assign(turn, {answer, language, truncated, stopped, notice: turn.error || 'Reply stopped.', error: ''});
+    Object.assign(turn, {answer, language, truncated, stopped, note, sources, notice: turn.error || 'Reply stopped.', error: ''});
     if (suggest) turn.suggest = suggest;
     if (active === chat) render();
   }
@@ -362,7 +372,9 @@ function startChat() {
   function syncComposer() {
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight + 1, 150) + 'px';
-    send.disabled = !active.busy && !active.draft.trim();
+    const hasDraft = Boolean(active.draft.trim());
+    send.disabled = !active.busy && !hasDraft;
+    lookupButton.disabled = !lookupAvailable || active.busy || !hasDraft;
     send.classList.toggle('stop', active.busy);
     send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
     const last = active.turns.at(-1);
@@ -393,6 +405,10 @@ function startChat() {
     turn.truncated = false;
     turn.error = '';
     turn.stream = '';
+    if (!turn.answer) {
+      delete turn.note;
+      delete turn.sources;
+    }
     render();
     scroll.scrollTop = scroll.scrollHeight;
 
@@ -403,7 +419,9 @@ function startChat() {
         {role: 'assistant', content: item.answer},
       ]);
     try {
-      const body = buildRequestBody({prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language});
+      const body = buildRequestBody({
+        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup: turn.lookup,
+      });
       const response = await fetch('/api/chat', {
         method: 'POST',
         signal: controller.signal,
@@ -424,6 +442,7 @@ function startChat() {
           buffer = lines.pop();
           for (const line of lines) {
             const event = JSON.parse(line);
+            if (!event) continue;
             if (event.error) throw new Error(event.error);
             if (event.done) {
               const segment = turn.stream.trim();
@@ -438,7 +457,14 @@ function startChat() {
               finished = true;
               break;
             }
-            turn.stream += event.text;
+            if (turn.lookup && Array.isArray(event.sources)) {
+              // A continuation may drop excerpts to make room; the reply as a whole keeps its first note.
+              if (turn.answer && turn.note) continue;
+              turn.sources = event.sources;
+              turn.note = typeof event.note === 'string' ? event.note : '';
+            } else if (typeof event.text === 'string') {
+              turn.stream += event.text;
+            }
           }
           if (active === chat && !finished) renderThread();
         }
@@ -476,20 +502,40 @@ function startChat() {
     }
   });
 
-  composer.addEventListener('submit', event => {
-    event.preventDefault();
-    if (active.busy) {
-      active.controller.abort();
-      return;
-    }
+  function sendDraft(lookup) {
     const prompt = active.draft.trim();
-    if (!prompt) return;
+    if (!prompt || active.busy) return;
     if (!active.turns.length) chats.unshift(active);
-    const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language};
+    const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language, lookup};
     active.turns.push(turn);
     active.draft = input.value = '';
     requestReply(active, turn, {allowSuggestion: true});
+  }
+
+  composer.addEventListener('submit', event => {
+    event.preventDefault();
+    if (active.busy) active.controller.abort();
+    else sendDraft(false);
   });
 
+  lookupButton.addEventListener('click', () => {
+    if (lookupAvailable) sendDraft(true);
+  });
+
+  async function checkKnowledge() {
+    const unavailable = 'Offline lookup is unavailable.';
+    try {
+      const response = await fetch('/api/knowledge');
+      if (!response.ok) throw new Error(unavailable);
+      const {available, message} = await response.json();
+      lookupAvailable = available === true;
+      lookupButton.title = lookupAvailable ? 'Look up this message in the offline encyclopedia' : message || unavailable;
+    } catch {
+      lookupButton.title = unavailable;
+    }
+    syncComposer();
+  }
+
   render();
+  checkKnowledge();
 }

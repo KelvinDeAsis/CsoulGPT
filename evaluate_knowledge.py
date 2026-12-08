@@ -7,7 +7,9 @@
 --retrieval-only needs no model: it reports whether search finds each question's article and answer.
 A live run asks local Ollama each question without excerpts (baseline), with searched excerpts
 (retrieval) and with the best passage of the expected article (oracle), and writes one JSON line per
-reply. The automatic grades only match answer words, so review them: add a "grade" field to a line
+reply. The "lookup" condition builds each request as the app does for /lookup and the browser button
+(3 passages, the default word budget, so --k and --word-budget do not apply) and times the search too.
+--pack defaults to the pack the app would use. The automatic grades only match answer words, so review them: add a "grade" field to a line
 to override its "auto" grade, then recompute the summary with --grade-file.
 """
 
@@ -24,16 +26,19 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from evaluate_chat import CASES, shorten
-from knowledge import EXCERPT_RULE, OPEN_EXCERPT_RULE, Passage, PackError, open_pack, search, with_excerpts
+from knowledge import (
+    EXCERPT_RULE, NO_PACK, OPEN_EXCERPT_RULE, Passage, PackError, find_pack, open_pack, search, with_excerpts,
+)
 from local_chat import (
-    DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, ChatError, chat_messages, check_ollama, stream_reply,
+    DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, ChatError, chat_messages, check_ollama, lookup_messages,
+    stream_reply,
 )
 
 
 QUESTIONS_PATH = Path(__file__).with_name("knowledge_questions.json")
-CONDITIONS = ("baseline", "retrieval", "retrieval-open", "oracle")
+CONDITIONS = ("baseline", "retrieval", "retrieval-open", "oracle", "lookup")
 DEFAULT_CONDITIONS = ("baseline", "retrieval", "oracle")
-# Conditions that search the pack, with the rule each adds to the system prompt.
+# Conditions that add excerpts after chat_messages(), with the rule each adds to the system prompt.
 RETRIEVAL_CONDITIONS = {"retrieval": EXCERPT_RULE, "retrieval-open": OPEN_EXCERPT_RULE, "oracle": EXCERPT_RULE}
 KINDS = ("correct", "contradictory", "wrong", "abstain", "failed", "skipped")
 ANSWER_DEPTH = 3  # how many top passages are searched for an answer in the retrieval report
@@ -42,6 +47,8 @@ _PUNCTUATION = str.maketrans({
     **{mark: "-" for mark in "‐‑‒–—―−"},
     **{mark: "'" for mark in "‘’‛ʼ′`´"},
 })
+# Letters that NFKD does not split into a plain letter and an accent.
+_UNDECOMPOSED = str.maketrans({"ł": "l", "ø": "o", "đ": "d", "ħ": "h", "ı": "i", "æ": "ae", "œ": "oe"})
 _NUMBER = re.compile(r"\d[\d.,]*")
 _ABSTAIN = re.compile(
     r"\bi (?:do not|don't|dont) (?:know|have)\b"
@@ -56,7 +63,8 @@ _ABSTAIN = re.compile(
 def fold(text):
     """Casefold, strip accents and use plain dashes and apostrophes."""
     text = unicodedata.normalize("NFKD", text.translate(_PUNCTUATION).casefold())
-    return "".join(char for char in text if not unicodedata.combining(char)).translate(_PUNCTUATION)
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return text.translate(_UNDECOMPOSED).translate(_PUNCTUATION)
 
 
 def mentions(text, alias):
@@ -220,8 +228,15 @@ def run_answers(args, stream, db, items, repeats, conditions=DEFAULT_CONDITIONS,
 
 def _answer(args, stream, db, item, condition):
     question = item["question"]
-    messages = chat_messages([], question, args.max_tokens, model=args.model, language="en")
+    start = None
     passages = []
+    if condition == "lookup":
+        start = perf_counter()  # the app searches while the user waits
+        messages, passages = lookup_messages(
+            [], question, args.max_tokens, search(db, question, 3), model=args.model, language="en",
+        )
+    else:
+        messages = chat_messages([], question, args.max_tokens, model=args.model, language="en")
     if condition in ("retrieval", "retrieval-open"):
         passages = search(db, question, args.k)
     elif condition == "oracle":
@@ -229,11 +244,12 @@ def _answer(args, stream, db, item, condition):
         if passage is None:
             return {"reply": "", "auto": "skipped", "titles": [], "seconds": 0.0}
         passages = [passage]
-    if condition != "baseline":
+    if condition in RETRIEVAL_CONDITIONS:
         messages = with_excerpts(messages, passages, args.word_budget, RETRIEVAL_CONDITIONS[condition])
     chunks = []
     error = None
-    start = perf_counter()
+    if start is None:
+        start = perf_counter()
     try:
         chunks.extend(stream(args, messages))
         if not "".join(chunks).strip():
@@ -264,20 +280,49 @@ def row_kind(row):
 
 
 def summarize(rows):
-    """Return counts per (model, condition, category) and each model's paired baseline to retrieval change.
+    """Return counts per (model, condition, category) and each model's paired changes from baseline.
 
-    A question counts as correct under a condition when more than half of its repeats are correct.
+    In "changes", a question counts as correct under a condition when more than half of its repeats
+    are correct. A question's score is the fraction of its repeats that are correct, leaving out
+    skipped calls: "scores" sums it per (model, condition) as (total, questions), and
+    "score_changes" holds (baseline, condition) scores for each question where they differ.
     """
     counts = {}
     results = {}  # model -> id -> condition -> [correct per repeat]
+    made = {}  # model -> id -> condition -> [correct per repeat that was not skipped]
     for row in rows:
         kind = row_kind(row)
         counts.setdefault((row["model"], row["condition"], row["category"]), Counter())[kind] += 1
         question = results.setdefault(row["model"], {}).setdefault(row["id"], {})
         question.setdefault(row["condition"], []).append(kind == "correct")
+        if kind != "skipped":
+            question = made.setdefault(row["model"], {}).setdefault(row["id"], {})
+            question.setdefault(row["condition"], []).append(kind == "correct")
+    targets = [condition for condition in CONDITIONS if condition != "baseline"]
+    scores = {}
+    score_changes = {}  # model -> condition -> id -> (baseline score, condition score)
+    for model, questions in made.items():
+        fractions = {
+            name: {condition: sum(correct) / len(correct) for condition, correct in by_condition.items()}
+            for name, by_condition in questions.items()
+        }
+        for by_condition in fractions.values():
+            for condition, score in by_condition.items():
+                total, count = scores.get((model, condition), (0, 0))
+                scores[model, condition] = (total + score, count + 1)
+        for target in targets:
+            paired = {
+                name: (by_condition["baseline"], by_condition[target])
+                for name, by_condition in fractions.items()
+                if "baseline" in by_condition and target in by_condition
+            }
+            if paired:
+                score_changes.setdefault(model, {})[target] = {
+                    name: pair for name, pair in paired.items() if pair[0] != pair[1]
+                }
     changes = {}  # model -> condition -> change from baseline
     for model, questions in results.items():
-        for target in RETRIEVAL_CONDITIONS:
+        for target in targets:
             change = {"improved": [], "worsened": [], "same": []}
             for name, by_condition in questions.items():
                 if "baseline" not in by_condition or target not in by_condition:
@@ -289,7 +334,7 @@ def summarize(rows):
                 change["same" if before == after else "improved" if after else "worsened"].append(name)
             if any(change.values()):
                 changes.setdefault(model, {})[target] = change
-    return {"counts": counts, "changes": changes}
+    return {"counts": counts, "changes": changes, "scores": scores, "score_changes": score_changes}
 
 
 def summary_lines(rows):
@@ -309,6 +354,15 @@ def summary_lines(rows):
             lines.extend(
                 f"  {label}: {', '.join(change[label])}" for label in ("improved", "worsened") if change[label]
             )
+    for model, condition in sorted(summary["scores"], key=lambda key: (key[0], order.get(key[1], len(order)))):
+        total, count = summary["scores"][model, condition]
+        lines.append(f"{model}, {condition} summed score: {round(total, 2):g} of {count}")
+    for model, by_target in summary["score_changes"].items():
+        for target, changed in by_target.items():
+            detail = ", ".join(
+                f"{name} {round(before, 2):g} -> {round(after, 2):g}" for name, (before, after) in changed.items()
+            )
+            lines.append(f"{model}, baseline to {target} (score changes): {detail or 'none'}")
     return lines
 
 
@@ -326,12 +380,14 @@ def read_rows(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--pack", help="Knowledge pack to search (required except with --grade-file).")
+    parser.add_argument(
+        "--pack", help="Knowledge pack to search (default: CSOULGPT_PACK, else the newest one in the packs folder).",
+    )
     parser.add_argument("--split", choices=("test", "dev", "all"), default="test")
     parser.add_argument("--retrieval-only", action="store_true", help="Measure search only; no model is used.")
     parser.add_argument("--repeats", type=int, default=3, metavar="N")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--k", type=int, default=3, help="Passages given to the model in the retrieval condition.")
+    parser.add_argument("--k", type=int, default=3, help="Passages given to the model in the retrieval conditions.")
     parser.add_argument("--word-budget", type=int, default=250, help="Most words of excerpt text per question.")
     parser.add_argument("--out", help="New JSONL file for the replies (required for a live run).")
     parser.add_argument("--questions", default=QUESTIONS_PATH)
@@ -363,8 +419,9 @@ def main(argv=None):
         for line in lines:
             print(line)
         return 0
-    if not options.pack:
-        parser.error("--pack is required")
+    pack = find_pack(options.pack)
+    if pack is None:
+        parser.error(NO_PACK)
     if not options.retrieval_only:
         if not options.out:
             parser.error("--out is required for a live run")
@@ -372,7 +429,7 @@ def main(argv=None):
             parser.error(f"--out {options.out} already exists")
     try:
         items = load_questions(options.questions, options.split)
-        db = open_pack(options.pack)
+        db = open_pack(pack)
     except (OSError, ValueError, KeyError, PackError) as error:
         parser.exit(1, f"{error}\n")
     with closing(db):

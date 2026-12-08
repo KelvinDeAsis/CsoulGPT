@@ -11,9 +11,10 @@ import socket
 import sys
 import webbrowser
 
+from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
     APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated, chat_messages,
-    shortcut_reply, stream_reply, suggested_language,
+    lookup_messages, shortcut_reply, stream_reply, suggested_language,
 )
 
 
@@ -68,6 +69,12 @@ class ChatHandler(BaseHTTPRequestHandler):
         if self.headers.get("Host") != self.local_host():
             self.send_error(403)
             return
+        if self.path == "/api/knowledge":
+            available, message = pack_status(getattr(self.args, "pack", None))
+            body = json.dumps({"available": available, "message": message}).encode("utf-8")
+            self.begin_response("application/json; charset=utf-8", len(body))
+            self.wfile.write(body)
+            return
         if self.path not in ASSETS:
             self.send_error(404)
             return
@@ -77,11 +84,12 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_request(self):
-        """Return (answer, messages, previous, suggestion).
+        """Return (answer, messages, previous, suggestion, sources).
 
         answer is set when the request is answered without the model. Otherwise messages are
         what to send; for a new prompt, previous is the last reply in the history and
-        suggestion is the language to offer, each possibly None.
+        suggestion is the language to offer, each possibly None. For a lookup request, sources
+        are the passages in the messages (possibly none); otherwise sources is None.
         """
         if self.headers.get_content_type() != "application/json":
             raise ValueError
@@ -93,6 +101,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         history = request["history"]
         incomplete = request.get("partial")
         language = request.get("language")
+        looking = request.get("lookup", False)
+        if not isinstance(looking, bool):
+            raise ValueError
         if language is None:
             language = "en"
         if not isinstance(language, str) or language not in APPROVED_LANGUAGES:
@@ -116,15 +127,27 @@ class ChatHandler(BaseHTTPRequestHandler):
         history = [{**message, "content": without_lone_surrogates(message["content"])} for message in history]
         if incomplete is not None:
             incomplete = without_lone_surrogates(incomplete)
-        previous = history[-1]["content"] if incomplete is None and history else None
-        if previous is not None:
+        # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
+        previous = history[-1]["content"] if incomplete is None and history and not looking else None
+        if previous is not None and not looking:
             answer = shortcut_reply(prompt, previous, language)
             if answer is not None:
-                return answer, None, None, None
-        messages = chat_messages(
-            history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
-        )
-        return None, messages, previous, suggested_language(prompt, language) if incomplete is None else None
+                return answer, None, None, None, None
+        sources = None
+        if looking:
+            try:
+                passages = lookup(getattr(self.args, "pack", None), prompt)
+            except PackError as error:
+                raise ChatError(str(error)) from error
+            messages, sources = lookup_messages(
+                history, prompt, self.args.max_tokens, passages, incomplete, model=self.args.model, language=language,
+            )
+        else:
+            messages = chat_messages(
+                history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
+            )
+        suggestion = suggested_language(prompt, language) if incomplete is None else None
+        return None, messages, previous, suggestion, sources
 
     def do_POST(self):
         host = self.local_host()
@@ -141,11 +164,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                answer, messages, previous, suggestion = self.read_request()
+                answer, messages, previous, suggestion, sources = self.read_request()
                 if answer is not None:
                     event(text=answer)
                     event(done=True)
                     return
+                if sources is not None:
+                    event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
                 with closing(stream_reply(self.args, messages, cancelled=self.client_gone, previous=previous)) as reply:

@@ -210,6 +210,20 @@ test('keeps megabyte-scale malformed sources in one paragraph', () => {
 
 const exchange = value => [{role: 'user', content: value}, {role: 'assistant', content: 'answer'}];
 
+test('keeps normal request JSON identical with lookup omitted or false', () => {
+  const request = {prompt: 'current', history: exchange('earlier'), partial: null, language: 'en'};
+  const expected = '{"prompt":"current","history":[{"role":"user","content":"earlier"},{"role":"assistant","content":"answer"}],"partial":null,"language":"en"}';
+  assert.equal(buildRequestBody(request), expected);
+  assert.equal(buildRequestBody({...request, lookup: false}), expected);
+});
+
+test('includes lookup on initial and continued lookup requests', () => {
+  for (const partial of [null, 'start of reply']) {
+    const request = {prompt: 'current', history: exchange('earlier'), partial, language: 'es', lookup: true};
+    assert.deepEqual(JSON.parse(buildRequestBody(request)), request);
+  }
+});
+
 test('drops the oldest whole exchange using serialized UTF-8 bytes', () => {
   const latest = exchange('😀'.repeat(15000));
   const older = exchange('😀'.repeat(51000));
