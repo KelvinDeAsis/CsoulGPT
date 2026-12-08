@@ -25,6 +25,7 @@
   .assistant blockquote { border-left: 2px solid #474747; margin: 0 0 14px; padding-left: 12px; }
   .assistant hr { width: 100%; border: 0; border-top: 1px solid #474747; margin: 0 0 14px; }
   .reply-text { white-space: pre-line; }
+  .assistant .lookup-note { color: #a6a6a6; font-size: 12px; margin: 0; }
   .assistant ol { margin: 0 0 14px; padding-left: 22px; }
   .assistant li { padding-left: 3px; margin-bottom: 6px; }
   footer { width: min(100%, 752px); padding: 8px 20px 13px; margin: 0 auto; }
@@ -44,6 +45,9 @@
   .reply-language-native { color: #b0b0b0; }
   .reply-language-check { visibility: hidden; }
   #reply-language-menu [aria-checked="true"] .reply-language-check { visibility: visible; }
+  .lookup { flex: none; height: 34px; padding: 0 8px; border-radius: 9px; background: #383838; font-size: 12px; }
+  .lookup:hover:not(:disabled) { background: #474747; }
+  .lookup:disabled { color: #a6a6a6; cursor: default; }
   .send { height: 34px; width: 34px; flex: 0 0 34px; border-radius: 50%; display: grid; place-items: center; background: #efefef; color: #212121; font-size: 20px; font-weight: 600; }
   .send:disabled { background: #515151; color: #bdbdbd; cursor: default; }
   .send.stop span { width: 12px; height: 12px; border-radius: 2px; background: currentColor; font-size: 0; }
