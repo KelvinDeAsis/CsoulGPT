@@ -458,6 +458,8 @@ function startChat() {
               break;
             }
             if (turn.lookup && Array.isArray(event.sources)) {
+              // A continuation may drop excerpts to make room; the reply as a whole keeps its first note.
+              if (turn.answer && turn.note) continue;
               turn.sources = event.sources;
               turn.note = typeof event.note === 'string' ? event.note : '';
             } else if (typeof event.text === 'string') {

@@ -282,6 +282,17 @@ class TerminalLookupTests(PackTestCase):
         self.assertEqual(sent[3], plain(self.exchange("Part\nPart\nend."), "Next"))
         self.assertEqual(output.count(sources_note(found)), 3)
 
+    def test_a_continuation_that_drops_excerpts_keeps_the_first_note(self):
+        found = self.found()
+
+        def crowded(history, prompt, max_tokens, passages, partial=None, **keywords):
+            messages, used = lookup_messages(history, prompt, max_tokens, passages, partial, **keywords)
+            return messages, used if partial is None else used[:1]
+
+        with patch("local_chat.lookup_messages", side_effect=crowded):
+            _, output, _ = self.run_chat([f"/lookup {QUESTION}", "/continue", "/exit"], [None, "end."])
+        self.assertEqual(output.count(sources_note(found)), 2)
+
     def test_continue_does_not_search_again(self):
         found = self.found()
         with patch("local_chat.knowledge.lookup", return_value=found) as search:

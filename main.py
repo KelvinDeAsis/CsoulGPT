@@ -36,7 +36,7 @@ def main():
         command.add_argument("--model", default=DEFAULT_MODEL)
         command.add_argument(
             "--pack", metavar="PATH",
-            help="Knowledge pack for lookups (default: CSOULGPT_PACK, else the newest .sqlite file in the packs folder)",
+            help="Knowledge pack for lookups (default: CSOULGPT_PACK, else the last .sqlite file by name in the packs folder)",
         )
         command.add_argument("--temperature", type=float, default=0.7)
         command.add_argument(

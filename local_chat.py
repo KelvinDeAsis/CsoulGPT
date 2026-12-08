@@ -1218,7 +1218,8 @@ def chat(args):
                 messages, used = lookup_messages(
                     history, prompt, args.max_tokens, passages, partial, model=args.model, language=turn_language,
                 )
-                note = knowledge.sources_note(used)
+                # A continuation may drop excerpts to make room, but the reply as a whole still used them all.
+                note = knowledge.sources_note(used if looking else passages)
                 if looking:
                     passages = used  # what /continue sends again
             for chunk in stream_reply(args, messages, previous=previous):
