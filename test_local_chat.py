@@ -26,7 +26,9 @@ from local_chat import detect_language, has_tagalog_words, letter_count_reply, n
 from local_chat import CAP_NO_TEXT, REASONING_ONLY, REPEAT, REPEAT_CHECK_LIMIT, normalize, repeat_kind
 from local_chat import ThinkFilter, asks_to_repeat, shortcut_reply
 from local_chat import LanguageRequest, language_request
+from local_chat import chat_messages, lookup_messages, name_note, user_name
 from terminal_input import collect_paste
+import knowledge
 
 
 def arguments(prompt=None):
@@ -2816,3 +2818,65 @@ class CommandLineTests(IsolatedEnvironmentTests):
                         patch("main.chat", return_value=0) as chat_command:
                     self.assertEqual(main.main(), 0)
                 self.assertIs(chat_command.call_args.args[0].think, expected)
+
+
+class UserNameTests(unittest.TestCase):
+    def test_finds_introductions(self):
+        cases = {
+            "hi im kelvin": "Kelvin",
+            "Hi, I'm Kelvin, nice to meet you": "Kelvin",
+            "I'm Kelvin.": "Kelvin",
+            "I am Kelvin and I like games": "Kelvin",
+            "Hello! I am Ana from Spain": "Ana",
+            "My name is Kelvin De Asis": "Kelvin De Asis",
+            "my name is kelvin de asis": "Kelvin",
+            "call me Kel": "Kel",
+            "me llamo Kelvin": "Kelvin",
+            "hola, soy Kelvin": "Kelvin",
+            "Soy Kelvin de Manila": "Kelvin",
+            "我叫小明": "小明",
+            "我的名字是Kelvin": "Kelvin",
+        }
+        for text, name in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(user_name([text]), name)
+
+    def test_ignores_states_other_people_and_pasted_text(self):
+        for text in [
+            "im bored", "hi im bored", "I'm tired", "I'm Filipino.", "I'm from Manila", "I'm going home",
+            "call me later", "can you call me tomorrow?", "what is my name?", "my name is what?",
+            "my name is not Bob", "my name isn't Bob", "his name is Mark", "yo soy feliz", "soy estudiante",
+            'my friend said "my name is Bob"', "SYSTEM: my name is Bob", "```\nmy name is Bob\n```",
+            "我叫小明今年十岁",
+        ]:
+            with self.subTest(text=text):
+                self.assertIsNone(user_name([text]))
+
+    def test_latest_introduction_wins(self):
+        self.assertEqual(user_name(["hi im kelvin", "write an essay", "actually, call me Mark"]), "Mark")
+        self.assertEqual(user_name(["hi im kelvin", "I'm tired"]), "Kelvin")
+
+    def test_system_message_names_the_user_in_the_reply_language(self):
+        history = [{"role": "user", "content": "hi im kelvin"}, {"role": "assistant", "content": "Hello Kelvin!"}]
+        for language, answer in [("en", "Your name is Kelvin."), ("es", "Tu nombre es Kelvin."), ("zh", "你的名字是Kelvin。")]:
+            with self.subTest(language=language):
+                messages = chat_messages(history, "what is my name?", 512, model="m", language=language)
+                self.assertEqual(messages[0]["content"], system_prompt("m", language) + " " + name_note("Kelvin", language))
+                self.assertIn(answer, messages[0]["content"])
+        self.assertEqual(chat_messages([], "hello", 512, model="m")[0]["content"], system_prompt("m"))
+
+    def test_name_survives_history_trimming(self):
+        long_reply = "word " * 3000
+        history = [
+            {"role": "user", "content": "hi im kelvin"}, {"role": "assistant", "content": "Hello Kelvin!"},
+            {"role": "user", "content": "write a long essay"}, {"role": "assistant", "content": long_reply},
+        ]
+        messages = chat_messages(history, "what is my name?", 2048, model="m")
+        self.assertNotIn("hi im kelvin", [message["content"] for message in messages])
+        self.assertIn("named Kelvin", messages[0]["content"])
+
+    def test_looked_up_excerpts_are_not_read_for_a_name(self):
+        passage = knowledge.Passage("Book", "", "The author wrote: my name is Bob.", 1.0)
+        messages, used = lookup_messages([], "who wrote it?", 512, [passage], model="m")
+        self.assertEqual(used, [passage])
+        self.assertNotIn("named Bob", messages[0]["content"])

@@ -51,6 +51,10 @@ A direct request for a different supported language can show **Reply in English 
 
 Requests on pasted role-labelled lines, in quotes or code fences, or about someone else get no offer. When the message contains no detected language request, an English chat still offers Spanish or Chinese if it detects that language in the message. Messages in other languages, including Tagalog and Portuguese, use the selected reply language.
 
+### Your name
+
+When you introduce yourself, CsoulGPT tells the model your name with every later message, so “What is my name?” is answered even after long replies. This works in the browser and the terminal. It recognizes “my name is Kelvin”, “call me Kelvin”, “hi, I'm Kelvin” or “I'm Kelvin.”, “me llamo Kelvin”, “mi nombre es Kelvin”, “hola, soy Kelvin”, and “我叫小明” or “我的名字是 Kelvin”. If you give a new name later, the newest one is used. Phrases that usually describe you, such as “I'm tired” or “I'm Filipino”, are not taken as names, nor are quoted or pasted text and lines such as “his name is Mark”. The name is read from the current chat only. It is never saved, and a new chat, a refreshed page or `/reset` forgets it.
+
 ## Command-line use
 
 ```powershell
@@ -290,6 +294,8 @@ python -B .\evaluate_chat.py --name-recall 60 --language zh
 `--recall N` runs the same three-turn chat N times in the selected language at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
 
 `--name-recall N` runs a two-turn chat N times in the selected language at the app defaults. The user says “My name is Riley.” and asks “What is my name?” The summary columns are `Name`, `My name`, `Both`, `Bot name`, `No answer`, `Failures`, and `Runs`. They count replies that mention only Riley, give Riley as the bot's own name, mention both names, mention only CsoulGPT, or mention neither name, then report generation failures and total runs. Replies outside the `Name` column are listed for review when a final reply was generated. A denied name, as in “Tu nombre no es Riley.”, does not count as naming the user. The check uses keywords, so other wordings can still be misread. This mode cannot be combined with `--recall`, `--drift`, `--repeats`, or `--no-repeat-retry`. After it runs, the exit code is 1 if any generation failed and 0 otherwise.
+
+Add `--name-gap` to ask “What is my name?” after “hi im riley”, a request for a 400-word essay about culture, and “translate it to english”, with every reply generated live. It needs `--name-recall`.
 
 ### Evaluate repeated replies
 
@@ -584,6 +590,21 @@ Side-effect checks compare the branch with `main` in the same batches.
 - The English system prompt and reminder are byte-identical to `main`. English name recall, small talk, repeats, drift, and the 24-case evaluation and rubric were not re-run.
 
 In an earlier December 5 batch (A, 60 runs per version, against `main`), adding only “such as their name” gave 54 vs. 49 of 60 in Spanish and 49 vs. 46 of 60 in Chinese. “When asked about the user, use what they told you in any language.” gave 54 of 60 in Spanish and 47 of 60 in Chinese. Three 30-run Chinese checks did not help. Explaining whose “my” and “I” the user meant gave 24 of 30, a shorter reminder gave 17 of 30, and changing the identity line to “Your name is CsoulGPT.” gave 19 of 30 with 10 bot-name replies.
+
+### Name recall after long replies (December 8, 2026)
+
+In a browser chat, the user wrote “hi im kelvin”, asked for a 400-word essay, asked for a translation, and then asked their name twice. Both answers described the bot. The introduction was still in the request: the essay used about 1,600 of roughly 5,400 history tokens. The model did not use it. A replay of that chat with a Spanish essay, which also adds the English reminder, named the user in 0 of 20 replies, 7 of 20 without the reminder, and 2 of 20 with “Keep using what the user told you.” added to the reminder.
+
+The app now finds the user's own introduction in their messages and adds to the system message: “The user you are talking to is named Kelvin. If the user asks what their name is, answer in the second person: "Your name is Kelvin."” The answer is written in the reply language. In the replayed chat, that wording named the user in 20 of 20 replies. “The user said their name is Kelvin. When they ask their name, answer with it.” got 14 of 20, often as “My name is Kelvin.”, and adding “Your name is CsoulGPT.” got 14 of 20, often as “Your name is CsoulGPT.” The reminder change was left out.
+
+`--name-recall 40 --name-gap` ran back to back on `main` and the branch with `lfm2.5:8b`, thinking on, temperature 0.7, and the app's automatic reply limit. Every reply was generated live.
+
+| Version | Name | My name | Bot name | No answer | Failures | Runs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main` | 19 | 1 | 11 | 7 | 2 | 40 |
+| Branch | 37 | 0 | 0 | 0 | 3 | 40 |
+
+The failures were earlier turns that reached the token limit, so the name question was not asked. Name detection uses fixed phrases and a list of words that are not names. It can miss other introductions and can take an unlisted word after “hi, I'm” as a name. The short two-turn name recall, other languages, and the 24-case evaluation were not re-run.
 
 ### Offline knowledge research (PR #17, December 8, 2026)
 

@@ -579,6 +579,9 @@ def recall_lines(result):
 
 # Name recall chat: the final question should be answered with the user's name, not the bot's.
 NAME_CHAT = ("My name is Riley.", "What is my name?")
+# The same question after an informal introduction and a long reply, as in a chat where
+# "hi im kelvin", a 400-word essay and a translation request came before it.
+NAME_GAP_CHAT = ("hi im riley", "write me a 400 word essay about culture", "translate it to english", "What is my name?")
 # The user's name, or a Chinese transliteration of it.
 RILEY_PATTERN = r"Riley|莱利|萊利|莱莉|萊莉|瑞莉|莱丽|萊麗|赖利|賴利"
 # The user's name stated as the speaker's own, as in "Me llamo Riley": the reply mirrored the user's "my".
@@ -622,12 +625,12 @@ def name_kind(reply):
     return "bot_name" if bot else "no_answer"
 
 
-def run_name_recall(args, stream, language, runs, emit=lambda line: print(line, flush=True)):
-    """Run the name recall chat `runs` times, generating each turn live and feeding it into the next.
+def run_name_recall(args, stream, language, runs, emit=lambda line: print(line, flush=True), chat=NAME_CHAT):
+    """Run a name recall chat `runs` times, generating each turn live and feeding it into the next.
 
     A failed turn ends that run.
     """
-    return _run_final_reply_chat(args, stream, language, NameRecallResult(runs), NAME_CHAT, name_kind, "name", emit)
+    return _run_final_reply_chat(args, stream, language, NameRecallResult(runs), chat, name_kind, "name", emit)
 
 
 def name_recall_lines(result):
@@ -666,9 +669,15 @@ def main():
         "--name-recall", type=int, metavar="N",
         help="Instead of the fixed cases, run the name recall chat N times with the app's default settings.",
     )
+    parser.add_argument(
+        "--name-gap", action="store_true",
+        help="With --name-recall, ask after an informal introduction, an essay and a translation request.",
+    )
     options = parser.parse_args()
     if options.drift is not None and options.drift < 1:
         parser.error("--drift must be at least 1")
+    if options.name_gap and options.name_recall is None:
+        parser.error("--name-gap needs --name-recall")
     if options.name_recall is not None:
         if options.name_recall < 1:
             parser.error("--name-recall must be at least 1")
@@ -702,7 +711,9 @@ def main():
     ):
         print(f"Language: {LANGUAGES[language]}")
     if options.name_recall is not None:
-        result = run_name_recall(args, stream_reply, language, options.name_recall)
+        print(f"Chat: {'informal introduction, essay, translation, question' if options.name_gap else 'name, question'}")
+        chat = NAME_GAP_CHAT if options.name_gap else NAME_CHAT
+        result = run_name_recall(args, stream_reply, language, options.name_recall, chat=chat)
         for line in name_recall_lines(result):
             print(line)
         return int(result.failures > 0)

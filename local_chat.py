@@ -362,6 +362,97 @@ def language_request(text):
     return (direct or found)[-1] if found else None
 
 
+# The user's name, found in their own introductions and restated on the system message.
+# On December 8, 2026, after "hi im kelvin", a long essay and one more exchange, "what is my
+# name?" got the name in 1 of 20 replies while it was still in the context; with the note
+# below, 20 of 20. Replies without it named the bot, or gave the user's name as the bot's own.
+_NAME = r"(?P<name>[^\W\d_][\w'’-]*)"
+# Further capitalized words of a full name, as in "My name is Kelvin De Asis".
+_MORE_NAMES = r"(?P<more>(?:[ \t]+[A-Z][\w'’-]*){0,2})"
+_GREETING = r"(?:hi|hello|hey|hiya|hola|buenas)"
+# "I'm" and "soy" usually describe a state ("I'm tired"), so they count only after a greeting
+# or before a capitalized word, then only before the end of a sentence or "and" or "from".
+_INTRO_END = r"(?=[ \t]*(?:$|[.!?,;:…]|\b(?:and|from|by the way|y|de)\b))"
+_NAME_PATTERNS = (
+    # Case is ignored in the phrase only, so _MORE_NAMES still needs capitals.
+    re.compile(rf"\b(?i:my name is|my name['’]s|mi nombre es|me llamo)[ \t]+{_NAME}{_MORE_NAMES}"),
+    re.compile(rf"\b(?:call me|ll[aá]mame)[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
+    re.compile(rf"\b{_GREETING}[ \t,!.]+(?:i am|i['’]?m|soy)[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
+    re.compile(rf"(?:^|(?<=[.!?,;:][ \t]))(?:I am|I['’]?m|[Ss]oy)[ \t]+(?P<name>[A-Z][\w'’-]*){_INTRO_END}"),
+)
+# 我叫小明, 我的名字是 Kelvin: a Latin name, or two or three Han characters before punctuation or the end.
+_CHINESE_NAME = re.compile(
+    r"(?:我叫|我的名字(?:是|叫)|叫我)[ \t]*(?:(?P<name>[A-Za-z][\w'’-]*)"
+    r"|(?P<han>[一-鿿]{2,3})(?=$|[ \t，。！？!?,.、；;]))"
+)
+# Words after "I'm", "soy", "call me" or "my name is" that are not names.
+_NOT_NAMES = frozenset(
+    "a an the not no so just also still really very too here there back home fine good great ok okay alright "
+    "well sorry sure ready done new tired bored sad happy glad sick hungry busy lost confused stuck curious "
+    "excited interested afraid scared worried late early free cool going trying looking learning working "
+    "doing feeling thinking asking wondering using writing reading studying playing gonna about in at on "
+    "from with your you yours my me later tomorrow maybe crazy whatever anything nothing something "
+    "what who how why when where now anytime hard difficult long short weird unique common spelled pronounced "
+    "un una el la muy nuevo nueva de del bien mal aqui aquí estudiante tu su no "
+    # Nationalities and languages, which English capitalizes.
+    "filipino filipina pinoy pinay american canadian mexican british english spanish chinese japanese korean "
+    "indian german french italian russian brazilian australian asian european african latino latina "
+    "español española mexicano mexicana chino china".split()
+)
+
+
+def _introductions(line):
+    """Yield (position, name) for each introduction of the speaker in one line."""
+    for pattern in _NAME_PATTERNS:
+        for match in pattern.finditer(line):
+            name = match["name"]
+            if name.lower() in _NOT_NAMES:
+                continue
+            more = match.groupdict().get("more") or ""
+            full = " ".join([name, *more.split()])
+            yield match.start("name"), full[0].upper() + full[1:]
+    for match in _CHINESE_NAME.finditer(line):
+        name = match["name"] or match["han"]
+        if name.lower() not in _NOT_NAMES:
+            yield match.start(), name[0].upper() + name[1:]
+
+
+def user_name(texts):
+    """Return the name the user last gave for themselves in these messages, or None.
+
+    Quoted text, code fences and role-labelled lines are someone else's words, so they are skipped.
+    """
+    found = None
+    for text in texts:
+        fenced = False
+        for line in text.splitlines():
+            fence = line.lstrip().startswith("```")
+            pasted = fenced or fence or _ROLE_LINE.match(line) is not None
+            if fence and line.count("```") % 2:
+                fenced = not fenced
+            if pasted:
+                continue
+            quoted = None
+            for position, name in sorted(_introductions(line)):
+                if quoted is None:
+                    quoted = _quoted_mask(line)
+                if not quoted[position]:
+                    found = name
+    return found
+
+
+# How each reply language states the user's name back to them.
+_YOUR_NAME = {"en": "Your name is {}.", "es": "Tu nombre es {}.", "zh": "你的名字是{}。", "pt": "Seu nome é {}."}
+
+
+def name_note(name, language):
+    """Return the system-prompt sentences that tell the model the user's name."""
+    return (
+        f"The user you are talking to is named {name}. If the user asks what their name is, "
+        f"answer in the second person: \"{_YOUR_NAME[language].format(name)}\""
+    )
+
+
 # "Count the letters" questions about the previous reply, answered without the model,
 # which miscounts. re.ASCII keeps \b and case matching to ASCII.
 _LETTER_COUNT = re.compile(
@@ -702,6 +793,10 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
             {"role": "user", "content": CONTINUE_PROMPT},
         ])
     own_words = list(latest)
+    # The whole history is read, so the name stays known after its exchange is trimmed below.
+    name = user_name([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
+    if name:
+        system["content"] += " " + name_note(name, language)
     if excerpts:
         system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
         latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}

@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -12,13 +14,20 @@ from evaluate_chat import DRIFT_SCENARIOS, STRUCTURAL_CHECKS, drift_lines, reply
 from evaluate_chat import REPEAT_CHATS, repeat_lines, run_repeats
 from local_chat import CAP_NO_TEXT, EMPTY_REPLY, REASONING_ONLY, REPEAT, ChatError, ReplyTruncated, conversation
 from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_reminder, language_request, system_prompt
+from local_chat import name_note, user_name
 from evaluate_chat import RECALL_CHAT, recall_kind, recall_lines, run_recall
-from evaluate_chat import NAME_CHAT, name_kind, name_recall_lines, run_name_recall
+from evaluate_chat import NAME_CHAT, NAME_GAP_CHAT, name_kind, name_recall_lines, run_name_recall
 
 
 def predicate(case, label):
     return dict(CHECKS[case])[label]
 
+
+
+def expected_system(messages, model=DEFAULT_MODEL, language="en"):
+    """Return the system prompt the app sends with these messages, with the name note once the user gave a name."""
+    name = user_name([message["content"] for message in messages if message["role"] == "user"])
+    return system_prompt(model, language) + (" " + name_note(name, language) if name else "")
 
 class FakeStream:
     """Stands in for stream_reply: maps each user prompt to a reply, or raises it if it is an exception."""
@@ -432,7 +441,7 @@ class LanguageGateTests(unittest.TestCase):
         self.assertIn("Needs review:", output)
         self.assertNotRegex(output, r"(PASS|FAIL) mentions")
         for messages in sent:
-            self.assertEqual(messages[0]["content"], system_prompt(DEFAULT_MODEL, "zh"))
+            self.assertEqual(messages[0]["content"], expected_system(messages, language="zh"))
             self.assertEqual(messages[-2], language_reminder("zh"))
 
     def test_structural_checks_accept_chinese_punctuation(self):
@@ -806,7 +815,8 @@ class NameRecallTests(unittest.TestCase):
         self.assertEqual([item["content"] for item in conversation(sent[1][0])], [
             NAME_CHAT[0], "Hola, CsoulGPT aquí.", NAME_CHAT[1],
         ])
-        self.assertEqual(sent[0][0][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
+        self.assertEqual(sent[0][0][0]["content"], expected_system(sent[0][0], language="es"))
+        self.assertIn("Tu nombre es Riley.", sent[0][0][0]["content"])
         self.assertEqual(name_recall_lines(result), [
             "",
             "  Name  My name  Both  Bot name  No answer  Failures  Runs",
@@ -830,7 +840,7 @@ class NameRecallTests(unittest.TestCase):
         for args, messages in calls:
             self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, DEFAULT_MAX_TOKENS, True))
             self.assertIs(args.think, False)
-            self.assertEqual(messages[0]["content"], system_prompt(DEFAULT_MODEL))
+            self.assertEqual(messages[0]["content"], expected_system(messages))
         calls.clear()
         code, output = run_main(["--name-recall", "1", "--language", "zh", "--model", "other-model"], stream)
         self.assertEqual(code, 0)
@@ -838,10 +848,27 @@ class NameRecallTests(unittest.TestCase):
         self.assertIn("Language: Simplified Chinese", output)
         for args, messages in calls:
             self.assertEqual(args.model, "other-model")
-            self.assertEqual(messages[0]["content"], system_prompt("other-model", "zh"))
+            self.assertEqual(messages[0]["content"], expected_system(messages, "other-model", "zh"))
         code, output = run_main(["--name-recall", "1"], always("Riley."))
         self.assertEqual(code, 0)
         self.assertNotIn("Replies to review:", output)
+
+    def test_name_gap_asks_after_an_informal_introduction_and_long_replies(self):
+        calls = []
+
+        def stream(args, messages, previous=None):
+            calls.append(messages)
+            return ["Your name is Riley." if conversation(messages)[-1]["content"] == NAME_GAP_CHAT[-1] else "word " * 400]
+
+        code, output = run_main(["--name-recall", "1", "--name-gap"], stream)
+        self.assertEqual(code, 0)
+        self.assertIn("Chat: informal introduction, essay, translation, question", output)
+        self.assertEqual([conversation(messages)[-1]["content"] for messages in calls], list(NAME_GAP_CHAT))
+        self.assertIn("named Riley", calls[-1][0]["content"])
+        self.assertNotIn("Replies to review:", output)
+        with self.assertRaises(SystemExit):
+            with redirect_stderr(io.StringIO()):
+                run_main(["--name-gap"], stream)
 
     def test_a_failed_turn_ends_that_run_and_fails_main(self):
         calls = []
