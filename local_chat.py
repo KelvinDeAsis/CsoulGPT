@@ -1274,9 +1274,12 @@ def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None
     if outcome is None:
         return
     system, *conversation = messages
-    rule = {REPEAT: NO_REPEAT_RULE, ALREADY_TRANSLATED: translation and translation_rule(translation)}.get(
-        outcome, VISIBLE_ANSWER_RULE,
-    )
+    if outcome == REPEAT:
+        rule = NO_REPEAT_RULE
+    elif outcome == ALREADY_TRANSLATED:
+        rule = translation_rule(translation)
+    else:
+        rule = VISIBLE_ANSWER_RULE
     retry_system = {**system, "content": system["content"] + rule}
     retry_messages = [retry_system, *conversation]
     num_predict = args.max_tokens

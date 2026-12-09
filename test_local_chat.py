@@ -3029,6 +3029,14 @@ class AlreadyTranslatedRetryTests(IsolatedEnvironmentTests):
                 text, reasons, sent, _ = self.collect([chat_stream(*chunks)], translation)
                 self.assertEqual((text, reasons, len(sent)), ("".join(chunks), [], 1))
 
+    def test_other_retries_work_on_translation_turns(self):
+        # A translation with no known source once crashed when building the retry rule.
+        for translation in (Translation("en", None), Translation("en", "es")):
+            with self.subTest(translation=translation):
+                text, reasons, sent, messages = self.collect([reasoning_only(), chat_stream("Done.")], translation)
+                self.assertEqual((text, reasons), ("Done.", [REASONING_ONLY]))
+                self.assertEqual(sent[1]["messages"][0]["content"], messages[0]["content"] + " Always put a visible answer after reasoning.")
+
     def test_claims_in_each_language(self):
         from local_chat import _claims_target
         for text, target in [

@@ -51,6 +51,8 @@ A direct request for a different supported language can show **Reply in English 
 
 Requests on pasted role-labelled lines, in quotes or code fences, or about someone else get no offer. When the message contains no detected language request, an English chat still offers Spanish or Chinese if it detects that language in the message. Messages in other languages, including Tagalog and Portuguese, use the selected reply language.
 
+Translations are the exception. In any chat, a request such as “translate this into English”, “tradúcelo al inglés”, or “翻译成英文” gets the translation in the language asked for, when that is English, Spanish, or Chinese. The text can be pasted with the request or be the previous reply. The next reply returns to the chat's language. A translation request never shows a switch offer, even when the text to translate is in another language.
+
 ### Your name
 
 When you introduce yourself, CsoulGPT tells the model your name with every later message, so “What is my name?” is answered even after long replies. This works in the browser and the terminal. It recognizes “my name is Kelvin”, “call me Kelvin”, “hi, I'm Kelvin” or “I'm Kelvin.”, “me llamo Kelvin”, “mi nombre es Kelvin”, “hola, soy Kelvin”, and “我叫小明” or “我的名字是 Kelvin”. If you give a new name later, the newest one is used. Phrases that usually describe you, such as “I'm tired” or “I'm Filipino”, are not taken as names, nor are quoted or pasted text and lines such as “his name is Mark”. The name is read from the current chat only. It is never saved, and a new chat, a refreshed page or `/reset` forgets it.
@@ -152,6 +154,8 @@ The system prompt uses one arithmetic example. In English it reads “Example: '
 
 Spanish and Chinese always get a language reminder. It normally goes immediately before the final user message, including the Continue instruction. If the latest message asks for a different reply language, the reminder goes immediately after that message. This also triggers it in English, including for a pasted request. Only the latest message counts for this rule. Continue keeps its existing reminder placement. Translation, content, and ability questions and negated requests are excluded.
 
+A request to translate into a supported language works in every chat language. The request has to be the user's own words: quoted, negated, role-labelled, and fenced requests do not count, and a request to reply in a language takes precedence. The text to translate is the rest of the message or, when fewer than 40 letters remain, the previous reply. When the target differs from the chat language, the reply-language rule for that one turn reads “Write every reply in Spanish, except that a translation the user asks for is written in English.” (with the chat and target languages filled in). The language reminder is replaced by a note after the message: “The user asks for a translation into English. Write the whole translation in English. The text is in Spanish.” When the target is the chat language but the text is detected as another language, the usual reminder stays and the note “The text to translate is in Spanish, not English. Translate it into English.” follows the message. In that case the first 300 characters of the reply are held back. If they claim the text is already in the target language or needs no translation, the reply is discarded and retried once through the usual retry, with “The text to translate is in Spanish, not English. Translate all of it into English.” added to the system message. Messages that ask for no translation are sent exactly as before.
+
 Spanish uses “Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma. Sigue usando lo que el usuario te dijo.” Chinese uses “Reply in Simplified Chinese only, even if the user writes in another language or earlier replies were in another language. Keep using what the user told you.” A reminder written in Chinese performed worse in testing. The prompt and reminder changes help the model recall the user's name.
 
 ### Use a different Ollama address
@@ -219,7 +223,7 @@ The local server accepts an optional JSON boolean `lookup` on `POST /api/chat`. 
 
 ### Run the unit tests
 
-From the repository root, run the 430 Python unit tests and 32 Node tests. All passed on December 8, 2026.
+From the repository root, run the 456 Python unit tests and 32 Node tests. All passed on December 9, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -296,6 +300,14 @@ python -B .\evaluate_chat.py --name-recall 60 --language zh
 `--name-recall N` runs a two-turn chat N times in the selected language at the app defaults. The user says “My name is Riley.” and asks “What is my name?” The summary columns are `Name`, `My name`, `Both`, `Bot name`, `No answer`, `Failures`, and `Runs`. They count replies that mention only Riley, give Riley as the bot's own name, mention both names, mention only CsoulGPT, or mention neither name, then report generation failures and total runs. Replies outside the `Name` column are listed for review when a final reply was generated. A denied name, as in “Tu nombre no es Riley.”, does not count as naming the user. The check uses keywords, so other wordings can still be misread. This mode cannot be combined with `--recall`, `--drift`, `--repeats`, or `--no-repeat-retry`. After it runs, the exit code is 1 if any generation failed and 0 otherwise.
 
 Add `--name-gap` to ask “What is my name?” after “hi im riley”, a request for a 400-word essay about culture, and “translate it to english”, with every reply generated live. It needs `--name-recall`.
+
+### Evaluate translations
+
+```powershell
+python -B .\evaluate_chat.py --translation 20
+```
+
+`--translation N` runs five scenarios N times each at the app defaults, with the app's translation retry. They are a Spanish essay pasted after “i want you to translate this into english” in an English chat, “translate it to English” after a Spanish essay in a Spanish chat, “翻译成英文” after a Chinese essay in a Chinese chat, “Translate this into Spanish:” with an English essay in an English chat, and “What is the capital of Japan?” in a Spanish chat after a translation, which should be answered in Spanish. The columns count replies in the expected language, replies that claim the text is already in the target language, replies in another language, replies the detector cannot label, generation failures, and retries. Replies outside the first column are listed for review. This mode cannot be combined with `--language` or other modes. The exit code is 1 if any generation failed.
 
 ### Evaluate repeated replies
 
@@ -605,6 +617,30 @@ The app now finds the user's own introduction in their messages and adds to the 
 | Branch | 37 | 0 | 0 | 0 | 3 | 40 |
 
 The failures were earlier turns that reached the token limit, so the name question was not asked. Name detection uses fixed phrases and a list of words that are not names. It can miss other introductions and can take an unlisted word after “hi, I'm” as a name. The short two-turn name recall, other languages, and the 24-case evaluation were not re-run.
+
+### Translation requests (PR #21, December 9, 2026)
+
+In a Spanish browser chat, “write an essay about the Philippines in Spanish” got a Spanish essay, but “translate it to English” did not get a translation. The Spanish rule said to reply in Spanish “including when the user writes in or requests another language”. The English rule has the same wording. After switching to English and pasting the essay after “i want you to translate this into english”, the reply was “The passage you provided is already written in English, so no translation is needed.”, and the page offered “Reply in Spanish instead?”.
+
+Replays on December 9 before the fix: the Spanish follow-up was translated in 4 of 8 tries. Two refused (“según mis instrucciones debo responder únicamente en español”), one asked whether to translate, and one promised to answer only in Spanish. The “already in English” reply appeared in 0 of 101 English-chat replays, so it is rare in this setup, and the original chat was not saved.
+
+`--translation 50` ran back to back on `main` and the branch, alternating which went first, with `lfm2.5:8b`, thinking on, temperature 0.7, and the app's automatic reply limit. Counts are replies in the expected language out of 50.
+
+| Scenario | `main` | Branch |
+| --- | ---: | ---: |
+| Spanish essay pasted, English chat, into English | 50 | 50 |
+| “translate it to English” after a Spanish essay, Spanish chat | 19 | 50 |
+| “翻译成英文” after a Chinese essay, Chinese chat | 17 | 50 |
+| English essay, English chat, “Translate this into Spanish” | 35 | 49 |
+| Next question after a translation, Spanish chat, stays Spanish | 50 | 50 |
+
+On `main`, the misses refused (“由于只能使用中文回复，我无法直接将上述内容翻译成英文。”, “I’m sorry, but I can’t fulfill that request because I’m required to write only in English.”), asked which language to use, or wrote the text again in the chat's language. The branch miss was an English copy of the essay. No reply in either version claimed the text was already in English, and the branch's claim retry did not fire. Its unit tests cover it.
+
+Side-effect checks in the same session:
+
+- Spanish drift, 40 runs per scenario on each version: the seven scenarios send byte-identical messages, and 264 `chat_messages()` outputs for the 24 cases, the drift scenarios, and the recall chats in all four languages matched `main`. Spanish replies were 228 vs. 222 of 280 on the branch and `main`, with 9 vs. 15 detected in another language, which is noise between identical requests. The rest were short replies the detector could not label.
+- Spanish `--name-gap` chats, 40 per version, whose third turn is “translate it to english”: “What is my name?” got Riley in 40 of 40 on both. The translation turn was in English in 35 of 40 on the branch and 21 of 40 on `main`, which answered 12 in Spanish. Four branch translations and one `main` reply reached the 2,048-token limit, where the app offers Continue. One branch reply said “No conozco el texto para traducir.”
+- The measurement found a crash on the branch: a reasoning-only or repeat retry during a translation with an unknown source language raised an error. It was fixed and a test added; the prompts sent are unchanged.
 
 ### Offline knowledge research (PR #17, December 8, 2026)
 
