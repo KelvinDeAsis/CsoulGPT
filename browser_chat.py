@@ -14,7 +14,7 @@ import webbrowser
 from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
     APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated, chat_messages,
-    lookup_messages, shortcut_reply, stream_reply, suggested_language,
+    lookup_messages, shortcut_reply, stream_reply, suggested_language, translation_task,
 )
 
 
@@ -84,12 +84,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_request(self):
-        """Return (answer, messages, previous, suggestion, sources).
+        """Return (answer, messages, previous, suggestion, sources, translation).
 
         answer is set when the request is answered without the model. Otherwise messages are
         what to send; for a new prompt, previous is the last reply in the history and
         suggestion is the language to offer, each possibly None. For a lookup request, sources
-        are the passages in the messages (possibly none); otherwise sources is None.
+        are the passages in the messages (possibly none); otherwise sources is None. translation
+        is the Translation a new chat prompt asks for, or None.
         """
         if self.headers.get_content_type() != "application/json":
             raise ValueError
@@ -132,7 +133,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         if previous is not None and not looking:
             answer = shortcut_reply(prompt, previous, language)
             if answer is not None:
-                return answer, None, None, None, None
+                return answer, None, None, None, None, None
         sources = None
         if looking:
             try:
@@ -147,7 +148,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
             )
         suggestion = suggested_language(prompt, language) if incomplete is None else None
-        return None, messages, previous, suggestion, sources
+        translation = translation_task(history, prompt) if incomplete is None and not looking else None
+        return None, messages, previous, suggestion, sources, translation
 
     def do_POST(self):
         host = self.local_host()
@@ -164,7 +166,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                answer, messages, previous, suggestion, sources = self.read_request()
+                answer, messages, previous, suggestion, sources, translation = self.read_request()
                 if answer is not None:
                     event(text=answer)
                     event(done=True)
@@ -173,7 +175,10 @@ class ChatHandler(BaseHTTPRequestHandler):
                     event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
-                with closing(stream_reply(self.args, messages, cancelled=self.client_gone, previous=previous)) as reply:
+                reply = stream_reply(
+                    self.args, messages, cancelled=self.client_gone, previous=previous, translation=translation,
+                )
+                with closing(reply):
                     for chunk in reply:
                         has_text = has_text or bool(chunk.strip())
                         event(text=chunk)

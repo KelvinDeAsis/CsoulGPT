@@ -42,6 +42,10 @@ REASONING_ONLY = "reasoning_only"
 CAP_NO_TEXT = "cap_no_text"
 # A reply that repeats the previous one is also retried.
 REPEAT = "repeat"
+# A translation reply that claims the text is already in the language it was asked for.
+ALREADY_TRANSLATED = "already_translated"
+# How much of a translation reply is held back to look for that claim.
+CLAIM_CHECK_LENGTH = 300
 REPEAT_RATIO = 0.90
 # Replies after a longer previous reply are not checked, which bounds how long text is held back.
 REPEAT_CHECK_LIMIT = 600
@@ -360,6 +364,99 @@ def language_request(text):
             found.append(LanguageRequest(code, not (pasted or narrated or quoted)))
     direct = [request for request in found if request.direct]
     return (direct or found)[-1] if found else None
+
+
+# Requests to translate text into a named language: "translate this into English", "tradúcelo
+# al inglés", "翻译成英文". The words in between cannot hold a sentence end.
+_TRANSLATION_PATTERNS = (
+    _RequestPattern(
+        re.compile(
+            rf"\btranslat(?:e|ion)(?P<gap>(?:[ \t]+{_WORD}){{0,6}}?)[ \t]+(?:in|into|to)[ \t]+{_LATIN_LANGUAGE}",
+            re.IGNORECASE,
+        ),
+        _ENGLISH_REFUSED,
+    ),
+    _RequestPattern(
+        re.compile(
+            rf"\btrad[uú]c\w*(?P<gap>(?:[ \t]+{_WORD}){{0,6}}?)[ \t]+(?:al|a|en)[ \t]+{_LATIN_LANGUAGE}",
+            re.IGNORECASE,
+        ),
+        _REQUEST_PATTERNS[2].refused,
+    ),
+    _RequestPattern(
+        re.compile(rf"(?:翻译|翻譯|译|譯|翻)[ \t]*(?:成|为|為|到)[ \t]*{_CHINESE_LANGUAGE}"),
+        _CHINESE_REFUSED,
+    ),
+)
+
+
+def _translation_lines(text):
+    """Return (line index, end, code) for each direct request to translate into a named language.
+
+    Pasted lines (a role label or a code fence), quoted requests and negated ones are left out.
+    """
+    found = []
+    fenced = False
+    for index, line in enumerate(text.splitlines()):
+        fence = line.lstrip().startswith("```")
+        pasted = fenced or fence or _ROLE_LINE.match(line) is not None
+        if fence and line.count("```") % 2:
+            fenced = not fenced
+        if pasted:
+            continue
+        matches = []
+        for pattern in _TRANSLATION_PATTERNS:
+            for match in pattern.request.finditer(line):
+                before = line[max(0, match.start() - _LOOK_BACK):match.start()]
+                gap = (match.group("gap") if "gap" in match.groupdict() else "") or ""
+                if pattern.refused.search(before) or {"not", "never", "no"}.intersection(gap.lower().split()):
+                    continue
+                matches.append(match)
+        quoted_at = _quoted_mask(line) if matches else None
+        for match in sorted(matches, key=lambda match: match.start()):
+            if not quoted_at[match.start()]:
+                found.append((index, match.end(), _LANGUAGE_CODES[match["language"].lower()]))
+    return found
+
+
+def translation_request(text):
+    """Return the code of the language the user's own words ask to translate into, or None.
+
+    The code may be one the app cannot reply in. Of several requests, the last wins.
+    """
+    found = _translation_lines(text)
+    return found[-1][2] if found else None
+
+
+class Translation(NamedTuple):
+    target: str  # approved language the user asked for
+    source: str | None  # detected language of the text to translate, only when it differs from target
+
+
+# Below this many letters, outside the request lines, the text to translate is the previous reply.
+MIN_TRANSLATION_LETTERS = 40
+
+
+def translation_task(history, prompt):
+    """Return the Translation this prompt asks for, or None.
+
+    A direct request to reply in a language takes precedence, as does a target the app cannot
+    reply in. The text to translate is the prompt without its requests and the words before
+    them on their lines or, when little is left, the last reply in the history.
+    """
+    found = _translation_lines(prompt)
+    if not found or found[-1][2] not in APPROVED_LANGUAGES:
+        return None
+    request = language_request(prompt)
+    if request is not None and request.direct:
+        return None
+    target = found[-1][2]
+    ends = {index: end for index, end, _ in found}  # after the last request in each line
+    text = "\n".join(line[ends.get(index, 0):] for index, line in enumerate(prompt.splitlines()))
+    if sum(character.isalpha() for character in text) < MIN_TRANSLATION_LETTERS and history:
+        text = history[-1]["content"]
+    source = detect_language(text)
+    return Translation(target, source if source is not None and source != target else None)
 
 
 # The user's name, found in their own introductions and restated on the system message.
@@ -699,15 +796,24 @@ def replace_required(text, old, new):
     return text.replace(old, new)
 
 
-def system_prompt(model, language="en"):
+def system_prompt(model, language="en", translation_target=None):
+    """Return the system prompt; with a translation_target other than the reply language, the
+    language rule lets this turn's translation be written in that language."""
     name = language_name(language)
     template = SYSTEM_PROMPT
-    if language != "en":
+    if translation_target is not None and translation_target != language:
+        rule = f"Write every reply in {name}, except that a translation the user asks for is written in {language_name(translation_target)}."
+        template = replace_required(
+            template, ENGLISH_RULE,
+            rule if language == "en" else f"{rule} Use details the user gave in any language, such as their name.",
+        )
+    elif language != "en":
         template = replace_required(
             template, ENGLISH_RULE,
             f"Write every reply in {name}, including when the user writes in or requests another language. "
             "Use details the user gave in any language, such as their name.",
         )
+    if language != "en":
         example = EXAMPLE_PAIR.format(*TRANSLATED_EXAMPLES[language])
         template = replace_required(template, ENGLISH_EXAMPLES, f"{example} {EXAMPLES_NOTE}")
     return template.format(model=MODEL_NAMES.get(model, f"the {model} model"))
@@ -740,6 +846,25 @@ def language_reminder(language):
     return {"role": "system", "content": content}
 
 
+def translation_note(translation, language):
+    """Return the system message that goes after a translation request, or None when none is needed.
+
+    A translation into another language replaces the language reminder. A translation into the
+    reply language needs a note only when the text is in another language: on December 9, 2026,
+    a Spanish essay pasted after "translate this into english" was once called "already written
+    in English".
+    """
+    target = language_name(translation.target)
+    source = f" The text is in {language_name(translation.source)}." if translation.source else ""
+    if translation.target != language:
+        content = f"The user asks for a translation into {target}. Write the whole translation in {target}.{source}"
+    elif translation.source:
+        content = f"The text to translate is in {language_name(translation.source)}, not {target}. Translate it into {target}."
+    else:
+        return None
+    return {"role": "system", "content": content}
+
+
 def has_non_english_letters(text):
     """Report letters outside ASCII, such as accented Latin, CJK, or Cyrillic."""
     return any(not character.isascii() and character.isalpha() for character in text)
@@ -754,12 +879,15 @@ def suggested_language(prompt, language):
     """Return the approved language to offer switching to after this prompt, or None.
 
     A prompt that asks for a reply language decides alone, in any chat language: only a direct
-    request for another approved language is offered. Without a request, an English-mode
-    prompt written in another approved language gets that language.
+    request for another approved language is offered. A request to translate text is never
+    offered a switch, whatever language the text is in. Otherwise, an English-mode prompt
+    written in another approved language gets that language.
     """
     request = language_request(prompt)
     if request:
         return request.code if request.direct and request.code in APPROVED_LANGUAGES and request.code != language else None
+    if translation_request(prompt) is not None:
+        return None  # a translation request names the language it wants, for this reply only
     if language != "en":
         return None
     detected = detect_language(prompt)
@@ -784,7 +912,9 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
 
     Language checks read the user's own words, never the excerpts.
     """
-    system = {"role": "system", "content": system_prompt(model, language)}
+    # A translation, also when continued; a lookup asks a question instead.
+    translation = None if excerpts else translation_task(history, prompt)
+    system = {"role": "system", "content": system_prompt(model, language, translation and translation.target)}
     reminder = language_reminder(language)
     latest = [{"role": "user", "content": prompt}]
     if partial is not None:
@@ -807,6 +937,13 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
     # A request for another language, direct or pasted, is answered by the reminder coming after it.
     request = language_request(prompt) if partial is None else None
     switching = request is not None and request.code != language
+    note = translation_note(translation, language) if translation else None
+    if translation and translation.target != language:
+        # The note says which language to write in, and the reminder would contradict it.
+        reminder = note
+        switching = True
+    elif note is not None:
+        remaining -= message_cost(note)
     reminded = switching or needs_reminder(language, own_words)
     if reminded:
         remaining -= message_cost(reminder)
@@ -827,6 +964,8 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
         start -= 2
     if reminded:
         latest.insert(len(latest) if switching else -1, reminder)
+    if note is not None and note is not reminder:
+        latest.append(note)
     return [system, *history[start:], *latest]
 
 
@@ -1058,23 +1197,89 @@ def _unless_repeat(attempt, previous):
     return outcome
 
 
-def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None):
+# "already written in English", "ya está en español", "已经是中文", and "no translation is needed".
+_CLAIM_NAMES = {
+    "en": r"english|ingl[eé]s|英文|英语|英語",
+    "es": r"spanish|español|espanol|西班牙",
+    "zh": r"chinese|chino|中文|汉语|漢語",
+}
+
+
+_NO_TRANSLATION = re.compile(
+    r"\bno translation (?:is )?(?:needed|necessary|required)|\bno need to translate"
+    r"|\bno (?:es necesari[ao]|hace falta) (?:la )?traduc|不需要翻译|无需翻译|不用翻译",
+    re.IGNORECASE,
+)
+
+
+def _claims_target(text, target):
+    """Report whether a reply says its text is already in the target language or needs no translation."""
+    names = _CLAIM_NAMES[target]
+    claim = re.compile(
+        rf"\balready\b[^.!?\n]{{0,60}}(?:{names})|\bya (?:est[aá]n?|se encuentra)\b[^.!?\n]{{0,40}}(?:{names})"
+        rf"|已经[^。！？\n]{{0,20}}(?:{names})",
+        re.IGNORECASE,
+    )
+    return bool(claim.search(text) or _NO_TRANSLATION.search(text))
+
+
+def _unless_claims_target(attempt, target):
+    """Hold back the start of a translation reply and return ALREADY_TRANSLATED, without
+    yielding anything, when it claims the text is already in the target language."""
+    held = []
+    with closing(attempt):
+        while True:
+            try:
+                held.append(next(attempt))
+            except StopIteration as finished:
+                outcome = finished.value
+                break
+            except ChatError:
+                yield from held
+                raise
+            if len("".join(held)) >= CLAIM_CHECK_LENGTH:
+                if _claims_target("".join(held), target):
+                    return ALREADY_TRANSLATED
+                yield from held
+                return (yield from attempt)
+    if held and _claims_target("".join(held), target):
+        return ALREADY_TRANSLATED
+    yield from held
+    return outcome
+
+
+def translation_rule(translation):
+    """Return the system rule added when a translation reply claimed its text was already translated."""
+    target = language_name(translation.target)
+    return f" The text to translate is in {language_name(translation.source)}, not {target}. Translate all of it into {target}."
+
+
+def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None, translation=None):
     """Stream the answer, retrying at most once when an attempt has no visible text or repeats.
 
     cancelled, when given, is asked before each request, while waiting for Ollama's
     first output, and before each line of a reply; once it returns True the stream
     raises ReplyCancelled. previous is the assistant reply a normal follow-up comes
-    after; with it, a repeat of that reply is held back and retried. on_retry is called
-    with the reason when a retry starts.
+    after; with it, a repeat of that reply is held back and retried. translation is the
+    Translation the prompt asks for; when its text is in another language than the target, a
+    reply claiming the text is already in the target is held back and retried. on_retry is
+    called with the reason when a retry starts.
     """
     attempt = _stream_attempt(args, messages, args.max_tokens, cancelled)
     if previous is not None and len(normalize(previous)) <= REPEAT_CHECK_LIMIT:
         attempt = _unless_repeat(attempt, previous)
+    if translation is not None and translation.source is not None:
+        attempt = _unless_claims_target(attempt, translation.target)
     outcome = yield from attempt
     if outcome is None:
         return
     system, *conversation = messages
-    rule = NO_REPEAT_RULE if outcome == REPEAT else VISIBLE_ANSWER_RULE
+    if outcome == REPEAT:
+        rule = NO_REPEAT_RULE
+    elif outcome == ALREADY_TRANSLATED:
+        rule = translation_rule(translation)
+    else:
+        rule = VISIBLE_ANSWER_RULE
     retry_system = {**system, "content": system["content"] + rule}
     retry_messages = [retry_system, *conversation]
     num_predict = args.max_tokens
@@ -1317,7 +1522,8 @@ def chat(args):
                 note = knowledge.sources_note(used if looking else passages)
                 if looking:
                     passages = used  # what /continue sends again
-            for chunk in stream_reply(args, messages, previous=previous):
+            translation = translation_task(history, prompt) if partial is None and passages is None else None
+            for chunk in stream_reply(args, messages, previous=previous, translation=translation):
                 if not chunks and not one_shot:
                     print("Bot> ", end="")
                 print(chunk, end="", flush=True)
