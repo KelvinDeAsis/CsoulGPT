@@ -757,15 +757,23 @@ class RerankSearchTests(TempDirectory):
             "empty vectors": Embedder(result=[[], [], []]),
             "nan": Embedder(result=[[1.0, 0.0], [float("nan"), 0.0], [1.0, 0.0]]),
             "infinity": Embedder(result=[[1.0, 0.0], [float("inf"), 0.0], [1.0, 0.0]]),
+            "a huge integer": Embedder(result=[[10 ** 400, 0], [1, 0], [1, 0]]),  # valid JSON, too big for a float
+            "huge floats": Embedder(result=[[1e200, 1e200], [1e200, 0.0], [1.0, 1e200]]),  # similarity overflows
+            "a failing model name": Embedder(),
             "not a list": Embedder(result={"embeddings": []}),
             "none": lambda inputs: None,
         }
+        cases["a failing model name"].model = 7  # embedding_inputs() cannot read it
         for name, embed in cases.items():
             with self.subTest(name=name):
                 found, status = knowledge.rerank_search(self.db, CAPITAL, embed)
                 self.assertEqual(found, expected)
                 self.assertTrue(status.startswith("fallback: "), status)
         self.assertEqual(knowledge.rerank_search(self.db, CAPITAL, cases["an error"])[1], "fallback: boom")
+
+    def test_an_unknown_method_is_still_an_error(self):
+        with self.assertRaises(ValueError):
+            knowledge.rerank_search(self.db, CAPITAL, Embedder(), method="best")
 
     def test_fallback_asks_for_the_limit_not_the_wide_pool(self):
         marker = [knowledge.Passage("Only", "", "marker", 0.0)]

@@ -1145,17 +1145,34 @@ def rerank_model(explicit=None, environ=os.environ):
 
 
 def ollama_embed(model, inputs, timeout=EMBED_TIMEOUT):
-    """Return one embedding vector per input text from one POST /api/embed; raise ChatError on any failure."""
+    """Return one embedding vector per input text from one POST /api/embed; raise ChatError on any failure.
+
+    `timeout` bounds the whole request, so a server that keeps sending bytes slowly cannot stall a lookup.
+    """
     endpoint = ollama_endpoint()
     where = ollama_location(endpoint)
+    deadline = time.monotonic() + timeout
     connection = ollama_connection(timeout, endpoint)
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        if connection.sock is not None:
+            connection.sock.settimeout(left)
+        return left
+
     try:
         body = json.dumps({"model": model, "input": inputs, "truncate": True}).encode("utf-8")
         connection.request("POST", "/api/embed", body=body, headers={"Content-Type": "application/json"})
+        remaining()
         with connection.getresponse() as response:
             if response.status != 200:
                 raise ChatError(f"Ollama{where} returned HTTP {response.status} for embeddings.")
-            embeddings = json.load(response)["embeddings"]
+            chunks = []
+            while remaining() and (chunk := response.read(65536)):
+                chunks.append(chunk)
+            embeddings = json.loads(b"".join(chunks))["embeddings"]
     except ssl.SSLCertVerificationError as error:
         raise certificate_error(error, where) from error
     except TimeoutError as error:

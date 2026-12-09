@@ -221,7 +221,7 @@ The interactive terminal banner, web server startup output, and `python -B main.
 - `Re-ranking: off. Run 'ollama pull all-minilm:22m' to turn it on.`
 - `Re-ranking: off (Ollama is not reachable).`
 
-Other Ollama embedding models work with the same option. The app supplies query and passage prefixes for `nomic-embed-text`, `qwen3-embedding`, and `snowflake-arctic-embed2`. The `all-minilm`, `bge-m3`, and `granite-embedding` families need none.
+Other Ollama embedding models work with the same option. The app supplies query and passage prefixes for `nomic-embed-text`, `qwen3-embedding`, `snowflake-arctic-embed2`, and `mxbai-embed-large`. The `all-minilm`, `bge-m3`, and `granite-embedding` families need none.
 
 Text sent with `/paste` or `--stdin` is message text, even when it starts with `/lookup`. After a cut-off lookup reply, terminal `/continue` reuses its excerpts, dropping passages if the continuation needs more room. `/reset` clears the pending reply and its excerpts. In the browser, use **Look it up** beside Send.
 
@@ -804,7 +804,7 @@ python -B evaluate_knowledge.py --split test --repeats 2 --conditions baseline,l
 
 With re-ranking on, `--retrieval-only` compares keyword search, a wider keyword control without embeddings, and re-ranking. It reports answer hits in the top three and inside the 250-word excerpt, expected articles at ranks 1, 3, and 5, median and maximum times, fallbacks, and how deep keyword search first finds each answer. The evaluator also accepts `--pool`, `--fusion similarity|rrf`, `--rrf-k`, and `--pool-kind articles|passages`. The live summary counts keyword fallbacks for `lookup-rerank`.
 
-For normal chat, 175 checked `chat_messages()` and `lookup_messages()` outputs across the 24 evaluation cases and repeat chats in English, Spanish, and Chinese were byte-identical to `main`. All 519 Python unit tests and 32 Node tests passed.
+For normal chat, 175 checked `chat_messages()` and `lookup_messages()` outputs across the 24 evaluation cases and repeat chats in English, Spanish, and Chinese were byte-identical to `main`. All 521 Python unit tests and 32 Node tests passed.
 
 ## Benchmark local generation
 

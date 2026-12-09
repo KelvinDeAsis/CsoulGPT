@@ -627,6 +627,29 @@ class OllamaEmbedTests(unittest.TestCase):
                 self.embed(response)
 
 
+    def test_the_timeout_bounds_the_whole_request(self):
+        class Trickle:  # a server that keeps sending one byte at a time
+            status = 200
+            reads = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size=-1):
+                Trickle.reads += 1
+                return b" "
+
+        clock = iter(range(0, 1000, 5))  # every check of the clock is 5 s later
+        with patch("local_chat.time.monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaises(ChatError) as caught:
+                self.embed(Trickle(), timeout=20)
+        self.assertIn("longer than 20 s", str(caught.exception))
+        self.assertLess(Trickle.reads, 5)
+
+
 class RerankSetupTests(unittest.TestCase):
     def setup(self, model, response=None):
         with patched_connections() as (http, _):

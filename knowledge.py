@@ -596,7 +596,9 @@ def rerank(passages, vectors, method=RERANK_METHOD, limit=3, rrf_k=RRF_K):
     if method not in RERANK_METHODS:
         raise ValueError(f"Unknown re-ranking method {method!r}; use one of {', '.join(RERANK_METHODS)}.")
     similarity = [cosine(vectors[0], vector) for vector in vectors[1:1 + len(passages)]]
-    order = sorted(range(len(passages)), key=lambda i: (-similarity[i], i))
+    if not all(math.isfinite(score) for score in similarity):  # e.g. squares of huge values overflow
+        raise ValueError("Embedding similarity is not a finite number.")
+    order =sorted(range(len(passages)), key=lambda i: (-similarity[i], i))
     if method == "rrf":
         similarity_rank = {i: rank for rank, i in enumerate(order, 1)}
         score = {i: 1 / (rrf_k + i + 1) + 1 / (rrf_k + similarity_rank[i]) for i in range(len(passages))}
@@ -632,16 +634,18 @@ def rerank_search(db, question, embed, limit=3, pool=RERANK_POOL, method=RERANK_
         candidates = passage_pool(db, question, pool)
     else:
         candidates = search(db, question, pool)
+    if method not in RERANK_METHODS:
+        raise ValueError(f"Unknown re-ranking method {method!r}; use one of {', '.join(RERANK_METHODS)}.")
     if not candidates:
         return [], "reranked"
-    inputs = embedding_inputs(model or getattr(embed, "model", ""), question, candidates)
-    try:
+    try:  # everything after the keyword search, so odd vectors cannot fail the lookup either
+        inputs = embedding_inputs(model or getattr(embed, "model", ""), question, candidates)
         vectors = embed(inputs)
+        if not valid_vectors(vectors, len(inputs)):
+            return search(db, question, limit), "fallback: unusable embeddings"
+        return rerank(candidates, vectors, method, limit, rrf_k), "reranked"
     except Exception as error:  # not BaseException: Ctrl+C still cancels
         return search(db, question, limit), f"fallback: {_reason(error)}"
-    if not valid_vectors(vectors, len(inputs)):
-        return search(db, question, limit), "fallback: unusable embeddings"
-    return rerank(candidates, vectors, method, limit, rrf_k), "reranked"
 
 
 # Finding a pack and looking things up in it.
