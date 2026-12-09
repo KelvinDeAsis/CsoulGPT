@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from difflib import SequenceMatcher
+import functools
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import ipaddress
 import json
@@ -21,6 +22,11 @@ from terminal_input import MAX_PASTE_CHARS, PASTE_COMMAND, PASTE_END, collect_pa
 
 
 DEFAULT_MODEL = "lfm2.5:8b"
+RERANK_ENV = "CSOULGPT_RERANK_MODEL"
+# Chosen on December 9, 2026 on the dev split: within one question of the best model tried, 46 MB, and 27 MB of GPU memory
+# beside lfm2.5:8b (see "Offline knowledge" in README.md).
+DEFAULT_RERANK_MODEL = "all-minilm:22m"
+EMBED_TIMEOUT = 20  # seconds for one batched embedding request; a cold model load took up to 7 s when measured
 EMPTY_REPLY = "The model returned no answer. Try again."
 CONTEXT_LENGTH = 8192
 DEFAULT_MAX_TOKENS = 2048
@@ -1127,6 +1133,67 @@ def check_ollama(model):
     return supports_thinking(model)
 
 
+def rerank_model(explicit=None, environ=os.environ):
+    """Return the embedding model that re-ranks lookups, or None when re-ranking is off.
+
+    An explicit name beats CSOULGPT_RERANK_MODEL (a blank variable is ignored), which beats the default.
+    "off", in any case, turns re-ranking off.
+    """
+    name = explicit if explicit is not None else (environ.get(RERANK_ENV) or "").strip() or DEFAULT_RERANK_MODEL
+    name = name.strip()
+    return None if not name or name.lower() == "off" else name
+
+
+def ollama_embed(model, inputs, timeout=EMBED_TIMEOUT):
+    """Return one embedding vector per input text from one POST /api/embed; raise ChatError on any failure."""
+    endpoint = ollama_endpoint()
+    where = ollama_location(endpoint)
+    connection = ollama_connection(timeout, endpoint)
+    try:
+        body = json.dumps({"model": model, "input": inputs, "truncate": True}).encode("utf-8")
+        connection.request("POST", "/api/embed", body=body, headers={"Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise ChatError(f"Ollama{where} returned HTTP {response.status} for embeddings.")
+            embeddings = json.load(response)["embeddings"]
+    except ssl.SSLCertVerificationError as error:
+        raise certificate_error(error, where) from error
+    except TimeoutError as error:
+        raise ChatError(f"Ollama{where} took longer than {timeout} s to embed.") from error
+    except (OSError, HTTPException, ValueError, TypeError, KeyError) as error:
+        raise ChatError(f"Could not get embeddings from Ollama{where}.") from error
+    finally:
+        connection.close()
+    if not isinstance(embeddings, list):
+        raise ChatError("Ollama returned no embeddings list.")
+    return embeddings
+
+
+def rerank_setup(model):
+    """Return (embed function or None, status line) for re-ranking with `model`; never raises."""
+    if model is None:
+        return None, "Re-ranking: off."
+    try:
+        endpoint = ollama_endpoint()
+        connection = ollama_connection(4, endpoint)
+        try:
+            connection.request("GET", "/api/tags")
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise ChatError(f"HTTP {response.status}")
+                names = {entry["name"] for entry in json.load(response)["models"]}
+        finally:
+            connection.close()
+    except Exception:  # ChatError, OSError, HTTPException, bad JSON: all mean Ollama cannot be asked
+        return None, "Re-ranking: off (Ollama is not reachable)."
+    requested_name = model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
+    if model not in names and requested_name not in names:
+        return None, f"Re-ranking: off. Run 'ollama pull {model}' to turn it on."
+    embed = functools.partial(ollama_embed, model)
+    embed.model = model  # names the text formats rerank_search uses
+    return embed, f"Re-ranking: on ({model})."
+
+
 def supports_thinking(model):
     """Report whether Ollama lists thinking among the model's capabilities."""
     connection = ollama_connection(10)
@@ -1448,6 +1515,8 @@ def chat(args):
               "/continue after a cut-off reply,\n"
               "/language to see or change the reply language, /reset to clear the conversation, or /exit to quit.")
         print(f"Type {LOOKUP_COMMAND} <question> to look something up in the offline knowledge pack.")
+        if getattr(args, "rerank_status", None):
+            print(args.rerank_status)
 
     while True:
         try:
@@ -1509,7 +1578,7 @@ def chat(args):
             if not prompt:
                 raise ChatError("Enter a nonempty prompt.")
             if looking:
-                passages = knowledge.lookup(pack, prompt)
+                passages = knowledge.lookup(pack, prompt, embed=getattr(args, "embed", None))
             if passages is None:
                 messages = chat_messages(
                     history, prompt, args.max_tokens, partial, model=args.model, language=turn_language,

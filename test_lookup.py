@@ -17,11 +17,13 @@ from knowledge import (
     lookup, sources_note,
 )
 from local_chat import (
+    DEFAULT_RERANK_MODEL, EMBED_TIMEOUT, RERANK_ENV, ollama_embed, rerank_model, rerank_setup,
     CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_MODEL, LANGUAGE_REMINDER, LOOKUP_USAGE, MESSAGE_TOO_LONG,
     ChatError, ReplyTruncated, chat, chat_messages, conversation, language_reminder, lookup_messages, message_cost,
     system_prompt,
 )
-from test_knowledge import TempDirectory, page, write_dump
+from test_knowledge import Embedder, TempDirectory, page, write_dump
+from test_local_chat import patched_connections, reply
 
 
 PAGES = (
@@ -175,6 +177,7 @@ class PackTestCase(TempDirectory):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("OLLAMA_HOST", None)
+        os.environ["CSOULGPT_RERANK_MODEL"] = "off"  # no test asks a real Ollama about an embedding model
         self.pack = self.directory / "pack.sqlite"
         build_pack(write_dump(self.directory, pages=PAGES), self.pack)
 
@@ -208,6 +211,41 @@ class TerminalLookupTests(PackTestCase):
             self.assertEqual(chat(args or self.arguments()), code)
         self.assertEqual(read.call_count, len(inputs))
         return sent, output.getvalue(), errors.getvalue()
+
+    def banner(self, **changes):
+        return self.run_chat(["/exit"], args=self.arguments(**changes))[1]
+
+    def test_the_banner_prints_the_status_once(self):
+        output = self.banner(rerank_status="Re-ranking: on (m).")
+        self.assertEqual(output.count("Re-ranking: on (m)."), 1)
+        self.assertIn("Type /lookup <question>", output.split("Re-ranking")[0])
+
+    def test_no_status_means_no_extra_line(self):
+        for changes in ({}, {"rerank_status": None}, {"rerank_status": ""}):
+            self.assertNotIn("Re-ranking", self.banner(**changes))
+
+    def test_a_lookup_reply_does_not_repeat_it(self):
+        embed = Embedder({"Canberra": [1.0, 0.0], "Australia": [0.0, 1.0]})
+        args = self.arguments(rerank_status="Re-ranking: on (m).", embed=embed)
+        sent, output, _ = self.run_chat([f"/lookup {QUESTION}", "/lookup again " + QUESTION, "/exit"], ["A", "B"], args=args)
+        self.assertEqual(output.count("Re-ranking"), 1)
+        self.assertEqual(len(embed.calls), 2)
+        self.assertEqual(output.count("Articles consulted: Canberra; Australia"), 2)
+
+    def test_one_shot_lookup_prints_nothing_extra(self):
+        embed = Embedder()
+        args = self.arguments(QUESTION, lookup=True, rerank_status="Re-ranking: on (m).", embed=embed)
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("local_chat.stream_reply", return_value=iter(["Canberra."])), redirect_stdout(output), redirect_stderr(errors):
+            self.assertEqual(chat(args), 0)
+        self.assertNotIn("Re-ranking", output.getvalue())
+        self.assertEqual(len(embed.calls), 1)
+
+    def test_the_embed_function_reaches_the_lookup(self):
+        marker = object()
+        with patch("local_chat.knowledge.lookup", return_value=[]) as search:
+            self.run_chat([f"/lookup {QUESTION}", "/exit"], args=self.arguments(embed=marker))
+        search.assert_called_once_with(self.pack, QUESTION, embed=marker)
 
     def test_lookup_turn_prints_the_note_and_saves_the_users_own_words(self):
         sent, output, errors = self.run_chat([f"/lookup  {QUESTION}", "Thanks", "/exit"], ["Canberra."])
@@ -297,7 +335,7 @@ class TerminalLookupTests(PackTestCase):
         found = self.found()
         with patch("local_chat.knowledge.lookup", return_value=found) as search:
             self.run_chat([f"/lookup {QUESTION}", "/continue", "/exit"], [None, "end."])
-        search.assert_called_once_with(self.pack, QUESTION)
+        search.assert_called_once_with(self.pack, QUESTION, embed=None)
 
     def test_reset_forgets_the_cut_off_lookup(self):
         sent, output, _ = self.run_chat([f"/lookup {QUESTION}", "/reset", "/continue", "Hi", "/exit"], [None])
@@ -469,7 +507,8 @@ class BrowserLookupTests(PackTestCase):
             with self.subTest(pack=pack):
                 headers, body = self.get(pack=pack)
                 status = json.loads(body)
-                self.assertEqual(set(status), {"available", "message"})
+                self.assertEqual(set(status), {"available", "message", "rerank"})
+                self.assertIsNone(status["rerank"])
                 self.assertIs(status["available"], available)
                 self.assertIn(message, status["message"])
                 for header in (
@@ -479,10 +518,206 @@ class BrowserLookupTests(PackTestCase):
                 ):
                     self.assertIn(header, headers)
 
+    def test_knowledge_status_adds_the_rerank_line(self):
+        _, body = self.get(rerank_status="Re-ranking: on (m).")
+        status = json.loads(body)
+        self.assertEqual(status["rerank"], "Re-ranking: on (m).")
+        self.assertTrue(status["message"].startswith(f"Knowledge pack: {self.pack} (3 articles)"))
+        self.assertTrue(status["message"].endswith("\nRe-ranking: on (m)."))
+        self.assertTrue(status["available"])
+        _, body = self.get(rerank_status="Re-ranking: off.", pack=None)
+        self.assertEqual(json.loads(body)["message"], f"{NO_PACK}\nRe-ranking: off.")
+
+    def test_lookup_passes_the_embed_function(self):
+        embed = Embedder({"Canberra": [1.0, 0.0], "Australia": [0.0, 1.0]})
+        events, sent = self.post({"lookup": True}, embed=embed)
+        self.assertEqual(len(embed.calls), 1)
+        self.assertEqual(events[0]["sources"], ["Canberra", "Australia"])
+        events, _ = self.post({"lookup": True}, embed=Embedder(error=RuntimeError("down")))
+        self.assertEqual(events[0], self.sources_event(self.found()))
+
+    def test_serve_prints_the_status_once(self):
+        from browser_chat import serve
+
+        server = Mock()
+        server.__enter__ = Mock(return_value=server)
+        server.__exit__ = Mock(return_value=False)
+        server.server_port = 8000
+        server.serve_forever.side_effect = KeyboardInterrupt
+        for status, count in (("Re-ranking: on (m).", 1), (None, 0)):
+            output = io.StringIO()
+            args = SimpleNamespace(no_browser=True, rerank_status=status)
+            with patch("browser_chat.ThreadingHTTPServer", return_value=server), redirect_stdout(output):
+                self.assertEqual(serve(args), 0)
+            self.assertEqual(output.getvalue().count("Re-ranking"), count)
+            self.assertIn("CsoulGPT is running at http://127.0.0.1:8000/", output.getvalue())
+
     def test_knowledge_status_checks_the_host(self):
         headers, body = self.get(host="example.com")
         self.assertIn("403", headers.splitlines()[0])
         self.assertNotIn(b"available", body)
+
+
+class RerankModelTests(unittest.TestCase):
+    def test_explicit_beats_environment_beats_default(self):
+        environ = {RERANK_ENV: "from-env"}
+        self.assertEqual(rerank_model("given", environ), "given")
+        self.assertEqual(rerank_model(None, environ), "from-env")
+        self.assertEqual(rerank_model(None, {}), DEFAULT_RERANK_MODEL)
+        self.assertEqual(rerank_model(environ={}), DEFAULT_RERANK_MODEL)
+
+    def test_a_blank_environment_variable_is_ignored(self):
+        for value in ("", "   ", "\t"):
+            self.assertEqual(rerank_model(None, {RERANK_ENV: value}), DEFAULT_RERANK_MODEL)
+
+    def test_off_turns_it_off_in_any_case(self):
+        for value in ("off", "OFF", " Off ", "oFF"):
+            self.assertIsNone(rerank_model(value, {RERANK_ENV: "x"}))
+            self.assertIsNone(rerank_model(None, {RERANK_ENV: value}))
+        self.assertEqual(rerank_model("official", {}), "official")
+
+    def test_the_real_environment_is_read_by_default(self):
+        with patch.dict(os.environ, {RERANK_ENV: "mine"}):
+            self.assertEqual(rerank_model(), "mine")
+
+
+class OllamaEmbedTests(unittest.TestCase):
+    def embed(self, response=None, **kwargs):
+        """Call ollama_embed against a fake connection; return (result, the connection class mock)."""
+        with patched_connections() as (http, _):
+            connection = http.return_value
+            if isinstance(response, BaseException):
+                connection.getresponse.side_effect = response
+            else:
+                connection.getresponse.return_value = response
+            with patch.dict(os.environ, {"OLLAMA_HOST": ""}):
+                result = ollama_embed("nomic-embed-text", ["q", "a", "b"], **kwargs)
+        return result, http
+
+    def test_one_post_with_every_text_in_a_batch(self):
+        vectors = [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
+        result, http = self.embed(reply({"embeddings": vectors}))
+        self.assertEqual(result, vectors)
+        http.assert_called_once_with("127.0.0.1", 11434, timeout=EMBED_TIMEOUT)
+        connection = http.return_value
+        connection.request.assert_called_once()
+        method, path = connection.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/api/embed"))
+        self.assertEqual(
+            json.loads(connection.request.call_args.kwargs["body"]),
+            {"model": "nomic-embed-text", "input": ["q", "a", "b"], "truncate": True},
+        )
+        connection.close.assert_called_once()
+
+    def test_the_timeout_can_be_given(self):
+        _, http = self.embed(reply({"embeddings": [[1]]}), timeout=3)
+        http.assert_called_once_with("127.0.0.1", 11434, timeout=3)
+
+    def test_failures_are_chat_errors(self):
+        for name, response in (
+            ("http error", reply({"error": "no"}, status=500)),
+            ("timeout", TimeoutError()),
+            ("refused", ConnectionRefusedError()),
+            ("bad json", reply(b"not json")),
+            ("missing key", reply({"other": 1})),
+            ("not a list", reply({"embeddings": "nope"})),
+            ("not an object", reply([1, 2])),
+        ):
+            with self.subTest(name=name), self.assertRaises(ChatError):
+                self.embed(response)
+
+
+class RerankSetupTests(unittest.TestCase):
+    def setup(self, model, response=None):
+        with patched_connections() as (http, _):
+            if isinstance(response, BaseException):
+                http.return_value.getresponse.side_effect = response
+            else:
+                http.return_value.getresponse.return_value = response
+            with patch.dict(os.environ, {"OLLAMA_HOST": ""}):
+                return rerank_setup(model), http
+
+    def test_off(self):
+        (embed, line), http = self.setup(None)
+        self.assertEqual((embed, line), (None, "Re-ranking: off."))
+        http.assert_not_called()
+
+    def test_installed(self):
+        for model, names in (("nomic-embed-text:latest", ["nomic-embed-text:latest"]), ("nomic-embed-text", ["nomic-embed-text:latest"]),
+                             ("qwen3-embedding:0.6b", ["x", "qwen3-embedding:0.6b"])):
+            with self.subTest(model=model):
+                (embed, line), _ = self.setup(model, reply({"models": [{"name": name} for name in names]}))
+                self.assertEqual(line, f"Re-ranking: on ({model}).")
+                self.assertTrue(callable(embed))
+                self.assertEqual(embed.model, model)
+
+    def test_missing(self):
+        (embed, line), _ = self.setup("nomic-embed-text", reply({"models": [{"name": "other:latest"}]}))
+        self.assertEqual((embed, line), (None, "Re-ranking: off. Run 'ollama pull nomic-embed-text' to turn it on."))
+        (embed, line), _ = self.setup("qwen3-embedding:0.6b", reply({"models": [{"name": "qwen3-embedding:4b"}]}))
+        self.assertIsNone(embed)
+        self.assertIn("ollama pull qwen3-embedding:0.6b", line)
+
+    def test_unreachable_never_raises(self):
+        unreachable = "Re-ranking: off (Ollama is not reachable)."
+        for response in (ConnectionRefusedError(), TimeoutError(), reply({}, status=500), reply(b"junk"), reply({"nope": 1})):
+            with self.subTest(response=response):
+                self.assertEqual(self.setup("m", response)[0], (None, unreachable))
+        with patch.dict(os.environ, {"OLLAMA_HOST": "http://bad/path"}):
+            self.assertEqual(rerank_setup("m"), (None, unreachable))
+
+    def test_the_embed_function_posts_to_the_given_model(self):
+        (embed, _), _ = self.setup("m", reply({"models": [{"name": "m:latest"}]}))
+        with patched_connections() as (http, _):
+            http.return_value.getresponse.return_value = reply({"embeddings": [[1.0]]})
+            self.assertEqual(embed(["x"]), [[1.0]])
+        self.assertEqual(json.loads(http.return_value.request.call_args.kwargs["body"])["model"], "m")
+
+
+@unittest.skipUnless(fts5_available(), "SQLite has no FTS5")
+class RerankedLookupTests(PackTestCase):
+    def test_one_batched_request_per_lookup(self):
+        with patched_connections() as (http, _):
+            sent = []
+
+            def respond(*args, **kwargs):
+                body = json.loads(http.return_value.request.call_args.kwargs["body"])
+                sent.append(body)
+                vectors = [[1.0, 0.0]] + [[0.0, 1.0] if "Canberra\n" in text else [1.0, 0.0] for text in body["input"][1:]]
+                return reply({"embeddings": vectors})
+
+            http.return_value.getresponse.side_effect = respond
+            embed = partial_embed("nomic-embed-text")
+            found = lookup(self.pack, QUESTION, embed=embed)
+        self.assertEqual(http.call_count, 1)
+        self.assertEqual(http.return_value.request.call_count, 1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["input"][0], f"search_query: {QUESTION}")
+        self.assertTrue(all(text.startswith("search_document: ") for text in sent[0]["input"][1:]))
+        self.assertTrue(sent[0]["truncate"])
+        self.assertEqual(len(sent[0]["input"]), 1 + len(found))
+        self.assertEqual({passage.title for passage in found}, {"Canberra", "Australia"})
+
+    def test_a_failing_server_falls_back_to_keyword_search(self):
+        with patched_connections() as (http, _):
+            http.return_value.getresponse.return_value = reply({"error": "x"}, status=500)
+            found = lookup(self.pack, QUESTION, embed=partial_embed("m"))
+        self.assertEqual(found, lookup(self.pack, QUESTION))
+
+    def test_a_missing_model_means_no_embed_call(self):
+        (embed, _), _ = RerankSetupTests().setup("m", reply({"models": []}))
+        self.assertIsNone(embed)
+        self.assertEqual(lookup(self.pack, QUESTION, embed=embed), lookup(self.pack, QUESTION))
+
+
+def partial_embed(model):
+    import functools
+
+    embed = functools.partial(ollama_embed, model)
+    embed.model = model
+    return embed
+
+
 
 
 class CommandLineLookupTests(PackTestCase):
@@ -501,6 +736,71 @@ class CommandLineLookupTests(PackTestCase):
         command = chat_command if chat_command.called else serve
         args = command.call_args.args[0] if command.called else None
         return code, args, output.getvalue(), errors.getvalue()
+
+    def run_with_setup(self, argv, environ=(), setup=(None, "Re-ranking: off.")):
+        """Run main with rerank_setup patched; return its mock and run_main's result."""
+        with patch("main.rerank_setup", return_value=setup) as setup_mock:
+            result = self.run_main(argv, environ)
+        return setup_mock, result
+
+    def test_rerank_model_flag_environment_and_off(self):
+        embed = object()
+        on = (embed, "Re-ranking: on (x).")
+        for command in ("chat", "web"):
+            with self.subTest(command=command):
+                setup, (_, args, _, _) = self.run_with_setup([command, "--rerank-model", "flag"], {RERANK_ENV: "env"}, on)
+                setup.assert_called_once_with("flag")
+                self.assertIs(args.embed, embed)
+                self.assertEqual(args.rerank_status, "Re-ranking: on (x).")
+                setup, _ = self.run_with_setup([command], {RERANK_ENV: "env"}, on)
+                setup.assert_called_once_with("env")
+                setup, _ = self.run_with_setup([command], {RERANK_ENV: "  "}, on)
+                setup.assert_called_once_with(DEFAULT_RERANK_MODEL)
+                for off in ("off", "OFF"):
+                    setup, _ = self.run_with_setup([command, "--rerank-model", off], {}, on)
+                    setup.assert_called_once_with(None)
+                    setup, _ = self.run_with_setup([command], {RERANK_ENV: off}, on)
+                    setup.assert_called_once_with(None)
+
+    def test_rerank_setup_runs_only_where_it_can_matter(self):
+        on = (object(), "Re-ranking: on (x).")
+        for argv, expected in (
+            (["chat"], True), (["web"], True), (["chat", "--check"], True), (["web", "--check"], True),
+            (["chat", "--prompt", "Hi", "--lookup"], True), (["chat", "--prompt", "Hi"], False),
+        ):
+            with self.subTest(argv=argv):
+                setup, (_, args, _, _) = self.run_with_setup(argv, {}, on)
+                self.assertEqual(setup.called, expected)
+                if not expected:
+                    self.assertEqual((args.embed, args.rerank_status), (None, None))
+        with patch("main.read_stdin", return_value="Hi"):
+            setup, (_, args, _, _) = self.run_with_setup(["chat", "--stdin"], {}, on)
+            self.assertFalse(setup.called)
+            setup, (_, args, _, _) = self.run_with_setup(["chat", "--stdin", "--lookup"], {}, on)
+            self.assertTrue(setup.called)
+            self.assertIs(args.embed, on[0])
+
+    def test_check_prints_the_rerank_line_after_the_pack_line(self):
+        for command in ("chat", "web"):
+            with self.subTest(command=command):
+                _, (code, _, output, _) = self.run_with_setup(
+                    [command, "--check", "--pack", "missing.sqlite"], {}, (None, "Re-ranking: off. Run 'ollama pull m' to turn it on."),
+                )
+                lines = output.splitlines()
+                self.assertEqual(code, 0)
+                self.assertTrue(lines[1].startswith("No knowledge pack at"))
+                self.assertEqual(lines[2], "Re-ranking: off. Run 'ollama pull m' to turn it on.")
+                self.assertEqual(len(lines), 3)
+
+    def test_the_help_explains_the_flag(self):
+        for command in ("chat", "web"):
+            output = io.StringIO()
+            with patch("sys.argv", ["main.py", command, "--help"]), redirect_stdout(output), self.assertRaises(SystemExit):
+                __import__("main").main()
+            text = " ".join(output.getvalue().split())
+            self.assertIn("--rerank-model", text)
+            self.assertIn(RERANK_ENV, text)
+            self.assertIn("'off'", text)
 
     def test_pack_is_resolved_once_at_startup(self):
         for command in ("chat", "web"):
@@ -529,10 +829,10 @@ class CommandLineLookupTests(PackTestCase):
         for command in ("chat", "web"):
             with self.subTest(command=command):
                 code, _, output, _ = self.run_main([command, "--check", "--pack", str(self.pack)])
-                self.assertEqual((code, output), (0, f"{ready}Knowledge pack: {self.pack} (3 articles)\n"))
+                self.assertEqual((code, output), (0, f"{ready}Knowledge pack: {self.pack} (3 articles)\nRe-ranking: off.\n"))
         with patch("main.find_pack", return_value=None):
             code, _, output, _ = self.run_main(["chat", "--check"])
-        self.assertEqual((code, output), (0, f"{ready}{NO_PACK}\n"))
+        self.assertEqual((code, output), (0, f"{ready}{NO_PACK}\nRe-ranking: off.\n"))
 
 
 if __name__ == "__main__":

@@ -542,5 +542,274 @@ class ExcerptTests(unittest.TestCase):
         self.assertIsNot(result, messages)
 
 
+class RerankMathTests(unittest.TestCase):
+    def test_cosine(self):
+        self.assertAlmostEqual(knowledge.cosine([1, 0], [1, 0]), 1.0)
+        self.assertAlmostEqual(knowledge.cosine([1, 2], [3, 6]), 1.0)
+        self.assertAlmostEqual(knowledge.cosine([1, 0], [-1, 0]), -1.0)
+        self.assertEqual(knowledge.cosine([1, 0], [0, 1]), 0.0)
+        self.assertAlmostEqual(knowledge.cosine([1, 1], [1, 0]), 2 ** -0.5)
+
+    def test_cosine_of_a_zero_vector_is_zero(self):
+        self.assertEqual(knowledge.cosine([0, 0], [1, 2]), 0.0)
+        self.assertEqual(knowledge.cosine([1, 2], [0, 0]), 0.0)
+        self.assertEqual(knowledge.cosine([0, 0], [0, 0]), 0.0)
+
+    def test_valid_vectors(self):
+        good = [[1, 2.5], [0, 0], [-1, 3]]
+        self.assertTrue(knowledge.valid_vectors(good, 3))
+        for vectors, count in (
+            (good, 2), (good, 4), ([], 0), ([[]], 1), ([[], []], 2), ([[1, 2], [1]], 2), ([[1, 2], "ab"], 2),
+            ([[1, 2], (1, 2)], 2), (None, 1), ("ab", 2), ({"a": [1]}, 1), ([[1, float("nan")]], 1),
+            ([[1, float("inf")]], 1), ([[float("-inf"), 1]], 1), ([[True, 1]], 1), ([["1", 2]], 1), ([[None, 1]], 1),
+        ):
+            with self.subTest(vectors=vectors, count=count):
+                self.assertFalse(knowledge.valid_vectors(vectors, count))
+
+    def test_embed_family(self):
+        for model, family in (
+            ("qwen3-embedding:0.6b", "qwen3-embedding"), ("nomic-embed-text", "nomic-embed-text"),
+            ("library/Nomic-Embed-Text:latest", "nomic-embed-text"), ("hf.co/user/All-MiniLM:v2", "all-minilm"),
+        ):
+            self.assertEqual(knowledge.embed_family(model), family)
+
+    def test_prefixes_per_family(self):
+        passage = knowledge.Passage("Title", "Section", "Body text.", -1.0)
+        document = "Title\nSection\nBody text."
+        expected = {
+            "nomic-embed-text": ("search_query: Q?", f"search_document: {document}"),
+            "qwen3-embedding:0.6b": (
+                "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:Q?", document,
+            ),
+            "snowflake-arctic-embed2": ("query: Q?", document),
+            "mxbai-embed-large": ("Represent this sentence for searching relevant passages: Q?", document),
+            "all-minilm": ("Q?", document), "bge-m3:latest": ("Q?", document), "granite-embedding:278m": ("Q?", document),
+            "something-new": ("Q?", document),
+        }
+        for model, (query, doc) in expected.items():
+            with self.subTest(model=model):
+                self.assertEqual(knowledge.embedding_inputs(model, "Q?", [passage]), [query, doc])
+
+    def test_embedding_inputs_order_and_document_text(self):
+        passages = [knowledge.Passage("A", "", "one", -1.0), knowledge.Passage("B", "Part", "two", -1.0)]
+        self.assertEqual(knowledge.document_text(passages[0]), "A\none")
+        self.assertEqual(knowledge.embedding_inputs("m", "question", passages), ["question", "A\none", "B\nPart\ntwo"])
+        self.assertEqual(knowledge.embedding_inputs("m", "question", []), ["question"])
+
+
+def passages_named(*titles):
+    """Passages in keyword order, each with its own text and a worsening bm25 score."""
+    return [knowledge.Passage(title, "", f"text {i}", -10.0 + i) for i, title in enumerate(titles)]
+
+
+class RerankTests(unittest.TestCase):
+    def titles(self, passages, vectors, **options):
+        return [passage.title for passage in knowledge.rerank(passages, vectors, **options)]
+
+    def test_similarity_orders_by_cosine_and_keeps_the_passage_unchanged(self):
+        passages = passages_named("A", "B", "C", "D")
+        vectors = [[1, 0], [0, 1], [0.6, 0.8], [1, 0], [0.8, 0.6]]
+        found = knowledge.rerank(passages, vectors)
+        self.assertEqual([passage.title for passage in found], ["C", "D", "B"])
+        self.assertIs(found[0], passages[2])
+        self.assertEqual(found[0].score, passages[2].score)
+
+    def test_similarity_ties_keep_the_keyword_order(self):
+        passages = passages_named("A", "B", "C", "D")
+        vectors = [[1, 0], [1, 0], [2, 0], [0, 1], [3, 0]]
+        self.assertEqual(self.titles(passages, vectors), ["A", "B", "D"])
+        self.assertEqual(self.titles(passages, vectors, limit=4), ["A", "B", "D", "C"])
+
+    def test_rrf_adds_keyword_and_similarity_ranks(self):
+        passages = passages_named("A", "B", "C")
+        # Similarity ranks: C, B, A. A and C tie on 1/61 + 1/63; B has 2/62, which is less.
+        vectors = [[1, 0], [0, 1], [0.6, 0.8], [1, 0]]
+        self.assertEqual(self.titles(passages, vectors, method="similarity"), ["C", "B", "A"])
+        self.assertEqual(self.titles(passages, vectors, method="rrf"), ["A", "C", "B"])  # the tie prefers keyword rank 1
+
+    def test_rrf_uses_the_given_k(self):
+        passages = passages_named("A", "B", "C", "D")
+        vectors = [[1, 0], [0.5, 0.5], [0.9, 0.1], [0, 1], [1, 0]]  # similarity ranks: D, B, A, C
+        self.assertEqual(self.titles(passages, vectors, method="rrf", rrf_k=60, limit=4), ["A", "B", "D", "C"])
+        self.assertEqual(self.titles(passages, vectors, method="rrf", rrf_k=0.1, limit=4), ["A", "D", "B", "C"])
+
+    def test_fewer_than_limit_and_empty(self):
+        passages = passages_named("A", "B")
+        vectors = [[1, 0], [0, 1], [1, 0]]
+        for method in knowledge.RERANK_METHODS:
+            self.assertEqual(len(knowledge.rerank(passages, vectors, method=method)), 2)
+            self.assertEqual(knowledge.rerank([], [[1, 0]], method=method), [])
+            self.assertEqual(len(knowledge.rerank(passages, vectors, method=method, limit=1)), 1)
+
+    def test_one_passage_per_article(self):
+        passages = [
+            knowledge.Passage("A", "x", "a1", -9.0), knowledge.Passage("A", "y", "a2", -8.0),
+            knowledge.Passage("B", "", "b1", -7.0), knowledge.Passage("C", "", "c1", -6.0),
+        ]
+        vectors = [[1, 0], [0.1, 1], [1, 0], [0.5, 0.5], [0.2, 1]]
+        for method in knowledge.RERANK_METHODS:
+            found = knowledge.rerank(passages, vectors, method=method)
+            self.assertEqual(len({passage.title for passage in found}), len(found))
+        self.assertEqual([(p.title, p.section) for p in knowledge.rerank(passages, vectors)], [("A", "y"), ("B", ""), ("C", "")])
+
+    def test_unknown_method(self):
+        with self.assertRaises(ValueError):
+            knowledge.rerank(passages_named("A"), [[1], [1]], method="magic")
+
+
+ZEBRAS = (
+    page("Canberra", "Canberra is the capital city of Australia."),
+    page("Australia", "Australia is a country. Its capital is Canberra."),
+    page("Zebra", "Zebra lead text about stripes.\n== History ==\nZebra history text about stripes."),
+    page("Volga", "The Volga is a long river in Europe."),
+)
+CAPITAL = "What is the capital of Australia?"
+
+
+class Embedder:
+    """A fake embedding function: counts calls and gives each passage a vector from its title."""
+
+    def __init__(self, vectors=None, error=None, result=None):
+        self.calls = []
+        self.vectors = vectors or {"Canberra": [1.0, 0.0], "Australia": [0.0, 1.0]}
+        self.error = error
+        self.result = result
+
+    def __call__(self, inputs):
+        self.calls.append(list(inputs))
+        if self.error is not None:
+            raise self.error
+        if self.result is not None:
+            return self.result
+        return [[1.0, 0.0]] + [self.vectors.get(text.split("\n")[0], [0.5, 0.5]) for text in inputs[1:]]
+
+
+@unittest.skipUnless(knowledge.fts5_available(), "SQLite has no FTS5")
+class RerankSearchTests(TempDirectory):
+    def setUp(self):
+        super().setUp()
+        self.pack = self.directory / "pack.sqlite"
+        knowledge.build_pack(write_dump(self.directory, pages=ZEBRAS), self.pack)
+        self.db = knowledge.open_pack(self.pack)
+        self.addCleanup(self.db.close)
+
+    def test_search_is_unchanged_by_the_refactor(self):
+        found = knowledge.search(self.db, CAPITAL, 3)
+        self.assertEqual([(p.title, p.section, p.text) for p in found], [
+            ("Australia", "", "Australia is a country. Its capital is Canberra."),
+            ("Canberra", "", "Canberra is the capital city of Australia."),
+        ])
+        self.assertAlmostEqual(found[0].score, -2.19709851060452, places=12)
+        self.assertAlmostEqual(found[1].score, -1.4984075035692077, places=12)
+        self.assertEqual(knowledge.search(self.db, CAPITAL, 1)[0].title, "Australia")
+        self.assertEqual(knowledge.search(self.db, "", 3), [])
+        self.assertEqual(knowledge.search(self.db, CAPITAL, 0), [])
+
+    def test_passage_pool_keeps_several_passages_per_article(self):
+        pool = knowledge.passage_pool(self.db, "zebra stripes", 5)
+        self.assertEqual([passage.title for passage in pool], ["Zebra", "Zebra"])
+        self.assertEqual([passage.title for passage in knowledge.search(self.db, "zebra stripes", 5)], ["Zebra"])
+        self.assertEqual(knowledge.passage_pool(self.db, "zebra stripes", 1)[0].section, "")
+        self.assertEqual(knowledge.passage_pool(self.db, "", 5), [])
+
+    def test_off_is_plain_search(self):
+        self.assertEqual(
+            knowledge.rerank_search(self.db, CAPITAL, None), (knowledge.search(self.db, CAPITAL, 3), "off"),
+        )
+
+    def test_reranks_with_one_embed_call(self):
+        embed = Embedder()
+        found, status = knowledge.rerank_search(self.db, CAPITAL, embed)
+        self.assertEqual(status, "reranked")
+        self.assertEqual([passage.title for passage in found], ["Canberra", "Australia"])  # keyword order was the reverse
+        self.assertEqual(len(embed.calls), 1)
+        self.assertEqual(embed.calls[0][0], CAPITAL)  # an unknown model gets plain texts
+        self.assertEqual(len(embed.calls[0]), 3)
+        self.assertEqual(knowledge.lookup(self.pack, CAPITAL, embed=embed)[0].title, "Canberra")
+
+    def test_the_model_picks_the_text_formats(self):
+        embed = Embedder()
+        knowledge.rerank_search(self.db, CAPITAL, embed, model="nomic-embed-text")
+        self.assertEqual(embed.calls[0][0], f"search_query: {CAPITAL}")
+        self.assertTrue(embed.calls[0][1].startswith("search_document: "))
+        embed.model = "snowflake-arctic-embed2"  # a function may carry its model's name
+        knowledge.rerank_search(self.db, CAPITAL, embed)
+        self.assertEqual(embed.calls[1][0], f"query: {CAPITAL}")
+
+    def test_pool_kinds_and_pool_size(self):
+        embed = Embedder()
+        knowledge.rerank_search(self.db, "zebra stripes", embed, pool=5, pool_kind="passages")
+        self.assertEqual(len(embed.calls[-1]), 3)  # the query and both Zebra passages
+        found, _ = knowledge.rerank_search(self.db, "zebra stripes", embed, pool=5, pool_kind="articles")
+        self.assertEqual(len(embed.calls[-1]), 2)
+        self.assertEqual([passage.title for passage in found], ["Zebra"])
+        knowledge.rerank_search(self.db, CAPITAL, embed, pool=1)
+        self.assertEqual(len(embed.calls[-1]), 2)
+
+    def test_fallback_is_exactly_plain_search(self):
+        expected = knowledge.search(self.db, CAPITAL, 3)
+        cases = {
+            "an error": Embedder(error=RuntimeError("boom")),
+            "a timeout": Embedder(error=TimeoutError("timed out")),
+            "too few vectors": Embedder(result=[[1.0, 0.0]]),
+            "too many vectors": Embedder(result=[[1.0, 0.0]] * 4),
+            "different lengths": Embedder(result=[[1.0, 0.0], [1.0, 0.0], [1.0]]),
+            "empty vectors": Embedder(result=[[], [], []]),
+            "nan": Embedder(result=[[1.0, 0.0], [float("nan"), 0.0], [1.0, 0.0]]),
+            "infinity": Embedder(result=[[1.0, 0.0], [float("inf"), 0.0], [1.0, 0.0]]),
+            "not a list": Embedder(result={"embeddings": []}),
+            "none": lambda inputs: None,
+        }
+        for name, embed in cases.items():
+            with self.subTest(name=name):
+                found, status = knowledge.rerank_search(self.db, CAPITAL, embed)
+                self.assertEqual(found, expected)
+                self.assertTrue(status.startswith("fallback: "), status)
+        self.assertEqual(knowledge.rerank_search(self.db, CAPITAL, cases["an error"])[1], "fallback: boom")
+
+    def test_fallback_asks_for_the_limit_not_the_wide_pool(self):
+        marker = [knowledge.Passage("Only", "", "marker", 0.0)]
+        wide = passages_named("A", "B", "C", "D")
+        calls = []
+
+        def fake_search(db, question, limit=3):
+            calls.append(limit)
+            return marker if limit == 3 else wide
+
+        with patch("knowledge.search", side_effect=fake_search):
+            found, status = knowledge.rerank_search(self.db, CAPITAL, Embedder(error=RuntimeError("x")))
+        self.assertEqual((found, calls), (marker, [knowledge.RERANK_POOL, 3]))
+        self.assertTrue(status.startswith("fallback"))
+
+    def test_a_zero_vector_does_not_crash(self):
+        zero = Embedder(result=[[0.0, 0.0]] * 3)
+        found, status = knowledge.rerank_search(self.db, CAPITAL, zero)
+        self.assertEqual(status, "reranked")
+        self.assertEqual(found, knowledge.search(self.db, CAPITAL, knowledge.RERANK_POOL)[:3])  # all ties: keyword order
+
+    def test_an_empty_pool_makes_no_embed_call(self):
+        embed = Embedder()
+        for question in ("zzzqqq", "", "the of"):
+            self.assertEqual(knowledge.rerank_search(self.db, question, embed)[0], [])
+            self.assertEqual(knowledge.rerank_search(self.db, question, embed, pool_kind="passages")[0], [])
+        self.assertEqual(embed.calls, [])
+
+    def test_fewer_candidates_than_the_limit(self):
+        found, status = knowledge.rerank_search(self.db, "volga river", Embedder())
+        self.assertEqual(([p.title for p in found], status), (["Volga"], "reranked"))
+
+    def test_interrupts_are_not_swallowed(self):
+        with self.assertRaises(KeyboardInterrupt):
+            knowledge.rerank_search(self.db, CAPITAL, Embedder(error=KeyboardInterrupt()))
+
+    def test_lookup_without_embed_is_unchanged(self):
+        self.assertEqual(knowledge.lookup(self.pack, CAPITAL), knowledge.search(self.db, CAPITAL, 3))
+        self.assertEqual(knowledge.lookup(self.pack, CAPITAL, 1, embed=None), knowledge.search(self.db, CAPITAL, 1))
+        self.assertEqual(
+            knowledge.lookup(self.pack, CAPITAL, embed=Embedder(error=ValueError("bad"))),
+            knowledge.search(self.db, CAPITAL, 3),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
