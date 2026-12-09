@@ -896,3 +896,49 @@ class NameRecallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TranslationRunnerTests(unittest.TestCase):
+    def test_counts_each_kind_of_reply_and_passes_the_translation(self):
+        from evaluate_chat import TRANSLATION_SCENARIOS, run_translations, translation_lines
+        from local_chat import ALREADY_TRANSLATED, Translation
+
+        replies = iter([
+            "The Philippines is an archipelago of more than seven thousand islands, and it is a great place.",
+            "The passage is already written in English, so no translation is needed.",
+            "Lo siento, según mis instrucciones debo responder únicamente en español y no puedo traducir el texto.",
+            "...",
+        ])
+        seen = []
+
+        def stream(args, messages, previous=None, translation=None, on_retry=None):
+            seen.append((messages[0]["content"], translation))
+            if len(seen) == 1:
+                on_retry(ALREADY_TRANSLATED)
+            yield next(replies, "Tokio es la capital de Japón, y es una ciudad muy grande y moderna.")
+
+        args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=DEFAULT_MAX_TOKENS)
+        with unittest.mock.patch.object(evaluate_chat, "TRANSLATION_SCENARIOS", TRANSLATION_SCENARIOS[:1] * 4 + TRANSLATION_SCENARIOS[-1:]):
+            results = run_translations(args, stream, 1, emit=lambda line: None)
+        counts = [(r.right_language, r.already_claims, r.other_language, r.needs_review) for r in results]
+        self.assertEqual(counts, [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1), (1, 0, 0, 0)])
+        self.assertEqual(seen[0][1], Translation("en", "es"))
+        self.assertIsNone(seen[-1][1])
+        lines = translation_lines(results)
+        self.assertIn("Retries", lines[1])
+        self.assertEqual(lines[2].split()[-2:], ["1", "1"])
+        self.assertTrue(any("already claims" in line for line in lines))
+
+    def test_scenarios_ask_for_translations_except_the_next_turn(self):
+        from evaluate_chat import TRANSLATION_SCENARIOS
+        from local_chat import translation_task
+
+        tasks = [translation_task(list(history), prompt) for _, _, history, prompt, _ in TRANSLATION_SCENARIOS]
+        self.assertEqual([task and (task.target, task.source) for task in tasks],
+                         [("en", "es"), ("en", "es"), ("en", "zh"), ("es", "en"), None])
+
+    def test_translation_mode_cannot_be_combined(self):
+        for argv in (["--translation", "0"], ["--translation", "2", "--drift", "1"], ["--translation", "2", "--language", "es"]):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.argv", ["evaluate_chat.py", *argv]), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                evaluate_chat.main()

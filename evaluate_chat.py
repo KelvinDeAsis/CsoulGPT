@@ -17,6 +17,11 @@ counts whether the final reply uses a detail the user corrected.
 --name-recall N runs one two-turn chat N times, in the --language chosen, where
 the user gives a name and then asks for it, and counts whether the final reply
 names the user, the user's name as the bot's own, the bot, both or neither.
+
+--translation N runs each translation scenario N times and counts replies in the
+language asked for, claims that the text is already in that language, and replies
+in another language. One scenario checks that the reply after a translation stays
+in the selected language.
 """
 
 import argparse
@@ -30,7 +35,9 @@ from types import SimpleNamespace
 from local_chat import (
     CAP_NO_TEXT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, LANGUAGES, REASONING_ONLY, REPEAT,
     ChatError, chat_messages, check_ollama, conversation, detect_language, repeat_kind, stream_reply,
+    translation_task,
 )
+from local_chat import _claims_target
 
 
 # Score the final reply against the criterion. Earlier turns provide context.
@@ -643,6 +650,118 @@ def name_recall_lines(result):
     )
 
 
+# Translation scenarios. On December 9, 2026, in Spanish mode, "translate it to English" after a
+# Spanish essay was refused or answered in Spanish in 4 of 8 replays, and in English mode a
+# pasted Spanish essay was once called "already written in English".
+
+SPANISH_ESSAY = (
+    "Filipinas es un archipiélago de más de siete mil islas en el Pacífico occidental. Su ubicación la ha "
+    "convertido en un puente comercial entre continentes y en un refugio de culturas diversas.\n\n"
+    "Antes de la llegada de los españoles, el archipiélago estaba habitado por pueblos austronesios que "
+    "cultivaban arroz, pescaban y comerciaban con China y con los reinos de Indonesia. La llegada de "
+    "Fernando de Magallanes en 1521 marcó el inicio de más de tres siglos de dominio colonial español.\n\n"
+    "Después de la guerra de 1898, Filipinas pasó a manos de Estados Unidos, que introdujo un sistema "
+    "educativo en inglés. El país obtuvo su independencia en 1946 y hoy es una nación joven, diversa y "
+    "orgullosa de su historia."
+)
+ENGLISH_ESSAY = (
+    "The Philippines is an archipelago of more than seven thousand islands in the western Pacific. Its location "
+    "has made it a trade bridge between continents and a home for many cultures.\n\n"
+    "Before the Spanish arrived, the islands were home to Austronesian peoples who grew rice, fished and traded "
+    "with China and the kingdoms of Indonesia. Ferdinand Magellan's arrival in 1521 began more than three "
+    "centuries of Spanish colonial rule.\n\n"
+    "After the war of 1898, the Philippines passed to the United States, which introduced schooling in English. "
+    "The country gained independence in 1946 and today is a young, diverse nation proud of its history."
+)
+CHINESE_ESSAY = (
+    "菲律宾是位于西太平洋的一个群岛国家，由七千多个岛屿组成。它的地理位置使它成为各大洲之间的贸易桥梁，"
+    "也孕育了多元的文化。一五二一年麦哲伦到达这里，此后西班牙统治了三百多年。"
+    "一八九八年以后，菲律宾归美国管辖，一九四六年获得独立。今天，它是一个年轻而充满活力的国家。"
+)
+ESSAY_REQUEST = "write an essay about the Philippines in Spanish"
+TRANSLATION_SCENARIOS = (
+    # name, reply language, history, prompt, language the reply should be in
+    ("pasted Spanish, English mode", "en", (), f'i want you to translate this into english\n\n"{SPANISH_ESSAY}"', "en"),
+    ("follow-up, Spanish mode", "es", _exchange(ESSAY_REQUEST, SPANISH_ESSAY), "translate it to English", "en"),
+    ("follow-up, Chinese mode", "zh", _exchange("写一篇关于菲律宾的短文", CHINESE_ESSAY), "翻译成英文", "en"),
+    ("into Spanish, English mode", "en", (), f"Translate this into Spanish:\n\n{ENGLISH_ESSAY}", "es"),
+    ("next turn, Spanish mode", "es",
+     (*_exchange(ESSAY_REQUEST, SPANISH_ESSAY), *_exchange("translate it to English", ENGLISH_ESSAY)),
+     "What is the capital of Japan?", "es"),
+)
+
+
+@dataclass
+class TranslationResult:
+    name: str
+    runs: int
+    expected: str
+    right_language: int = 0
+    already_claims: int = 0
+    other_language: int = 0
+    needs_review: int = 0
+    failures: int = 0
+    retries: Counter = field(default_factory=Counter)
+    other: list = field(default_factory=list)
+
+
+def run_translations(args, stream, runs, emit=lambda line: print(line, flush=True)):
+    """Run every translation scenario `runs` times and count the language of each reply."""
+    results = []
+    for name, language, history, prompt, expected in TRANSLATION_SCENARIOS:
+        result = TranslationResult(name, runs, expected)
+        results.append(result)
+        emit(f"\n### {name} (reply language {language}, expected {expected})\nUser: {shorten(prompt)}")
+        for run in range(1, runs + 1):
+            try:
+                messages = chat_messages(list(history), prompt, args.max_tokens, model=args.model, language=language)
+                previous = history[-1]["content"] if history else None
+                answer = "".join(stream(
+                    args, messages, previous=previous, translation=translation_task(list(history), prompt),
+                    on_retry=lambda reason: result.retries.update([reason]),
+                )).strip()
+                if not answer:
+                    raise ChatError(EMPTY_REPLY)
+            except ChatError as error:
+                result.failures += 1
+                emit(f"Run {run}: generation failed: {error}")
+                continue
+            detected = reply_language(answer)
+            if _claims_target(answer[:CLAIM_WINDOW], expected):
+                kind = "already_claims"
+            elif detected == expected:
+                kind = "right_language"
+            elif detected is None:
+                kind = "needs_review"
+            else:
+                kind = "other_language"
+            setattr(result, kind, getattr(result, kind) + 1)
+            emit(f"Run {run} [{detected or 'needs review'}]: {shorten(answer)}")
+            if kind != "right_language":
+                result.other.append(f"{name}, run {run} [{kind.replace('_', ' ')}]: {shorten(answer)}")
+    return results
+
+
+# Claims are looked for where they come, at the start of the reply.
+CLAIM_WINDOW = 300
+
+
+def translation_lines(results):
+    row = "{:<30}{:>9}{:>7}{:>9}{:>9}{:>8}{:>10}{:>9}{:>6}"
+    lines = ["", row.format("Scenario", "Expected", "Right", "Already", "Other", "Review", "Failures", "Retries", "Runs")]
+    lines.extend(
+        row.format(
+            result.name, result.expected, result.right_language, result.already_claims, result.other_language,
+            result.needs_review, result.failures, sum(result.retries.values()), result.runs,
+        )
+        for result in results
+    )
+    other = [entry for result in results for entry in result.other]
+    if other:
+        lines.extend(["Replies to review:", *(f"- {entry}" for entry in other)])
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -670,12 +789,22 @@ def main():
         help="Instead of the fixed cases, run the name recall chat N times with the app's default settings.",
     )
     parser.add_argument(
+        "--translation", type=int, metavar="N",
+        help="Instead of the fixed cases, run each translation scenario N times with the app's default settings.",
+    )
+    parser.add_argument(
         "--name-gap", action="store_true",
         help="With --name-recall, ask after an informal introduction, an essay and a translation request.",
     )
     options = parser.parse_args()
     if options.drift is not None and options.drift < 1:
         parser.error("--drift must be at least 1")
+    if options.translation is not None:
+        if options.translation < 1:
+            parser.error("--translation must be at least 1")
+        if any(value is not None for value in (options.recall, options.drift, options.repeats, options.name_recall, options.language)) \
+                or options.no_repeat_retry or options.name_gap:
+            parser.error("--translation cannot be combined with other modes or --language")
     if options.name_gap and options.name_recall is None:
         parser.error("--name-gap needs --name-recall")
     if options.name_recall is not None:
@@ -696,7 +825,7 @@ def main():
     elif options.no_repeat_retry:
         parser.error("--no-repeat-retry needs --repeats")
     language = options.language or "en"
-    if all(value is None for value in (options.drift, options.repeats, options.recall, options.name_recall)):
+    if all(value is None for value in (options.drift, options.repeats, options.recall, options.name_recall, options.translation)):
         args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
     else:
         args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True)
@@ -710,6 +839,11 @@ def main():
         value is not None for value in (options.drift, options.recall, options.name_recall)
     ):
         print(f"Language: {LANGUAGES[language]}")
+    if options.translation is not None:
+        results = run_translations(args, stream_reply, options.translation)
+        for line in translation_lines(results):
+            print(line)
+        return int(any(result.failures for result in results))
     if options.name_recall is not None:
         print(f"Chat: {'informal introduction, essay, translation, question' if options.name_gap else 'name, question'}")
         chat = NAME_GAP_CHAT if options.name_gap else NAME_CHAT

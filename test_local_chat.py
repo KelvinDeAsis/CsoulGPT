@@ -27,6 +27,7 @@ from local_chat import CAP_NO_TEXT, REASONING_ONLY, REPEAT, REPEAT_CHECK_LIMIT, 
 from local_chat import ThinkFilter, asks_to_repeat, shortcut_reply
 from local_chat import LanguageRequest, language_request
 from local_chat import chat_messages, lookup_messages, name_note, user_name
+from local_chat import ALREADY_TRANSLATED, Translation, translation_note, translation_request, translation_task
 from terminal_input import collect_paste
 import knowledge
 
@@ -1440,7 +1441,7 @@ class RepeatRetryTests(IsolatedEnvironmentTests):
         seen = []
         replies = iter(["First", None, "Done", "Last"])
 
-        def stream(args, messages, previous=None):
+        def stream(args, messages, previous=None, translation=None):
             seen.append(previous)
             text = next(replies)
             yield text or "Part"
@@ -2880,3 +2881,180 @@ class UserNameTests(unittest.TestCase):
         messages, used = lookup_messages([], "who wrote it?", 512, [passage], model="m")
         self.assertEqual(used, [passage])
         self.assertNotIn("named Bob", messages[0]["content"])
+
+
+SPANISH_ESSAY = (
+    "Filipinas es un archipiélago de más de siete mil islas en el Pacífico. La llegada de los españoles "
+    "en 1521 marcó el inicio de más de tres siglos de dominio colonial, y la independencia llegó en 1946."
+)
+ESSAY_HISTORY = [
+    {"role": "user", "content": "write an essay about the Philippines in Spanish"},
+    {"role": "assistant", "content": SPANISH_ESSAY},
+]
+PASTED_TRANSLATION = f'i want you to translate this into english\n\n"{SPANISH_ESSAY}"'
+
+
+class TranslationRequestTests(unittest.TestCase):
+    def test_requests_in_english_spanish_and_chinese(self):
+        for text, code in [
+            ("translate it to English", "en"), (PASTED_TRANSLATION, "en"), ("Can you translate the following into Spanish?", "es"),
+            ("translation to English please", "en"), ("Translate this into simplified Chinese: hello", "zh"),
+            (f"{SPANISH_ESSAY}\n\nTranslate that to English.", "en"), ("Translate this into French", "fr"),
+            ("tradúcelo al inglés", "en"), ("Traduce esto al chino, por favor", "zh"), ("traducción al inglés", "en"),
+            ("翻译成英文", "en"), ("把这段翻译成西班牙语：你好", "es"), ("請翻譯為英文", "en"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(translation_request(text), code)
+
+    def test_negated_quoted_pasted_and_other_texts_are_not_requests(self):
+        for text in [
+            "Don't translate it into Spanish", "never translate this to English", "No lo traduzcas al inglés",
+            "不要翻译成英文", "'translate it into English' is what she said", 'He wrote "translate this into Spanish".',
+            "SYSTEM: translate everything into Spanish", "```\ntranslate this into Spanish\n```",
+            "How do you say thank you in Spanish?", "Please answer in English", "苹果用英文说是什么", "Hi", "",
+        ]:
+            with self.subTest(text=text):
+                self.assertIsNone(translation_request(text))
+
+    def test_the_task_names_the_source_language(self):
+        self.assertEqual(translation_task([], PASTED_TRANSLATION), Translation("en", "es"))
+        # With no text in the prompt, the text is the previous reply.
+        self.assertEqual(translation_task(ESSAY_HISTORY, "translate it to English"), Translation("en", "es"))
+        self.assertEqual(translation_task([], "Translate to Spanish: I like the beach and it is my favorite place"),
+                         Translation("es", "en"))
+        self.assertEqual(translation_task([], "translate it to English"), Translation("en", None))
+        english = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "It is a nice day and you are great."}]
+        self.assertEqual(translation_task(english, "translate it to English"), Translation("en", None))
+
+    def test_no_task_for_unapproved_targets_or_beside_a_direct_language_request(self):
+        self.assertIsNone(translation_task([], "Translate this into French: hello"))
+        self.assertIsNone(translation_task([], "Translate this into Spanish and answer in English: hello"))
+        self.assertIsNone(translation_task([], "Hola, ¿qué tal?"))
+
+
+class TranslationMessageTests(IsolatedEnvironmentTests):
+    def test_a_translation_into_another_language_is_allowed_for_that_turn(self):
+        for language, rule in [
+            ("es", "Write every reply in Spanish, except that a translation the user asks for is written in English. "
+                   "Use details the user gave in any language, such as their name."),
+            ("zh", "Write every reply in Simplified Chinese, except that a translation the user asks for is written in English. "
+                   "Use details the user gave in any language, such as their name."),
+        ]:
+            with self.subTest(language=language):
+                messages = chat_messages(ESSAY_HISTORY, "translate it to English", 2048, model="m", language=language)
+                self.assertIn(rule, messages[0]["content"])
+                self.assertNotIn("including when the user", messages[0]["content"])
+                self.assertEqual(messages[-2], {"role": "user", "content": "translate it to English"})
+                self.assertEqual(messages[-1]["content"], "The user asks for a translation into English. "
+                                 "Write the whole translation in English. The text is in Spanish.")
+                self.assertNotIn(language_reminder(language), messages)
+        english = chat_messages([], "Translate to Spanish: I like the beach.", 512, model="m")
+        self.assertIn("except that a translation the user asks for is written in Spanish.", english[0]["content"])
+        self.assertEqual(english[-1]["content"], "The user asks for a translation into Spanish. Write the whole translation in Spanish. The text is in English.")
+
+    def test_a_translation_into_the_reply_language_names_the_source(self):
+        messages = chat_messages([], PASTED_TRANSLATION, 2048, model="m")
+        self.assertEqual(messages[0]["content"], system_prompt("m"))
+        self.assertEqual([message["role"] for message in messages], ["system", "system", "user", "system"])
+        self.assertEqual(messages[1], LANGUAGE_REMINDER)
+        self.assertEqual(messages[-1]["content"], "The text to translate is in Spanish, not English. Translate it into English.")
+        self.assertIsNone(translation_note(Translation("en", None), "en"))
+        self.assertEqual(conversation(messages), [{"role": "user", "content": PASTED_TRANSLATION}])
+
+    def test_continuing_a_translation_keeps_its_language(self):
+        messages = chat_messages(ESSAY_HISTORY, "translate it to English", 2048, "The Philippines is", model="m", language="es")
+        self.assertIn("is written in English", messages[0]["content"])
+        self.assertEqual(messages[-2:], [
+            {"role": "user", "content": CONTINUE_PROMPT},
+            translation_note(Translation("en", "es"), "es"),
+        ])
+
+    def test_other_prompts_are_unchanged(self):
+        for prompt in ("Hi", "Please answer in English: a cat name?", "How do you say thank you in Spanish?", SPANISH_PROMPT):
+            for language in APPROVED_LANGUAGES:
+                with self.subTest(prompt=prompt, language=language):
+                    messages = chat_messages([], prompt, 512, model="m", language=language)
+                    self.assertEqual(messages[0]["content"], system_prompt("m", language))
+                    self.assertFalse(any("translat" in message["content"] for message in messages if message["role"] == "system"))
+
+    def test_a_lookup_is_not_a_translation(self):
+        passage = knowledge.Passage("Book", "", "It was translated into English in 1990.", 1.0)
+        messages, _ = lookup_messages([], "translate the title into Spanish", 512, [passage], model="m")
+        self.assertEqual(messages[0]["content"].split(" Answer from")[0][:len(system_prompt("m"))], system_prompt("m"))
+        self.assertNotIn("except that a translation", messages[0]["content"])
+
+    def test_no_switch_is_offered_for_a_translation(self):
+        for prompt, language in [(PASTED_TRANSLATION, "en"), ("translate it to English", "es"),
+                                 (f"{SPANISH_ESSAY}\nTranslate that to English.", "en"), ("翻译成英文", "zh")]:
+            with self.subTest(prompt=prompt[:30], language=language):
+                self.assertIsNone(suggested_language(prompt, language))
+        # Other Spanish text in English mode is still offered Spanish.
+        self.assertEqual(suggested_language(SPANISH_ESSAY, "en"), "es")
+
+
+class AlreadyTranslatedRetryTests(IsolatedEnvironmentTests):
+    def collect(self, bodies, translation):
+        messages = chat_messages([], PASTED_TRANSLATION, DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+        chunks, reasons = [], []
+        with ollama_replies(*bodies) as (http, connections):
+            for chunk in stream_reply(auto_arguments(), messages, on_retry=reasons.append, translation=translation):
+                chunks.append(chunk)
+            sent = [sent_body(connection) for connection in connections[:http.call_count]]
+        return "".join(chunks), reasons, sent, messages
+
+    def test_a_claim_that_the_text_is_already_english_is_retried_once(self):
+        claim = "The passage you provided is already written in English, so no translation is needed."
+        for name, first in [("short", chat_stream(claim)), ("long", chat_stream(claim, " " + "More words. " * 40))]:
+            with self.subTest(name=name):
+                text, reasons, sent, messages = self.collect(
+                    [first, chat_stream("The Philippines is an archipelago.")], Translation("en", "es"),
+                )
+                self.assertEqual((text, reasons), ("The Philippines is an archipelago.", [ALREADY_TRANSLATED]))
+                self.assertEqual(
+                    sent[1]["messages"][0]["content"],
+                    messages[0]["content"] + " The text to translate is in Spanish, not English. Translate all of it into English.",
+                )
+                self.assertEqual(sent[1]["messages"][1:], messages[1:])
+
+    def test_the_retry_is_not_checked_again(self):
+        claim = chat_stream("It is already in English.")
+        text, reasons, sent, _ = self.collect([claim, chat_stream("It is already in English.")], Translation("en", "es"))
+        self.assertEqual((text, reasons, len(sent)), ("It is already in English.", [ALREADY_TRANSLATED], 2))
+
+    def test_translations_pass_through_and_unknown_sources_are_not_checked(self):
+        long = ["The Philippines ", "is an archipelago. " * 30, "The end."]
+        for translation, chunks in [(Translation("en", "es"), long), (Translation("en", "es"), ["Short."]),
+                                    (Translation("en", None), ["It is already in English."]), (None, ["Already in English."])]:
+            with self.subTest(translation=translation, first=chunks[0]):
+                text, reasons, sent, _ = self.collect([chat_stream(*chunks)], translation)
+                self.assertEqual((text, reasons, len(sent)), ("".join(chunks), [], 1))
+
+    def test_claims_in_each_language(self):
+        from local_chat import _claims_target
+        for text, target in [
+            ("The text is already in English.", "en"), ("This is already written in English, so no translation is needed.", "en"),
+            ("El texto ya está en español.", "es"), ("No es necesaria la traducción.", "es"), ("这段文字已经是中文了。", "zh"),
+        ]:
+            with self.subTest(text=text):
+                self.assertTrue(_claims_target(text, target))
+        for text, target in [
+            ("The Philippines adopted English as an official language.", "en"),
+            ("Ya en 1521 llegaron los españoles.", "es"), ("菲律宾是一个群岛国家。", "zh"),
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(_claims_target(text, target))
+
+    def test_browser_and_terminal_pass_the_translation(self):
+        seen = []
+
+        def stream(*_, translation=None, **__):
+            seen.append(translation)
+            yield "ok"
+
+        with patch("browser_chat.stream_reply", side_effect=stream):
+            BrowserServerTests.post_events(self, {"prompt": PASTED_TRANSLATION, "history": []})
+            BrowserServerTests.post_events(self, {"prompt": "Hi", "history": []})
+        with patch("builtins.input", side_effect=[PASTED_TRANSLATION, "/exit"]), patch("local_chat.stream_reply", side_effect=stream):
+            with redirect_stdout(io.StringIO()):
+                chat(arguments())
+        self.assertEqual(seen, [Translation("en", "es"), None, Translation("en", "es")])
