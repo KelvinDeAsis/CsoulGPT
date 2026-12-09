@@ -9,12 +9,16 @@ A live run asks local Ollama each question without excerpts (baseline), with sea
 (retrieval) and with the best passage of the expected article (oracle), and writes one JSON line per
 reply. The "lookup" condition builds each request as the app does for /lookup and the browser button
 (3 passages, the default word budget, so --k and --word-budget do not apply) and times the search too.
+"lookup-rerank" does the same with the keyword candidates re-ranked by an embedding model (see --rerank-model, --pool,
+--fusion, --rrf-k, --pool-kind); with --retrieval-only and re-ranking on, the report compares keyword search, a wider
+keyword search (a control that uses no embeddings) and re-ranked search.
 --pack defaults to the pack the app would use. The automatic grades only match answer words, so review them: add a "grade" field to a line
 to override its "auto" grade, then recompute the summary with --grade-file.
 """
 
 import argparse
 import json
+import os
 import re
 import sys
 import unicodedata
@@ -27,21 +31,24 @@ from types import SimpleNamespace
 
 from evaluate_chat import CASES, shorten
 from knowledge import (
-    EXCERPT_RULE, NO_PACK, OPEN_EXCERPT_RULE, Passage, PackError, find_pack, open_pack, search, with_excerpts,
+    EXCERPT_RULE, NO_PACK, OPEN_EXCERPT_RULE, RERANK_METHOD, RERANK_METHODS, RERANK_POOL, RRF_K, Passage, PackError,
+    find_pack, fit_excerpts, open_pack, rerank_search, search, with_excerpts,
 )
 from local_chat import (
-    DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, ChatError, chat_messages, check_ollama, lookup_messages,
-    stream_reply,
+    DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, RERANK_ENV, ChatError, chat_messages, check_ollama, lookup_messages,
+    rerank_model, rerank_setup, stream_reply,
 )
 
 
 QUESTIONS_PATH = Path(__file__).with_name("knowledge_questions.json")
-CONDITIONS = ("baseline", "retrieval", "retrieval-open", "oracle", "lookup")
+CONDITIONS = ("baseline", "retrieval", "retrieval-open", "oracle", "lookup", "lookup-rerank")
 DEFAULT_CONDITIONS = ("baseline", "retrieval", "oracle")
 # Conditions that add excerpts after chat_messages(), with the rule each adds to the system prompt.
 RETRIEVAL_CONDITIONS = {"retrieval": EXCERPT_RULE, "retrieval-open": OPEN_EXCERPT_RULE, "oracle": EXCERPT_RULE}
 KINDS = ("correct", "contradictory", "wrong", "abstain", "failed", "skipped")
 ANSWER_DEPTH = 3  # how many top passages are searched for an answer in the retrieval report
+DEPTHS = (3, 10, 20, 30, 50)  # "answer depth": the answer within the first N articles of a keyword search
+POOL_KINDS = ("articles", "passages")
 
 _PUNCTUATION = str.maketrans({
     **{mark: "-" for mark in "‐‑‒–—―−"},
@@ -111,6 +118,16 @@ def oracle_passage(db, item):
     return Passage(*chosen, 0.0)
 
 
+def _in_excerpt(passages, item):
+    """Report whether an answer is inside the excerpt block the model would actually get for these passages."""
+    block = fit_excerpts(passages)[0]
+    return any(mentions(block, alias) for alias in item["answers"])
+
+
+def _found(passages, item):
+    return any(mentions(passage.text, alias) for passage in passages for alias in item["answers"])
+
+
 def _retrieve(db, item, question, limits):
     start = perf_counter()
     found = search(db, question, ANSWER_DEPTH)
@@ -122,14 +139,85 @@ def _retrieve(db, item, question, limits):
         "category": item["category"],
         "titles": titles[max(limits)],
         "recall": {limit: item["article"] in titles[limit] for limit in limits},
-        "answer_found": any(mentions(passage.text, alias) for passage in found for alias in item["answers"]),
+        "answer_found": _found(found, item),
+        "answer_in_excerpt": _in_excerpt(found, item),
         "top_score": found[0].score if found else None,
         "seconds": seconds,
     }
 
 
-def retrieval_report(db, items, limits=(1, 3, 5)):
-    """Search every question, its translations and the small-talk prompts of the fixed chat cases."""
+class _CachedEmbed:
+    """Remember each embedding result (or failure) of one run, so asking again costs no request."""
+
+    def __init__(self, embed):
+        self.embed = embed
+        self.model = getattr(embed, "model", None)
+        self.results = {}
+
+    def __call__(self, inputs):
+        key = tuple(inputs)
+        if key not in self.results:
+            try:
+                self.results[key] = (self.embed(inputs), None)
+            except Exception as error:
+                self.results[key] = (None, error)
+        vectors, error = self.results[key]
+        if error is not None:
+            raise error
+        return vectors
+
+
+def _retrieve_wide(db, item, question, limits, pool):
+    start = perf_counter()
+    wide = search(db, question, pool)
+    seconds = perf_counter() - start
+    top = wide[:ANSWER_DEPTH]
+    return {
+        "id": item["id"], "category": item["category"],
+        "titles": [passage.title for passage in wide[:max(limits)]],
+        "recall": {limit: item["article"] in [passage.title for passage in wide[:limit]] for limit in limits},
+        "answer_found": _found(top, item), "answer_in_excerpt": _in_excerpt(top, item), "seconds": seconds,
+        "status": "wide",
+    }
+
+
+def _retrieve_reranked(db, item, question, limits, rerank):
+    options = dict(
+        pool=rerank.pool, method=rerank.method, rrf_k=rerank.rrf_k, pool_kind=rerank.pool_kind, model=rerank.model,
+    )
+    embed = _CachedEmbed(rerank.embed)
+    # The first call is the timed one and makes the only request; the other limits reuse its embeddings.
+    start = perf_counter()
+    top, status = rerank_search(db, question, embed, ANSWER_DEPTH, **options)
+    seconds = perf_counter() - start
+    titles = {ANSWER_DEPTH: [passage.title for passage in top]}
+    for limit in limits:
+        if limit != ANSWER_DEPTH:
+            titles[limit] = [passage.title for passage in rerank_search(db, question, embed, limit, **options)[0]]
+    return {
+        "id": item["id"], "category": item["category"],
+        "titles": titles[max(limits)] if max(limits) in titles else titles[ANSWER_DEPTH],
+        "recall": {limit: item["article"] in titles.get(limit, titles[ANSWER_DEPTH]) for limit in limits},
+        "answer_found": _found(top, item), "answer_in_excerpt": _in_excerpt(top, item), "seconds": seconds,
+        "status": status,
+    }
+
+
+def _depth(db, item, question):
+    """Return the 1-based article rank in search(question, max depth) where an answer first appears, or None."""
+    for rank, passage in enumerate(search(db, question, max(DEPTHS)), 1):
+        if any(mentions(passage.text, alias) for alias in item["answers"]):
+            return rank
+    return None
+
+
+def retrieval_report(db, items, limits=(1, 3, 5), rerank=None):
+    """Search every question, its translations and the small-talk prompts of the fixed chat cases.
+
+    With `rerank` (a namespace with embed, model, pool, method, rrf_k and pool_kind), the report also holds
+    "rerank": for the questions and each language, rows for "keyword", "wide keyword" (search of `pool` articles,
+    cut to the same size, with no embeddings) and "re-ranked", plus the answer depth of each question.
+    """
     questions = [_retrieve(db, item, item["question"], limits) for item in items]
     translations = {}
     for item in items:
@@ -140,7 +228,27 @@ def retrieval_report(db, items, limits=(1, 3, 5)):
         for prompt in prompts:
             found = search(db, prompt, ANSWER_DEPTH)
             small_talk.append({"prompt": prompt, "top_score": found[0].score if found else None})
-    return {"limits": tuple(limits), "questions": questions, "translations": translations, "small_talk": small_talk}
+    report = {"limits": tuple(limits), "questions": questions, "translations": translations, "small_talk": small_talk}
+    if rerank is not None:
+        groups = {"Questions": [(item, item["question"]) for item in items]}
+        for language in translations:
+            groups[f"Translated ({language})"] = [
+                (item, item["translations"][language]) for item in items if language in item.get("translations", {})
+            ]
+        keyword = {"Questions": questions, **{f"Translated ({language})": rows for language, rows in translations.items()}}
+        report["rerank"] = {
+            "settings": rerank,
+            "groups": {
+                label: {
+                    "keyword": keyword[label],
+                    "wide keyword": [_retrieve_wide(db, item, question, limits, rerank.pool) for item, question in pairs],
+                    "re-ranked": [_retrieve_reranked(db, item, question, limits, rerank) for item, question in pairs],
+                    "depth": [_depth(db, item, question) for item, question in pairs],
+                }
+                for label, pairs in groups.items()
+            },
+        }
+    return report
 
 
 def _score_text(rows):
@@ -157,6 +265,39 @@ def _recall_line(label, rows, limits):
         f"{label}: article recall {recall}; answer in top {ANSWER_DEPTH} "
         f"{sum(row['answer_found'] for row in rows)}/{len(rows)}; query ms median {median(times):.1f}, max {max(times):.1f}"
     )
+
+
+def _mode_line(mode, rows, limits):
+    recall = ", ".join(f"@{limit} {sum(row['recall'][limit] for row in rows)}/{len(rows)}" for limit in limits)
+    times = [row["seconds"] * 1000 for row in rows]
+    line = (
+        f"  {mode}: answer in top {ANSWER_DEPTH} {sum(row['answer_found'] for row in rows)}/{len(rows)}; "
+        f"answer in excerpt {sum(row['answer_in_excerpt'] for row in rows)}/{len(rows)}; article recall {recall}; "
+        f"ms median {median(times):.1f}, max {max(times):.1f}"
+    )
+    if mode == "re-ranked":
+        line += f"; fallbacks {sum(row['status'].startswith('fallback') for row in rows)}/{len(rows)}"
+    return line
+
+
+def _rerank_lines(rerank, limits):
+    settings = rerank["settings"]
+    fusion = settings.method + (f" (k {settings.rrf_k:g})" if settings.method == "rrf" else "")
+    lines = [
+        f"Re-ranking {settings.model}: pool {settings.pool} {settings.pool_kind}, fusion {fusion}; "
+        '"excerpt" is the block the model gets (250-word budget); "wide keyword" is search(pool)[:n], no embeddings'
+    ]
+    for label, group in rerank["groups"].items():
+        if not group["keyword"]:
+            continue
+        lines.append(f"{label}, side by side:")
+        lines.extend(_mode_line(mode, group[mode], limits) for mode in ("keyword", "wide keyword", "re-ranked"))
+        depths = group["depth"]
+        lines.append(
+            "  answer depth: "
+            + ", ".join(f"within {n} {sum(rank is not None and rank <= n for rank in depths)}/{len(depths)}" for n in DEPTHS)
+        )
+    return lines
 
 
 def retrieval_lines(report):
@@ -182,6 +323,8 @@ def retrieval_lines(report):
     lines.extend(
         _recall_line(f"Translated ({language})", rows, limits) for language, rows in report["translations"].items()
     )
+    if "rerank" in report:
+        lines.extend(_rerank_lines(report["rerank"], limits))
     small_talk = report["small_talk"]
     hits = sum(row["top_score"] is not None for row in small_talk)
     lines.append(f"Small talk: {hits}/{len(small_talk)} prompts return a hit; {_score_text(small_talk)}")
@@ -230,11 +373,20 @@ def _answer(args, stream, db, item, condition):
     question = item["question"]
     start = None
     passages = []
+    status = None
     if condition == "lookup":
         start = perf_counter()  # the app searches while the user waits
         messages, passages = lookup_messages(
             [], question, args.max_tokens, search(db, question, 3), model=args.model, language="en",
         )
+    elif condition == "lookup-rerank":
+        start = perf_counter()  # search and the embedding request both happen while the user waits
+        found, status = rerank_search(
+            db, question, getattr(args, "embed", None), 3, pool=getattr(args, "pool", RERANK_POOL),
+            method=getattr(args, "method", RERANK_METHOD), rrf_k=getattr(args, "rrf_k", RRF_K),
+            pool_kind=getattr(args, "pool_kind", "articles"), model=getattr(args, "rerank_model", None),
+        )
+        messages, passages = lookup_messages([], question, args.max_tokens, found, model=args.model, language="en")
     else:
         messages = chat_messages([], question, args.max_tokens, model=args.model, language="en")
     if condition in ("retrieval", "retrieval-open"):
@@ -264,6 +416,8 @@ def _answer(args, stream, db, item, condition):
         "titles": [passage.title for passage in passages],
         "seconds": round(seconds, 3),
     }
+    if status is not None:
+        row["rerank"] = status
     if error:
         row["error"] = error
     return row
@@ -354,6 +508,14 @@ def summary_lines(rows):
             lines.extend(
                 f"  {label}: {', '.join(change[label])}" for label in ("improved", "worsened") if change[label]
             )
+    fallbacks = Counter()
+    reranked = Counter()
+    for row in rows:
+        if "rerank" in row:
+            reranked[row["model"]] += 1
+            fallbacks[row["model"]] += row["rerank"].startswith("fallback")
+    for model in reranked:
+        lines.append(f"{model}, lookup-rerank keyword fallbacks: {fallbacks[model]} of {reranked[model]} replies")
     for model, condition in sorted(summary["scores"], key=lambda key: (key[0], order.get(key[1], len(order)))):
         total, count = summary["scores"][model, condition]
         lines.append(f"{model}, {condition} summed score: {round(total, 2):g} of {count}")
@@ -400,14 +562,27 @@ def main(argv=None):
         "--think", choices=("auto", "on", "off"), default="auto",
         help="Thinking mode, as in main.py: auto follows Ollama's reported capabilities (default: %(default)s).",
     )
+    parser.add_argument(
+        "--rerank-model", metavar="MODEL",
+        help=f"Embedding model for re-ranking (default: {RERANK_ENV}, else the app's default). 'off' turns it off.",
+    )
+    parser.add_argument("--pool", type=int, default=RERANK_POOL, help="Keyword candidates to re-rank (default: %(default)s).")
+    parser.add_argument("--fusion", choices=RERANK_METHODS, default=RERANK_METHOD, help="Re-ranking method (default: %(default)s).")
+    parser.add_argument("--rrf-k", type=float, default=RRF_K, help="RRF constant for --fusion rrf (default: %(default)s).")
+    parser.add_argument(
+        "--pool-kind", choices=POOL_KINDS, default="articles",
+        help="Candidates are the top --pool articles (one passage each) or the top --pool passages (default: %(default)s).",
+    )
     options = parser.parse_args(argv)
     conditions = tuple(name.strip() for name in options.conditions.split(",") if name.strip())
     unknown = [name for name in conditions if name not in CONDITIONS]
     if unknown or not conditions or len(set(conditions)) != len(conditions):
         parser.error(f"--conditions takes distinct names from {', '.join(CONDITIONS)}")
-    for name in ("repeats", "k", "word_budget"):
+    for name in ("repeats", "k", "word_budget", "pool"):
         if getattr(options, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be at least 1")
+    if options.rrf_k <= 0:
+        parser.error("--rrf-k must be greater than 0")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # replies may not fit the console's code page
 
@@ -432,16 +607,39 @@ def main(argv=None):
         db = open_pack(pack)
     except (OSError, ValueError, KeyError, PackError) as error:
         parser.exit(1, f"{error}\n")
+    rerank = None
+    needs_rerank = options.retrieval_only or "lookup-rerank" in conditions
+    if needs_rerank:
+        model = rerank_model(options.rerank_model)
+        embed, status = rerank_setup(model)
+        # Without a model named by flag or environment, a retrieval report just stays keyword-only.
+        asked = options.rerank_model is not None or os.environ.get(RERANK_ENV, "").strip()
+        if model is not None and embed is None and (asked or not options.retrieval_only):
+            db.close()
+            parser.exit(1, f"{status}\n")
+        if model is None and not options.retrieval_only:
+            db.close()
+            parser.exit(1, "The lookup-rerank condition needs a re-ranking model, but re-ranking is off.\n")
+        if embed is not None:
+            rerank = SimpleNamespace(
+                embed=embed, model=model, pool=options.pool, method=options.fusion, rrf_k=options.rrf_k,
+                pool_kind=options.pool_kind,
+            )
     with closing(db):
         if options.retrieval_only:
             print(f"Split: {options.split} ({len(items)} questions)")
-            for line in retrieval_lines(retrieval_report(db, items)):
+            if needs_rerank and model is not None:
+                print(status)
+            for line in retrieval_lines(retrieval_report(db, items, rerank=rerank)):
                 print(line)
             return 0
         args = SimpleNamespace(
             model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True,
-            k=options.k, word_budget=options.word_budget,
+            k=options.k, word_budget=options.word_budget, embed=None,
         )
+        if rerank is not None:
+            args.embed, args.rerank_model, args.pool = rerank.embed, rerank.model, rerank.pool
+            args.method, args.rrf_k, args.pool_kind = rerank.method, rerank.rrf_k, rerank.pool_kind
         try:
             supported = check_ollama(args.model)
             args.think = {"on": True, "off": False}.get(options.think, supported)
@@ -453,6 +651,8 @@ def main(argv=None):
             f"Passages: {args.k}, word budget: {args.word_budget}, repeats: {options.repeats}\n"
             f"Conditions: {', '.join(conditions)}"
         )
+        if rerank is not None:
+            print(f"Re-ranking: {rerank.model}, pool {rerank.pool} {rerank.pool_kind}, fusion {rerank.method}")
         rows = run_answers(args, stream_reply, db, items, options.repeats, conditions, out_path=options.out)
     for line in summary_lines(rows):
         print(line)

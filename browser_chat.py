@@ -71,7 +71,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/knowledge":
             available, message = pack_status(getattr(self.args, "pack", None))
-            body = json.dumps({"available": available, "message": message}).encode("utf-8")
+            rerank = getattr(self.args, "rerank_status", None)
+            if rerank:
+                message = f"{message}\n{rerank}"
+            body = json.dumps({"available": available, "message": message, "rerank": rerank}).encode("utf-8")
             self.begin_response("application/json; charset=utf-8", len(body))
             self.wfile.write(body)
             return
@@ -137,7 +140,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         sources = None
         if looking:
             try:
-                passages = lookup(getattr(self.args, "pack", None), prompt)
+                passages = lookup(getattr(self.args, "pack", None), prompt, embed=getattr(self.args, "embed", None))
             except PackError as error:
                 raise ChatError(str(error)) from error
             messages, sources = lookup_messages(
@@ -209,6 +212,8 @@ def serve(args):
     with server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"CsoulGPT is running at {url}\nKeep this window open. Press Ctrl+C to stop.", flush=True)
+        if getattr(args, "rerank_status", None):
+            print(args.rerank_status, flush=True)
         if not args.no_browser:
             webbrowser.open(url)
         try:

@@ -6,8 +6,8 @@ import sys
 
 from knowledge import find_pack, pack_status
 from local_chat import (
-    APPROVED_LANGUAGES, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, chat, check_ollama,
-    ollama_endpoint, supports_thinking,
+    APPROVED_LANGUAGES, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, RERANK_ENV, chat, check_ollama,
+    ollama_endpoint, rerank_model, rerank_setup, supports_thinking,
 )
 from terminal_input import MAX_STDIN_BYTES, read_stdin
 
@@ -37,6 +37,11 @@ def main():
         command.add_argument(
             "--pack", metavar="PATH",
             help="Knowledge pack for lookups (default: CSOULGPT_PACK, else the last .sqlite file by name in the packs folder)",
+        )
+        command.add_argument(
+            "--rerank-model", metavar="MODEL",
+            help="Embedding model that re-ranks lookup results by meaning (default: "
+            f"{RERANK_ENV}, else a built-in choice). 'off' turns re-ranking off.",
         )
         command.add_argument("--temperature", type=float, default=0.7)
         command.add_argument(
@@ -73,9 +78,14 @@ def main():
         print(error, file=sys.stderr)
         return 1
     args.think = {"on": True, "off": False}.get(args.think, supported)
+    # Re-ranking only matters where a lookup can happen, so Ollama is not asked about the embedding model otherwise.
+    args.embed, args.rerank_status = None, None
+    if args.check or args.command == "web" or args.prompt is None and not args.stdin or args.lookup:
+        args.embed, args.rerank_status = rerank_setup(rerank_model(args.rerank_model))
     if args.check:
         print(f"Ready: {args.model} via Ollama (thinking {'on' if args.think else 'off'}).")
         print(pack_status(args.pack)[1])
+        print(args.rerank_status)
         return 0
     if args.command == "web":
         from browser_chat import serve

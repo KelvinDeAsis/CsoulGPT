@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
@@ -11,9 +12,9 @@ from evaluate_knowledge import (
     answer_kind, fold, load_questions, mentions, oracle_passage, read_rows, retrieval_lines, retrieval_report,
     run_answers, summarize, summary_lines,
 )
-from knowledge import EXCERPT_RULE, OPEN_EXCERPT_RULE, build_pack, fts5_available, open_pack, search
+from knowledge import Passage, EXCERPT_RULE, OPEN_EXCERPT_RULE, build_pack, fts5_available, open_pack, rerank_search, search
 from local_chat import DEFAULT_MODEL, ChatError, lookup_messages
-from test_knowledge import TempDirectory, page, write_dump
+from test_knowledge import Embedder, TempDirectory, page, write_dump
 
 
 class ScoringTests(unittest.TestCase):
@@ -80,6 +81,9 @@ def args(**changes):
 class PackTests(TempDirectory):
     def setUp(self):
         super().setUp()
+        patcher = patch.dict(os.environ, {"CSOULGPT_RERANK_MODEL": "off"})  # no test asks a real Ollama
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.pack = self.directory / "pack.sqlite"
         build_pack(write_dump(self.directory, pages=FIXTURE), self.pack)
         self.db = open_pack(self.pack)
@@ -111,6 +115,197 @@ class PackTests(TempDirectory):
         self.assertIn("Translated (zh): article recall @1 0/1", text)
         self.assertIn("Small talk:", text)
         self.assertIn("Factual questions: top score median", text)
+
+    def rerank_settings(self, embed, **changes):
+        return SimpleNamespace(**{
+            "embed": embed, "model": "fake-model", "pool": 20, "method": "similarity", "rrf_k": 60,
+            "pool_kind": "articles", **changes,
+        })
+
+    def test_retrieval_report_without_rerank_has_no_comparison(self):
+        report = retrieval_report(self.db, ITEMS)
+        self.assertNotIn("rerank", report)
+        text = "\n".join(retrieval_lines(report))
+        self.assertNotIn("side by side", text)
+        self.assertNotIn("Re-ranking", text)
+        self.assertTrue(all("answer_in_excerpt" in row for row in report["questions"]))
+
+    def test_retrieval_report_compares_keyword_wide_and_reranked(self):
+        embed = Embedder({"Canberra": [1.0, 0.0]})
+        report = retrieval_report(self.db, ITEMS, rerank=self.rerank_settings(embed))
+        groups = report["rerank"]["groups"]
+        self.assertEqual(list(groups), ["Questions", "Translated (zh)"])
+        questions = groups["Questions"]
+        self.assertEqual(set(questions), {"keyword", "wide keyword", "re-ranked", "depth"})
+        capital, river = questions["re-ranked"]
+        self.assertEqual((capital["status"], capital["recall"], capital["answer_in_excerpt"]), ("reranked", {1: True, 3: True, 5: True}, True))
+        self.assertFalse(river["answer_found"])  # no passage text holds "Volga" ...
+        self.assertTrue(river["answer_in_excerpt"])  # ... but the excerpt block names the article "Volga River"
+        self.assertEqual(questions["depth"], [1, None])
+        self.assertEqual(groups["Translated (zh)"]["re-ranked"][0]["status"], "reranked")  # an empty pool is not a fallback
+        # one batched request per question with candidates, even though three limits are reported
+        self.assertEqual(len(embed.calls), 2)  # the zh question has no keyword matches
+        text = "\n".join(retrieval_lines(report))
+        self.assertIn('Re-ranking fake-model: pool 20 articles, fusion similarity', text)
+        for label in ("keyword", "wide keyword", "re-ranked"):
+            self.assertIn(f"  {label}: answer in top 3", text)
+        self.assertIn("answer in excerpt 2/2", text)
+        self.assertIn("fallbacks 0/2", text)
+        self.assertIn("answer depth: within 3 1/2, within 10 1/2, within 20 1/2, within 30 1/2, within 50 1/2", text)
+        self.assertIn("Translated (zh), side by side:", text)
+        self.assertIn("Small talk:", text)
+
+    def test_retrieval_report_counts_fallbacks_and_names_the_fusion(self):
+        report = retrieval_report(
+            self.db, ITEMS[:1], rerank=self.rerank_settings(Embedder(error=RuntimeError("down")), method="rrf", rrf_k=30),
+        )
+        row = report["rerank"]["groups"]["Questions"]["re-ranked"][0]
+        self.assertTrue(row["status"].startswith("fallback"))
+        self.assertEqual(row["recall"], report["questions"][0]["recall"])  # a fallback is today's keyword result
+        text = "\n".join(retrieval_lines(report))
+        self.assertIn("fusion rrf (k 30)", text)
+        self.assertIn("fallbacks 1/1", text)
+
+    def test_the_excerpt_check_uses_the_block_the_model_gets(self):
+        passages = [Passage(f"Article {i}", "", " ".join(["word"] * 100) + (" Zanzibar" if i == 2 else ""), -1.0) for i in range(3)]
+        item = {"answers": ["Zanzibar"]}
+        self.assertTrue(evaluate_knowledge._found(passages, item))  # the third passage holds it ...
+        self.assertFalse(evaluate_knowledge._in_excerpt(passages, item))  # ... but the 250-word budget cuts it off
+        self.assertTrue(evaluate_knowledge._in_excerpt(passages[2:], item))
+
+    def test_lookup_rerank_condition(self):
+        calls, events = [], []
+        clock = iter(range(0, 1000, 10))
+        embed = Embedder()
+
+        def stream(options, messages):
+            calls.append(messages)
+            events.append("stream")
+            yield "Canberra"
+
+        class Embed(Embedder):
+            def __call__(inner, inputs):
+                events.append("embed")
+                next(clock)  # the request takes a tick of its own
+                return super().__call__(inputs)
+
+        embed = Embed()
+        options = args(embed=embed, pool=20, method="similarity", rrf_k=60, pool_kind="articles")
+        with patch.object(evaluate_knowledge, "perf_counter", side_effect=lambda: next(clock)):
+            rows = run_answers(
+                options, stream, self.db, ITEMS[:1], 1, conditions=("lookup", "lookup-rerank"), emit=lambda line: None,
+            )
+        lookup, reranked = rows
+        self.assertNotIn("rerank", lookup)
+        self.assertEqual(reranked["rerank"], "reranked")
+        self.assertEqual(calls[0], calls[1])  # the same request, since the fake embed keeps the keyword order here
+        self.assertEqual(reranked["titles"], ["Canberra"])
+        self.assertEqual(events, ["stream", "embed", "stream"])
+        self.assertEqual((lookup["seconds"], reranked["seconds"]), (10, 20))  # the embed request is inside the timing
+        found, _ = rerank_search(self.db, ITEMS[0]["question"], embed)
+        expected, _ = lookup_messages([], ITEMS[0]["question"], 64, found, model="test-model", language="en")
+        self.assertEqual(calls[1], expected)
+
+    def test_lookup_rerank_falls_back_and_is_summarized(self):
+        rows = run_answers(
+            args(embed=Embedder(error=RuntimeError("down"))), lambda options, messages: iter(["Canberra"]), self.db,
+            ITEMS[:1], 1, conditions=("baseline", "lookup-rerank", "lookup"), emit=lambda line: None,
+        )
+        reranked = next(row for row in rows if row["condition"] == "lookup-rerank")
+        self.assertEqual(reranked["rerank"], "fallback: down")
+        self.assertEqual(reranked["titles"], next(row for row in rows if row["condition"] == "lookup")["titles"])
+        text = "\n".join(summary_lines(rows))
+        self.assertIn("lookup-rerank", text)
+        self.assertIn("baseline to lookup-rerank", text)
+        self.assertIn("test-model, lookup-rerank keyword fallbacks: 1 of 1 replies", text)
+        self.assertEqual(summarize(rows)["counts"]["test-model", "lookup-rerank", "common"]["correct"], 1)
+
+    def test_lookup_rerank_without_an_embed_function_is_plain_lookup(self):
+        rows = run_answers(
+            args(), lambda options, messages: iter(["Canberra"]), self.db, ITEMS[:1], 1, conditions=("lookup-rerank",),
+            emit=lambda line: None,
+        )
+        self.assertEqual(rows[0]["rerank"], "off")
+
+    def test_command_line_rerank_options(self):
+        questions = self.directory / "questions.json"
+        questions.write_text(json.dumps({"questions": ITEMS}), encoding="utf-8")
+        base = ["--pack", str(self.pack), "--questions", str(questions)]
+        embed = Embedder()
+        embed.model = "fake"
+        seen = []
+
+        def setup(model):
+            seen.append(model)
+            return (None, "Re-ranking: off.") if model is None else (embed, f"Re-ranking: on ({model}).")
+
+        with patch.object(evaluate_knowledge, "rerank_setup", setup), redirect_stdout(io.StringIO()) as out:
+            code = evaluate_knowledge.main([
+                *base, "--retrieval-only", "--split", "all", "--rerank-model", "fake", "--pool", "7", "--fusion", "rrf",
+                "--rrf-k", "10", "--pool-kind", "passages",
+            ])
+        self.assertEqual((code, seen), (0, ["fake"]))
+        self.assertIn("Re-ranking: on (fake).", out.getvalue())
+        self.assertIn("pool 7 passages, fusion rrf (k 10)", out.getvalue())
+        self.assertIn("side by side", out.getvalue())
+        self.assertEqual(len(embed.calls), 2)  # one request per question that has candidates
+        # --pool-kind passages: the query and the two Canberra passages that match, then the one Volga River passage
+        self.assertEqual([len(call) for call in embed.calls], [3, 2])
+
+        # 'off' (or the environment) gives today's output
+        for argv in (["--rerank-model", "off"], []):
+            seen.clear()
+            with patch.object(evaluate_knowledge, "rerank_setup", setup), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(evaluate_knowledge.main([*base, "--retrieval-only", *argv]), 0)
+            self.assertEqual(seen, [None])
+            self.assertNotIn("side by side", out.getvalue())
+            self.assertNotIn("Re-ranking", out.getvalue())
+
+    def test_a_missing_model_is_an_error_when_asked_for(self):
+        questions = self.directory / "questions.json"
+        questions.write_text(json.dumps({"questions": ITEMS}), encoding="utf-8")
+        base = ["--pack", str(self.pack), "--questions", str(questions)]
+        missing = (None, "Re-ranking: off. Run 'ollama pull gone' to turn it on.")
+        with patch.object(evaluate_knowledge, "rerank_setup", return_value=missing), redirect_stderr(io.StringIO()) as errors, \
+                self.assertRaises(SystemExit) as stop:
+            evaluate_knowledge.main([*base, "--retrieval-only", "--rerank-model", "gone"])
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("ollama pull gone", errors.getvalue())
+        # a live lookup-rerank run needs it even without the flag
+        with patch.object(evaluate_knowledge, "rerank_setup", return_value=missing), redirect_stderr(io.StringIO()) as errors, \
+                patch.dict(os.environ, {"CSOULGPT_RERANK_MODEL": ""}), self.assertRaises(SystemExit) as stop:
+            evaluate_knowledge.main([*base, "--out", str(self.directory / "r.jsonl"), "--conditions", "lookup-rerank"])
+        self.assertEqual(stop.exception.code, 1)
+        self.assertFalse((self.directory / "r.jsonl").exists())
+        for bad in (["--pool", "0"], ["--rrf-k", "0"], ["--fusion", "nope"], ["--pool-kind", "nope"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                evaluate_knowledge.main([*base, "--retrieval-only", *bad])
+            self.assertEqual(stop.exception.code, 2)
+
+    def test_command_line_live_lookup_rerank(self):
+        questions = self.directory / "questions.json"
+        questions.write_text(json.dumps({"questions": ITEMS}), encoding="utf-8")
+        embed = Embedder()
+        embed.model = "fake"
+        seen = []
+
+        def stream(options, messages):
+            seen.append(options)
+            yield "Canberra"
+
+        out_path = self.directory / "live.jsonl"
+        with patch.object(evaluate_knowledge, "rerank_setup", return_value=(embed, "Re-ranking: on (fake).")), \
+                patch.object(evaluate_knowledge, "check_ollama", return_value=False), \
+                patch.object(evaluate_knowledge, "stream_reply", stream), redirect_stdout(io.StringIO()) as out:
+            code = evaluate_knowledge.main([
+                "--pack", str(self.pack), "--questions", str(questions), "--repeats", "1", "--out", str(out_path),
+                "--conditions", "lookup-rerank", "--rerank-model", "fake", "--pool", "9", "--fusion", "rrf",
+            ])
+        self.assertEqual(code, 0)
+        rows = read_rows(out_path)
+        self.assertEqual([row["rerank"] for row in rows], ["reranked"])  # the default split is test: one question
+        self.assertEqual((seen[0].pool, seen[0].method, seen[0].pool_kind, seen[0].embed is embed), (9, "rrf", "articles", True))
+        self.assertIn("Re-ranking: fake, pool 9 articles, fusion rrf", out.getvalue())
 
     def test_condition_order_rotates_and_history_is_fresh(self):
         calls = []

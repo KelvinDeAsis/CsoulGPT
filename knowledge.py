@@ -11,6 +11,7 @@ import argparse
 import bz2
 import hashlib
 import html
+import math
 import os
 import re
 import sqlite3
@@ -56,6 +57,25 @@ SOURCE_CREDIT = "Simple English Wikipedia, CC BY-SA 4.0"
 NO_SOURCES_NOTE = "No article from the knowledge pack was used, so this reply comes from the model's own knowledge."
 DEFAULT_PACK_DIR = Path(__file__).resolve().parent / "packs"
 PACK_ENV = "CSOULGPT_PACK"
+# Re-ranking: keyword search finds RERANK_POOL candidate articles, an embedding model orders them by meaning.
+RERANK_POOL = 20
+RERANK_METHOD = "similarity"  # or "rrf" (reciprocal rank fusion of keyword rank and similarity rank)
+RERANK_METHODS = ("similarity", "rrf")
+RRF_K = 60
+# Embedding model family -> (query format, document format), as the model cards give them.
+EMBED_FORMATS = {
+    "nomic-embed-text": ("search_query: {query}", "search_document: {document}"),
+    "qwen3-embedding": (
+        "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:{query}",
+        "{document}",
+    ),
+    "snowflake-arctic-embed2": ("query: {query}", "{document}"),
+    "mxbai-embed-large": ("Represent this sentence for searching relevant passages: {query}", "{document}"),
+    "all-minilm": ("{query}", "{document}"),
+    "bge-m3": ("{query}", "{document}"),
+    "granite-embedding": ("{query}", "{document}"),
+}
+PLAIN_FORMAT = ("{query}", "{document}")
 NO_PACK = (
     "No knowledge pack found. Put a pack file in the packs folder next to the app, start with --pack PATH, "
     f'or set {PACK_ENV}. See "Offline knowledge" in README.md.'
@@ -478,35 +498,154 @@ def _terms_matched(db, terms, rowids):
     return matched
 
 
-def search(db, question, limit=3):
-    """Return up to `limit` passages that best match the question, at most one per article."""
+def _ranked(db, question, count):
+    """Return the boosted candidates, best first, as (score, rowid, title, section); `count` sets how many are fetched."""
     terms = query_terms(question)
-    if not terms or limit < 1:
+    if not terms or count < 1:
         return []
     match = " OR ".join(f'"{term}"' for term in terms)  # a \w+ term holds no quote
     candidates = db.execute(
         "SELECT rowid, title, section, bm25(passages, ?, ?, ?, ?) AS score FROM passages "
         "WHERE passages MATCH ? ORDER BY score, rowid LIMIT ?",
-        (*BM25_WEIGHTS, match, limit * CANDIDATES_PER_RESULT),
+        (*BM25_WEIGHTS, match, count * CANDIDATES_PER_RESULT),
     ).fetchall()
     covered = _terms_matched(db, terms, [row[0] for row in candidates]) if COVERAGE_BOOST else Counter()
-    ranked = sorted(
+    return sorted(
         (
             (score * LEAD_BOOST if section == "" else score) * (1 + COVERAGE_BOOST * covered[rowid] / len(terms)),
-            rowid, title,
+            rowid, title, section,
         )
         for rowid, title, section, score in candidates
     )
-    best = {}  # title -> (rowid, score)
-    for score, rowid, title in ranked:
-        best.setdefault(title, (rowid, score))
-        if len(best) == limit:
-            break
+
+
+def _passages(db, chosen):
+    """Return Passage objects for (score, rowid, title) choices, keeping their order."""
     found = []
-    for title, (rowid, score) in best.items():
+    for score, rowid, title in chosen:
         section, text = db.execute("SELECT section, body FROM passages WHERE rowid = ?", (rowid,)).fetchone()
         found.append(Passage(title, section, text, score))
     return found
+
+
+def search(db, question, limit=3):
+    """Return up to `limit` passages that best match the question, at most one per article."""
+    best = {}  # title -> (rowid, score)
+    for score, rowid, title, _ in _ranked(db, question, limit):
+        best.setdefault(title, (rowid, score))
+        if len(best) == limit:
+            break
+    return _passages(db, [(score, rowid, title) for title, (rowid, score) in best.items()])
+
+
+def passage_pool(db, question, n):
+    """Return the top `n` boosted candidate passages, several per article allowed (search() keeps one per article)."""
+    return _passages(db, [(score, rowid, title) for score, rowid, title, _ in _ranked(db, question, n)[:n]])
+
+
+# Re-ranking by meaning. Everything here is pure: the caller supplies the embedding function.
+
+def embed_family(model):
+    """Return a model name without any "namespace/" prefix and ":tag", lowercased."""
+    return model.rsplit("/", 1)[-1].split(":", 1)[0].lower()
+
+
+def document_text(passage):
+    """Return the text embedded for a passage: its title, its section when it has one, then its body."""
+    return "\n".join(part for part in (passage.title, passage.section, passage.text) if part)
+
+
+def embedding_inputs(model, question, passages):
+    """Return [query text, *document texts] formatted the way the model family expects."""
+    query_format, document_format = EMBED_FORMATS.get(embed_family(model), PLAIN_FORMAT)
+    return [
+        query_format.format(query=question),
+        *(document_format.format(document=document_text(passage)) for passage in passages),
+    ]
+
+
+def cosine(a, b):
+    """Return the cosine similarity of two vectors; 0.0 when either has no length."""
+    dot = sum(x * y for x, y in zip(a, b))
+    norms = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norms if norms else 0.0
+
+
+def valid_vectors(vectors, count):
+    """Report whether `vectors` is `count` lists of one non-zero length holding only finite numbers."""
+    if not isinstance(vectors, list) or len(vectors) != count or not count:
+        return False
+    if not all(isinstance(vector, list) for vector in vectors):
+        return False
+    width = len(vectors[0])
+    if not width or any(len(vector) != width for vector in vectors):
+        return False
+    return all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+        for vector in vectors for x in vector
+    )
+
+
+def rerank(passages, vectors, method=RERANK_METHOD, limit=3, rrf_k=RRF_K):
+    """Return up to `limit` passages, one per article, ordered by meaning.
+
+    `passages` are in keyword order; vectors[0] is the query's and vectors[1:] the passages'. "similarity" orders
+    by cosine similarity; "rrf" adds 1 / (rrf_k + rank) for the keyword and the similarity rank. Ties keep the
+    keyword order.
+    """
+    if method not in RERANK_METHODS:
+        raise ValueError(f"Unknown re-ranking method {method!r}; use one of {', '.join(RERANK_METHODS)}.")
+    similarity = [cosine(vectors[0], vector) for vector in vectors[1:1 + len(passages)]]
+    if not all(math.isfinite(score) for score in similarity):  # e.g. squares of huge values overflow
+        raise ValueError("Embedding similarity is not a finite number.")
+    order =sorted(range(len(passages)), key=lambda i: (-similarity[i], i))
+    if method == "rrf":
+        similarity_rank = {i: rank for rank, i in enumerate(order, 1)}
+        score = {i: 1 / (rrf_k + i + 1) + 1 / (rrf_k + similarity_rank[i]) for i in range(len(passages))}
+        order = sorted(range(len(passages)), key=lambda i: (-score[i], i))
+    chosen = []
+    titles = set()
+    for i in order:
+        if passages[i].title not in titles:
+            titles.add(passages[i].title)
+            chosen.append(passages[i])
+            if len(chosen) == limit:
+                break
+    return chosen
+
+
+def _reason(error):
+    lines = str(error).strip().splitlines()
+    return (lines[0] if lines else type(error).__name__)[:100]
+
+
+def rerank_search(db, question, embed, limit=3, pool=RERANK_POOL, method=RERANK_METHOD, rrf_k=RRF_K,
+                  pool_kind="articles", model=None):
+    """Return (passages, status): keyword search, re-ordered by meaning when `embed` works.
+
+    `embed(texts)` returns one vector per text. It is called once, for the question and every candidate. status is
+    "off" (no embed function), "reranked", or "fallback: <reason>", where the result is plain search(db, question,
+    limit). A failing embed function never fails the lookup. `model` names the embedding model, which picks the
+    text formats; it defaults to embed.model, else a plain format is used.
+    """
+    if embed is None:
+        return search(db, question, limit), "off"
+    if pool_kind == "passages":
+        candidates = passage_pool(db, question, pool)
+    else:
+        candidates = search(db, question, pool)
+    if method not in RERANK_METHODS:
+        raise ValueError(f"Unknown re-ranking method {method!r}; use one of {', '.join(RERANK_METHODS)}.")
+    if not candidates:
+        return [], "reranked"
+    try:  # everything after the keyword search, so odd vectors cannot fail the lookup either
+        inputs = embedding_inputs(model or getattr(embed, "model", ""), question, candidates)
+        vectors = embed(inputs)
+        if not valid_vectors(vectors, len(inputs)):
+            return search(db, question, limit), "fallback: unusable embeddings"
+        return rerank(candidates, vectors, method, limit, rrf_k), "reranked"
+    except Exception as error:  # not BaseException: Ctrl+C still cancels
+        return search(db, question, limit), f"fallback: {_reason(error)}"
 
 
 # Finding a pack and looking things up in it.
@@ -525,13 +664,19 @@ def find_pack(explicit=None, environ=os.environ, folder=DEFAULT_PACK_DIR):
     return max(packs, key=lambda path: path.name, default=None)
 
 
-def lookup(path, question, limit=3):
-    """Search the pack at `path` on a connection of its own; raise PackError when it cannot be used."""
+def lookup(path, question, limit=3, embed=None, **options):
+    """Search the pack at `path` on a connection of its own; raise PackError when it cannot be used.
+
+    With an `embed` function the candidates are re-ranked by meaning (see rerank_search, whose other options this
+    takes); without one this is plain keyword search.
+    """
     if path is None:
         raise PackError(NO_PACK)
     with closing(open_pack(path)) as db:
         try:
-            return search(db, question, limit)
+            if embed is None:
+                return search(db, question, limit)
+            return rerank_search(db, question, embed, limit, **options)[0]
         except sqlite3.Error as error:
             raise PackError(f"{path} could not be searched ({error}).") from error
 

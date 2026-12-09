@@ -96,6 +96,7 @@ class IsolatedEnvironmentTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("OLLAMA_HOST", None)
+        os.environ["CSOULGPT_RERANK_MODEL"] = "off"  # no test asks a real Ollama about an embedding model
 
 
 class LocalChatTests(IsolatedEnvironmentTests):
