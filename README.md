@@ -9,7 +9,7 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 
 [![One real lookup in CsoulGPT: keyword search, re-ranking by meaning, the prompt sent to LFM2.5 and the streamed reply](docs/video/rag-real-time-poster.jpg)](docs/video/rag-real-time.mp4)
 
-*A real lookup of “Why is the sky blue?”, recorded with the app's own code: 3.8 seconds from question to sources with the models loaded. [Watch the 83-second video](docs/video/rag-real-time.mp4), or clone the repository and open [`docs/rag-pipeline.html`](docs/rag-pipeline.html) in a browser for the interactive explainer.*
+*A real lookup of “Why is the sky blue?”, recorded with the app's own code: 3.8 seconds from question to sources with the models loaded. [Watch the 83-second video](docs/video/rag-real-time.mp4) or read the [interactive explainer](https://kelvindeasis.github.io/CsoulGPT/), which walks through each step with real runs.*
 
 ## Highlights
 
@@ -133,7 +133,7 @@ GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Nod
 - [docs/usage.md](docs/usage.md): every browser feature and command-line option
 - [docs/evaluation.md](docs/evaluation.md): unit tests, live evaluations, the 24 cases and the scoring rubric
 - [docs/measurements.md](docs/measurements.md): every dated result, oldest first
-- [docs/rag-pipeline.html](docs/rag-pipeline.html): an interactive explainer of lookup, built from real runs (open it in a browser)
+- [How CsoulGPT looks things up](https://kelvindeasis.github.io/CsoulGPT/): an interactive explainer of lookup, built from real runs (source: [docs/rag-pipeline.html](docs/rag-pipeline.html))
 
 The [build guide](docs/How%20CsoulGPT%20Was%20Built.docx) covers the project timeline, setup, every command-line option, the architecture and request flow, the context budget and retry, configuration values, tests, evaluation, benchmark, and troubleshooting. It contains local machine paths that may need adjustment on another computer.
 
