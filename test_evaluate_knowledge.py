@@ -13,7 +13,7 @@ from evaluate_knowledge import (
     run_answers, summarize, summary_lines,
 )
 from knowledge import Passage, EXCERPT_RULE, OPEN_EXCERPT_RULE, build_pack, fts5_available, open_pack, rerank_search, search
-from local_chat import DEFAULT_MODEL, ChatError, lookup_messages
+from local_chat import DEFAULT_MODEL, ChatError, chat_messages, lookup_messages
 from test_knowledge import Embedder, TempDirectory, page, write_dump
 
 
@@ -54,8 +54,15 @@ class ScoringTests(unittest.TestCase):
         for reply in (
             "I don’t know.", "I'm not sure.", "I do not have that information.", "I am not certain.",
             "I can't confirm that.", "I cannot confirm it.",
+            "The provided excerpts do not state who discovered the planet.",
+            "The excerpts don’t mention the capital.", "The excerpt does not specify it.",
+            "These passages didn't give the answer.", "The excerpts do not directly answer this question.",
+            "None of the provided excerpts mention a river flowing through Cairo.",
         ):
             self.assertEqual(answer_kind(reply, answers, wrong), "abstain", reply)
+        for reply in ("The excerpts say it is Perth.", "Excerpts do matter, and the answer is Perth."):
+            self.assertEqual(answer_kind(reply, answers, wrong), "wrong", reply)
+        self.assertEqual(answer_kind("The excerpts do not say, but it is Canberra.", answers, wrong), "correct")
 
 
 ITEMS = [
@@ -178,7 +185,7 @@ class PackTests(TempDirectory):
         clock = iter(range(0, 1000, 10))
         embed = Embedder()
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             calls.append(messages)
             events.append("stream")
             yield "Canberra"
@@ -208,7 +215,7 @@ class PackTests(TempDirectory):
 
     def test_lookup_rerank_falls_back_and_is_summarized(self):
         rows = run_answers(
-            args(embed=Embedder(error=RuntimeError("down"))), lambda options, messages: iter(["Canberra"]), self.db,
+            args(embed=Embedder(error=RuntimeError("down"))), lambda options, messages, **_: iter(["Canberra"]), self.db,
             ITEMS[:1], 1, conditions=("baseline", "lookup-rerank", "lookup"), emit=lambda line: None,
         )
         reranked = next(row for row in rows if row["condition"] == "lookup-rerank")
@@ -217,12 +224,12 @@ class PackTests(TempDirectory):
         text = "\n".join(summary_lines(rows))
         self.assertIn("lookup-rerank", text)
         self.assertIn("baseline to lookup-rerank", text)
-        self.assertIn("test-model, lookup-rerank keyword fallbacks: 1 of 1 replies", text)
+        self.assertIn("test-model, re-ranked lookup keyword fallbacks: 1 of 1 replies", text)
         self.assertEqual(summarize(rows)["counts"]["test-model", "lookup-rerank", "common"]["correct"], 1)
 
     def test_lookup_rerank_without_an_embed_function_is_plain_lookup(self):
         rows = run_answers(
-            args(), lambda options, messages: iter(["Canberra"]), self.db, ITEMS[:1], 1, conditions=("lookup-rerank",),
+            args(), lambda options, messages, **_: iter(["Canberra"]), self.db, ITEMS[:1], 1, conditions=("lookup-rerank",),
             emit=lambda line: None,
         )
         self.assertEqual(rows[0]["rerank"], "off")
@@ -289,7 +296,7 @@ class PackTests(TempDirectory):
         embed.model = "fake"
         seen = []
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             seen.append(options)
             yield "Canberra"
 
@@ -306,11 +313,108 @@ class PackTests(TempDirectory):
         self.assertEqual([row["rerank"] for row in rows], ["reranked"])  # the default split is test: one question
         self.assertEqual((seen[0].pool, seen[0].method, seen[0].pool_kind, seen[0].embed is embed), (9, "rrf", "articles", True))
         self.assertIn("Re-ranking: fake, pool 9 articles, fusion rrf", out.getvalue())
+        self.assertIsNone(seen[0].min_similarity)
+        self.assertIn("similarity cut-off none", out.getvalue())  # the app keeps every passage
+
+    def test_min_similarity_option(self):
+        questions = self.directory / "questions.json"
+        questions.write_text(json.dumps({"questions": ITEMS}), encoding="utf-8")
+        embed = Embedder()
+        embed.model = "fake"
+        seen = []
+
+        def stream(options, messages, **_):
+            seen.append(options)
+            yield "Canberra"
+
+        for value, shown in (("0.45", "0.45"), ("off", "none")):
+            seen.clear()
+            out_path = self.directory / f"live-{value}.jsonl"
+            with patch.object(evaluate_knowledge, "rerank_setup", return_value=(embed, "Re-ranking: on (fake).")), \
+                    patch.object(evaluate_knowledge, "check_ollama", return_value=False), \
+                    patch.object(evaluate_knowledge, "stream_reply", stream), redirect_stdout(io.StringIO()) as out:
+                code = evaluate_knowledge.main([
+                    "--pack", str(self.pack), "--questions", str(questions), "--repeats", "1", "--out", str(out_path),
+                    "--conditions", "lookup-rerank-noretry", "--rerank-model", "fake", "--min-similarity", value,
+                ])
+            self.assertEqual(code, 0)
+            self.assertIn(f"similarity cut-off {shown}", out.getvalue())
+        base = ["--pack", str(self.pack), "--questions", str(questions), "--retrieval-only"]
+        for bad in ("nan", "high", "inf", "default"):
+            with self.subTest(bad=bad), redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop:
+                evaluate_knowledge.main([*base, "--min-similarity", bad])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--min-similarity", errors.getvalue())
+
+    def test_rerank_conditions_record_similarity_and_take_a_cut_off(self):
+        # similarity to the question: Canberra 1.0, every other passage 0.707 (the fake's [0.5, 0.5])
+        def stream(options, messages, **_):
+            yield "Canberra"
+
+        conditions = ("lookup-rerank", "lookup-rerank-noretry")
+        for cutoff, kept in ((None, ["Canberra"]), (1.5, [])):
+            with self.subTest(cutoff=cutoff):
+                options = args(
+                    embed=Embedder(), pool=20, method="similarity", rrf_k=60, pool_kind="articles", min_similarity=cutoff,
+                )
+                rows = run_answers(options, stream, self.db, ITEMS, 1, conditions=conditions, emit=lambda line: None)
+                by_key = {(row["condition"], row["id"]): row for row in rows}
+                for condition in conditions:
+                    capital = by_key[condition, "capital"]
+                    self.assertEqual(capital["titles"], kept)
+                    self.assertEqual(capital["similarity"], [1.0] if kept else [])
+                    self.assertEqual(capital["top_similarity"], 1.0)
+                text = "\n".join(summary_lines(rows))
+                self.assertIn(f"test-model, lookup-rerank: {0 if kept else 2} of 2 replies got no excerpt", text)
+                self.assertIn("lookup-rerank-noretry ", text)  # the wider condition column keeps the table aligned
+
+    def test_lookup_conditions_retry_like_the_app(self):
+        seen = {}
+
+        def stream(options, messages, **keywords):
+            seen[len(seen)] = keywords.get("without_excerpts")
+            if "on_retry" in keywords:
+                keywords["on_retry"]("excerpts_lacking")
+            yield "Canberra"
+
+        options = args(embed=Embedder(), pool=20, method="similarity", rrf_k=60, pool_kind="articles", min_similarity=None)
+        conditions = ("baseline", "lookup", "lookup-rerank", "lookup-rerank-noretry")
+        rows = run_answers(options, stream, self.db, ITEMS[:1], 1, conditions=conditions, emit=lambda line: None)
+        by_condition = {row["condition"]: row for row in rows}
+        plain = chat_messages([], ITEMS[0]["question"], 64, model="test-model", language="en")
+        retried = {condition for condition, row in by_condition.items() if row.get("retry") == "excerpts_lacking"}
+        self.assertEqual(retried, {"lookup", "lookup-rerank"})  # "lookup-rerank-noretry" keeps lookup as it was
+        self.assertEqual([value for value in seen.values() if value is not None], [plain, plain])
+        text = "\n".join(summary_lines(rows))
+        self.assertIn("test-model, lookup-rerank: 0 of 1 replies got no excerpt", text)
+        self.assertIn("1 were retried without excerpts after saying they do not answer", text)
+        self.assertIn(
+            "test-model, lookup-rerank-noretry: 0 of 1 replies got no excerpt (no match, or every passage below the cut-off); "
+            "0 were retried", text,
+        )
+
+    def test_retrieval_report_sweeps_cut_offs(self):
+        embed = Embedder({"Canberra": [1.0, 0.0]})
+        settings = self.rerank_settings(embed, min_similarity=0.9, cutoffs=(0.5, 0.9, 1.1))
+        report = retrieval_report(self.db, ITEMS, rerank=settings)
+        capital, river = report["rerank"]["groups"]["Questions"]["re-ranked"]
+        self.assertEqual((capital["titles"], capital["empty"]), (["Canberra"], False))
+        self.assertEqual((river["titles"], river["empty"]), ([], True))  # 0.707 is under the 0.9 cut-off
+        self.assertEqual(capital["sweep"], {0.5: (True, True), 0.9: (True, True), 1.1: (False, False)})
+        self.assertEqual(river["sweep"], {0.5: (True, True), 0.9: (False, False), 1.1: (False, False)})
+        self.assertEqual(river["similarity"], [0.7071])
+        text = "\n".join(retrieval_lines(report))
+        self.assertIn("similarity cut-off 0.9", text)
+        self.assertIn("no passage left 1/2", text)
+        self.assertIn("    cut-off 0.5: a passage left 2/2, answer in excerpt 2/2", text)
+        self.assertIn("    cut-off 0.9: a passage left 1/2, answer in excerpt 1/2", text)
+        self.assertIn("    cut-off 1.1: a passage left 0/2, answer in excerpt 0/2", text)
+        self.assertEqual(len(embed.calls), 2)  # the sweep reuses each question's one request
 
     def test_condition_order_rotates_and_history_is_fresh(self):
         calls = []
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             calls.append(messages)
             yield "Canberra"
 
@@ -363,7 +467,7 @@ class PackTests(TempDirectory):
         self.assertEqual(row["recall"], {1: False, 3: False, 5: False})
         calls = []
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             calls.append(messages)
             yield "Canberra"
 
@@ -393,7 +497,7 @@ class PackTests(TempDirectory):
 
         seen = []
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             seen.append(options)
             yield "Canberra"
 
@@ -411,7 +515,7 @@ class PackTests(TempDirectory):
     def test_open_condition_uses_the_open_rule(self):
         calls = []
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             calls.append(messages)
             yield "Canberra"
 
@@ -431,7 +535,7 @@ class PackTests(TempDirectory):
         base = ["--pack", str(self.pack), "--questions", str(questions), "--repeats", "1"]
         seen = []
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             seen.append(options.think)
             yield "Canberra"
 
@@ -455,7 +559,7 @@ class PackTests(TempDirectory):
         calls, events = [], []
         clock = iter(range(0, 1000, 10))
 
-        def stream(options, messages):
+        def stream(options, messages, **_):
             events.append("reply")
             calls.append(messages)
             yield "Canberra"
@@ -565,9 +669,21 @@ class QuestionFileTests(unittest.TestCase):
         everything = load_questions(evaluate_knowledge.QUESTIONS_PATH)
         test = load_questions(evaluate_knowledge.QUESTIONS_PATH, "test")
         dev = load_questions(evaluate_knowledge.QUESTIONS_PATH, "dev")
-        self.assertTrue(test and dev)
-        self.assertEqual(len(everything), len(test) + len(dev))
+        fresh = load_questions(evaluate_knowledge.QUESTIONS_PATH, "fresh")
+        self.assertTrue(test and dev and fresh)
+        self.assertEqual(len(everything), len(test) + len(dev) + len(fresh))
         self.assertEqual(len({item["id"] for item in everything}), len(everything))
+
+    def test_every_question_is_well_formed(self):
+        for item in load_questions(evaluate_knowledge.QUESTIONS_PATH):
+            with self.subTest(item["id"]):
+                self.assertIn(item["split"], ("test", "dev", "fresh"))
+                self.assertTrue(item["question"].strip())
+                self.assertTrue(item["answers"] and all(alias.strip() for alias in item["answers"]))
+                self.assertIsInstance(item["wrong"], list)
+                self.assertIn("article", item)
+                # A known-wrong answer must not also be accepted, or every reply naming it would be "contradictory".
+                self.assertFalse(set(map(str.casefold, item["answers"])) & set(map(str.casefold, item["wrong"])))
 
 
 if __name__ == "__main__":

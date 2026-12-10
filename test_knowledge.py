@@ -656,6 +656,25 @@ class RerankTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             knowledge.rerank(passages_named("A"), [[1], [1]], method="magic")
 
+    def test_min_similarity_leaves_out_weak_passages(self):
+        passages = passages_named("A", "B", "C")
+        vectors = [[1, 0], [1, 0], [0, 1], [0.6, 0.8]]  # similarity: A 1.0, B 0.0, C 0.6
+        for method in knowledge.RERANK_METHODS:
+            with self.subTest(method=method):
+                full = self.titles(passages, vectors, method=method)  # "rrf" puts B before C; "similarity" does not
+                self.assertEqual(sorted(full), ["A", "B", "C"])
+                self.assertEqual(self.titles(passages, vectors, method=method, min_similarity=0.5), ["A", "C"])
+                self.assertEqual(self.titles(passages, vectors, method=method, min_similarity=0.6), ["A", "C"])  # inclusive
+                self.assertEqual(self.titles(passages, vectors, method=method, min_similarity=0.7), ["A"])
+                self.assertEqual(self.titles(passages, vectors, method=method, min_similarity=1.5), [])
+                self.assertEqual(self.titles(passages, vectors, method=method, min_similarity=None), full)
+
+    def test_a_weak_passage_does_not_block_a_strong_one_of_its_article(self):
+        passages = [knowledge.Passage("A", "x", "weak", -9.0), knowledge.Passage("A", "y", "strong", -8.0)]
+        vectors = [[1, 0], [0, 1], [1, 0]]
+        found = knowledge.rerank(passages, vectors, min_similarity=0.5)
+        self.assertEqual([passage.text for passage in found], ["strong"])
+
 
 ZEBRAS = (
     page("Canberra", "Canberra is the capital city of Australia."),
@@ -809,6 +828,22 @@ class RerankSearchTests(TempDirectory):
     def test_interrupts_are_not_swallowed(self):
         with self.assertRaises(KeyboardInterrupt):
             knowledge.rerank_search(self.db, CAPITAL, Embedder(error=KeyboardInterrupt()))
+
+    def test_a_similarity_cut_off_is_only_an_option(self):
+        embed = Embedder()  # similarity to the question: Canberra 1.0, Australia 0.0
+        found, status = knowledge.rerank_search(self.db, CAPITAL, embed)  # the app keeps every passage
+        self.assertEqual(([p.title for p in found], status), (["Canberra", "Australia"], "reranked"))
+        found, _ = knowledge.rerank_search(self.db, CAPITAL, embed, min_similarity=0.5)
+        self.assertEqual([p.title for p in found], ["Canberra"])
+        self.assertEqual([p.title for p in knowledge.lookup(self.pack, CAPITAL, embed=embed, min_similarity=0.5)], ["Canberra"])
+        # Nothing similar enough: no passage at all, which is not a fallback to keyword search.
+        self.assertEqual(knowledge.rerank_search(self.db, CAPITAL, embed, min_similarity=1.5), ([], "reranked"))
+        self.assertEqual(len(embed.calls), 4)  # one request per lookup, whatever the cut-off
+
+    def test_a_fallback_ignores_the_cut_off(self):
+        found, status = knowledge.rerank_search(self.db, CAPITAL, Embedder(error=RuntimeError("down")), min_similarity=0.99)
+        self.assertEqual(found, knowledge.search(self.db, CAPITAL, 3))  # no similarities, so nothing to cut
+        self.assertEqual(status, "fallback: down")
 
     def test_lookup_without_embed_is_unchanged(self):
         self.assertEqual(knowledge.lookup(self.pack, CAPITAL), knowledge.search(self.db, CAPITAL, 3))

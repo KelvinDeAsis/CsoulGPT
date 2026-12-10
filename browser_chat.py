@@ -13,8 +13,8 @@ import webbrowser
 
 from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
-    APPROVED_LANGUAGES, EMPTY_REPLY, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated, chat_messages,
-    lookup_messages, shortcut_reply, stream_reply, suggested_language, translation_task,
+    APPROVED_LANGUAGES, EMPTY_REPLY, EXCERPTS_LACKING, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated,
+    chat_messages, lookup_messages, shortcut_reply, stream_reply, suggested_language, translation_task,
 )
 
 
@@ -87,13 +87,14 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_request(self):
-        """Return (answer, messages, previous, suggestion, sources, translation).
+        """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts).
 
         answer is set when the request is answered without the model. Otherwise messages are
         what to send; for a new prompt, previous is the last reply in the history and
         suggestion is the language to offer, each possibly None. For a lookup request, sources
         are the passages in the messages (possibly none); otherwise sources is None. translation
-        is the Translation a new chat prompt asks for, or None.
+        is the Translation a new chat prompt asks for, or None. without_excerpts are the messages
+        of a new lookup prompt without its excerpts, for a reply that finds they do not answer; else None.
         """
         if self.headers.get_content_type() != "application/json":
             raise ValueError
@@ -136,8 +137,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         if previous is not None and not looking:
             answer = shortcut_reply(prompt, previous, language)
             if answer is not None:
-                return answer, None, None, None, None, None
+                return answer, None, None, None, None, None, None
         sources = None
+        without_excerpts = None  # the same request without excerpts, for a reply that finds they do not answer
         if looking:
             try:
                 passages = lookup(getattr(self.args, "pack", None), prompt, embed=getattr(self.args, "embed", None))
@@ -146,13 +148,17 @@ class ChatHandler(BaseHTTPRequestHandler):
             messages, sources = lookup_messages(
                 history, prompt, self.args.max_tokens, passages, incomplete, model=self.args.model, language=language,
             )
+            if sources and incomplete is None:
+                without_excerpts = chat_messages(
+                    history, prompt, self.args.max_tokens, model=self.args.model, language=language,
+                )
         else:
             messages = chat_messages(
                 history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
             )
         suggestion = suggested_language(prompt, language) if incomplete is None else None
         translation = translation_task(history, prompt) if incomplete is None and not looking else None
-        return None, messages, previous, suggestion, sources, translation
+        return None, messages, previous, suggestion, sources, translation, without_excerpts
 
     def do_POST(self):
         host = self.local_host()
@@ -169,7 +175,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                answer, messages, previous, suggestion, sources, translation = self.read_request()
+                answer, messages, previous, suggestion, sources, translation, without_excerpts = self.read_request()
                 if answer is not None:
                     event(text=answer)
                     event(done=True)
@@ -178,8 +184,14 @@ class ChatHandler(BaseHTTPRequestHandler):
                     event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
+
+                def on_retry(outcome):
+                    if outcome == EXCERPTS_LACKING:  # nothing was shown yet, so the reply's note changes
+                        event(sources=[], note=sources_note([]), without_excerpts=True)
+
                 reply = stream_reply(
-                    self.args, messages, cancelled=self.client_gone, previous=previous, translation=translation,
+                    self.args, messages, cancelled=self.client_gone, previous=previous, on_retry=on_retry,
+                    translation=translation, without_excerpts=without_excerpts,
                 )
                 with closing(reply):
                     for chunk in reply:
