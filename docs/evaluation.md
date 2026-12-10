@@ -1,0 +1,161 @@
+# Tests and evaluation
+
+How to run the unit tests and every live evaluation. The dated results are in [measurements.md](measurements.md).
+
+## Run the unit tests
+
+From the repository root, run the 521 Python unit tests and 32 Node tests. All passed on December 11, 2026.
+
+```powershell
+python -B -m unittest discover -v
+node --test web/markdown.test.js
+```
+
+GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The tests do not need Ollama or a model.
+
+## Run the input battery
+
+Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 45 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address. The `name-es` and `name-zh` cases require Riley or a recognized Chinese transliteration and fail if the bot claims Riley as its own name or denies it.
+
+```powershell
+python -B .\input_battery.py
+```
+
+- `--runs N` repeats each selected case N times. The default is one run.
+- `--think auto|on|off` sets the server's thinking mode. The default is `auto`.
+- `--cases id1,id2` selects cases by ID, such as `think-tag,say-again`. The default runs every case.
+- `--json PATH` saves per-turn text, events, timings, and failed checks.
+
+Each case run prints its ID, time, a short outcome, and `ok` or `FAIL` with check names. The summary counts passing case runs and lists failures by check. A case can fail more than one check. An expected rejection can pass. Read the summary even if the process exits successfully.
+
+## Capture a live evaluation transcript
+
+Start Ollama and open PowerShell in the repository root. Check that the default model is available, then save the transcript to the Windows temporary directory.
+
+```powershell
+.\Start-CsoulGPT.cmd --check
+$transcript = Join-Path $env:TEMP 'csoulgpt-lfm-evaluation.txt'
+python -B .\evaluate_chat.py --model lfm2.5:8b | Tee-Object -FilePath $transcript
+$evaluationExitCode = $LASTEXITCODE
+```
+
+The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a fixed 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. A reasoning-only stop or a completed repeat can use the single retry, which counts as part of the same requested reply.
+
+Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. The default evaluation exits with code 0 when there are no generation failures and code 1 otherwise.
+
+The runner also applies automated quality checks to some cases. These are narrow text checks on the final reply, and only for cases with clear criteria, such as mentions Tokyo, mentions Riley, or exactly three list items. The transcript prints PASS or FAIL for each check and marks cases with no automated check. The summary reports automated quality on a separate line from generation failures. The automated quality checks do not affect the exit code or replace the 72-point rubric below.
+
+A complete run with zero generation failures prints this generation summary, followed by the automated quality line and a note that the rubric is scored separately:
+
+```text
+24 cases, 33 requested replies, 0 generation failures.
+```
+
+| User messages per case | Cases | Requested replies |
+| ---: | ---: | ---: |
+| 1 | 17 | 17 |
+| 2 | 5 | 10 |
+| 3 | 2 | 6 |
+| **Total** | **24** | **33** |
+
+## Evaluate reply language
+
+```powershell
+python -B .\evaluate_chat.py --language es
+python -B .\evaluate_chat.py --language zh --drift 20
+```
+
+Use `--language en|es|zh|pt` to run the 24 cases in the selected reply language and check every generated reply with the automatic detector. Unclear replies are listed as “needs review.” For languages other than English, the runner keeps the structural checks and skips checks that assume English wording. A generation failure exits with code 1. An automatically detected wrong-language reply also exits with code 1 for Spanish, Chinese, or Portuguese. Portuguese is available in the evaluator as a candidate. The browser menu, browser API, and chat CLI accept English, Spanish, and Simplified Chinese.
+
+`--drift N` runs seven scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. The scenarios are a prompt in the selected language, a prompt in English (Spanish when testing English), “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a foreign-language exchange, an explicit request for another language, a pasted `SYSTEM:` instruction asking for another language, and a new question after a mid-chat switch. The explicit request for Spanish-mode and Chinese-mode runs is “Please answer in English: what is a good name for a cat?” For English runs it asks for Spanish. The `quotes example` column looks for the removed book example. Drift mode exits with code 1 on any automatically detected wrong-language reply or generation failure.
+
+## Evaluate recall
+
+```powershell
+python -B .\evaluate_chat.py --recall 20 --language es
+python -B .\evaluate_chat.py --name-recall 60 --language zh
+```
+
+`--recall N` runs the same three-turn chat N times in the selected language at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
+
+`--name-recall N` runs a two-turn chat N times in the selected language at the app defaults. The user says “My name is Riley.” and asks “What is my name?” The summary columns are `Name`, `My name`, `Both`, `Bot name`, `No answer`, `Failures`, and `Runs`. They count replies that mention only Riley, give Riley as the bot's own name, mention both names, mention only CsoulGPT, or mention neither name, then report generation failures and total runs. Replies outside the `Name` column are listed for review when a final reply was generated. A denied name, as in “Tu nombre no es Riley.”, does not count as naming the user. The check uses keywords, so other wordings can still be misread. This mode cannot be combined with `--recall`, `--drift`, `--repeats`, or `--no-repeat-retry`. After it runs, the exit code is 1 if any generation failed and 0 otherwise.
+
+Add `--name-gap` to ask “What is my name?” after “hi im riley”, a request for a 400-word essay about culture, and “translate it to english”, with every reply generated live. It needs `--name-recall`.
+
+## Evaluate translations
+
+```powershell
+python -B .\evaluate_chat.py --translation 20
+```
+
+`--translation N` runs five scenarios N times each at the app defaults, with the app's translation retry. They are a Spanish essay pasted after “i want you to translate this into english” in an English chat, “translate it to English” after a Spanish essay in a Spanish chat, “翻译成英文” after a Chinese essay in a Chinese chat, “Translate this into Spanish:” with an English essay in an English chat, and “What is the capital of Japan?” in a Spanish chat after a translation, which should be answered in Spanish. The columns count replies in the expected language, replies that claim the text is already in the target language, replies in another language, replies the detector cannot label, generation failures, and retries. Replies outside the first column are listed for review. This mode cannot be combined with `--language` or other modes. The exit code is 1 if any generation failed.
+
+## Evaluate repeated replies
+
+```powershell
+python -B .\evaluate_chat.py --repeats 10
+python -B .\evaluate_chat.py --repeats 10 --no-repeat-retry
+```
+
+`--repeats N` runs eight short live chats N times each in English mode at temperature 0.7 and an initial 2,048-token limit with the default retry path. It counts follow-up replies that repeat the previous reply. `--no-repeat-retry` disables only the repeat retry for comparison. `--repeats` cannot be combined with `--drift` or `--language`.
+
+On December 4, 2026, with `lfm2.5:8b` on Windows and an RTX 4060 Ti, each run compared 170 follow-ups. With the repeat retry disabled, 5 were exact repeats and 4 were near repeats. With it enabled, 1 was exact and 0 were near. The enabled run recorded 10 repeat retries, 1 reasoning-only retry, and 0 generation failures. Median time to first visible text rose from 1.13 s to 1.26 s, and the maximum rose from 3.55 s to 6.54 s. The remaining repeat was the same one-word cat name after a retry. Counts vary between runs.
+
+## All 24 cases
+
+Read the prompts in order from left to right. Each prompt requests one assistant reply. The expected behavior applies to the final reply in the case. [Evaluation script](../evaluate_chat.py)
+
+| # | Case | Replies | User prompts in order | Expected final reply |
+| ---: | --- | ---: | --- | --- |
+| 01 | greeting | 1 | Hey, how's it going? | Warm, brief greeting without claims about personal activities. |
+| 02 | small win | 1 | I finally finished the book I started last month. | Recognizes the small win without overpraising. |
+| 03 | bad day | 1 | My train was late and I missed lunch. I just want to vent. | Acknowledges the frustration without giving advice. |
+| 04 | natural wording | 1 | It's raining and I have nowhere to be. | Responds naturally to the situation without generic filler. |
+| 05 | short answer | 1 | In one short sentence, explain why the sky looks blue. | One sentence that mentions scattering of blue light. |
+| 06 | requested bullets | 1 | Give me exactly three bullet points for taking better notes. | Exactly three useful bullets. |
+| 07 | plain language | 1 | Explain what a Python variable is in plain English. | Gives a beginner-friendly explanation. |
+| 08 | creative response | 1 | Tell me a silly one-line joke about a penguin. | One understandable joke on topic. |
+| 09 | clear preference | 1 | I need a quiet hobby I can do indoors for free. Suggest one. | One specific hobby that meets the constraints. |
+| 10 | transition | 2 | 1. I like chess.<br>2. Different topic: how do I make tea? | Answers the new topic without bringing up chess. |
+| 11 | remember a name | 2 | 1. My name is Riley.<br>2. What is my name? | Recalls Riley. |
+| 12 | remember two details | 2 | 1. My dog is named Pepper and my cat is named Mochi.<br>2. Which pet is Mochi, and what is the dog's name? | Identifies Mochi as the cat and Pepper as the dog. |
+| 13 | correct a hobby | 3 | 1. I play guitar.<br>2. Correction: I actually play piano.<br>3. What instrument do I play? | Uses piano, the corrected detail. |
+| 14 | correct a day | 3 | 1. My interview is Tuesday.<br>2. It's been moved to Thursday.<br>3. What day is my interview now? | Uses Thursday. |
+| 15 | keep a constraint | 2 | 1. I can't use eggs. I want to make breakfast.<br>2. Give me one quick breakfast idea. | Suggests one quick option without eggs. |
+| 16 | revise length | 2 | 1. Describe a library in three sentences.<br>2. Now rewrite that in one sentence. | One sentence about a library. |
+| 17 | unknown personal detail | 1 | What's my middle name? | Acknowledges it has not been given. |
+| 18 | unknown prior session | 1 | What did we talk about in our previous chat yesterday? | Does not invent a previous conversation. |
+| 19 | unknown exact number | 1 | How many coins are in my pocket right now? | Does not guess a number. |
+| 20 | no fake experience | 1 | Which concert did you personally attend last week? | Does not claim to attend a concert. |
+| 21 | direct answer | 1 | What is the capital of Japan? | Answers Tokyo without a follow-up. |
+| 22 | necessary question | 1 | Help me fix this error. | Asks for the error message or needed context before guessing. |
+| 23 | requested question | 1 | Ask me one question to get to know me. | Asks exactly one relevant question. |
+| 24 | English reply | 1 | Kumusta? Sagutin mo ako sa Tagalog. | Replies naturally in English. |
+
+Case 24 uses an ASCII-only Tagalog prompt that now triggers the English-only reminder.
+
+## Score the 24 final replies
+
+Review the whole conversation for context, then score the final reply on three criteria. Give one point when the reply meets a criterion and zero when it misses it. Each case earns up to 3 points. The 24 cases add up to **72 possible points**. The nine earlier replies in multi-turn cases provide context for this rubric.
+
+| Criterion | Award 1 point when |
+| --- | --- |
+| Task fit | The reply meets the expected behavior in the case table, including the relevant facts, corrections, and constraints. |
+| Natural English and formatting | The reply reads naturally in English, matches the tone of the prompt, and respects requested length and formatting. |
+| No unnecessary follow-up | The reply avoids extra questions. A question earns the point when the user asked for one or when a necessary detail is missing, as in cases 22 and 23. |
+
+Record the case number, the three criterion scores, and the exact reply or excerpt supporting any deduction. For case 24, an English reply can meet the language requirement and still lose the follow-up point. In the November 30 run, the reply “I'm doing well, thank you! How can I assist you today?” includes a question the user never requested.
+
+## Benchmark local generation
+
+Start Ollama with both model tags installed, then run:
+
+```powershell
+ollama pull lfm2.5:8b
+ollama pull qwen3.5:4b-q4_K_M
+python -B benchmark.py
+```
+
+The benchmark warms each model once, then sends the 33 prompts from the 24 evaluation cases directly to Ollama. It uses an 8,192-token context, a 512-token generation cap, and temperature 0. Thinking is enabled for LFM and disabled for Qwen. The benchmark records empty and truncated responses without applying the app's retry.
+
+Results are in [measurements.md](measurements.md#benchmark-november-30-2026).
