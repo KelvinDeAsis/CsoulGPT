@@ -358,13 +358,14 @@ function startChat() {
 
   async function restartReply(chat, turn, code) {
     if (chat.busy) return;
-    const {answer, language, truncated, stopped, suggest, note, sources} = turn;
+    const {answer, language, truncated, stopped, suggest, note, sources, withoutExcerpts} = turn;
     chat.language = turn.language = code;
     turn.answer = '';
     await requestReply(chat, turn);
     if (turn.answer) return;
     // Keep the original reply when the new one fails or is stopped before any text.
     Object.assign(turn, {answer, language, truncated, stopped, note, sources, notice: turn.error || 'Reply stopped.', error: ''});
+    if (withoutExcerpts) turn.withoutExcerpts = true;
     if (suggest) turn.suggest = suggest;
     if (active === chat) render();
   }
@@ -408,6 +409,7 @@ function startChat() {
     if (!turn.answer) {
       delete turn.note;
       delete turn.sources;
+      delete turn.withoutExcerpts;
     }
     render();
     scroll.scrollTop = scroll.scrollHeight;
@@ -419,8 +421,10 @@ function startChat() {
         {role: 'assistant', content: item.answer},
       ]);
     try {
+      // A reply that was retried without excerpts continues without them too.
+      const lookup = turn.lookup && !(turn.answer && turn.withoutExcerpts);
       const body = buildRequestBody({
-        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup: turn.lookup,
+        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup,
       });
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -462,6 +466,8 @@ function startChat() {
               if (turn.answer && turn.note) continue;
               turn.sources = event.sources;
               turn.note = typeof event.note === 'string' ? event.note : '';
+              // The model found the excerpts did not answer and was asked again without them.
+              if (event.without_excerpts === true) turn.withoutExcerpts = true;
             } else if (typeof event.text === 'string') {
               turn.stream += event.text;
             }

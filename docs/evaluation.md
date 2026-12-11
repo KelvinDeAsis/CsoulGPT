@@ -4,7 +4,7 @@ How to run the unit tests and every live evaluation. The dated results are in [m
 
 ## Run the unit tests
 
-From the repository root, run the 521 Python unit tests and 32 Node tests. All passed on December 11, 2026.
+From the repository root, run the 543 Python unit tests and 32 Node tests. All passed on December 11, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -100,6 +100,38 @@ python -B .\evaluate_chat.py --repeats 10 --no-repeat-retry
 `--repeats N` runs eight short live chats N times each in English mode at temperature 0.7 and an initial 2,048-token limit with the default retry path. It counts follow-up replies that repeat the previous reply. `--no-repeat-retry` disables only the repeat retry for comparison. `--repeats` cannot be combined with `--drift` or `--language`.
 
 On December 4, 2026, with `lfm2.5:8b` on Windows and an RTX 4060 Ti, each run compared 170 follow-ups. With the repeat retry disabled, 5 were exact repeats and 4 were near repeats. With it enabled, 1 was exact and 0 were near. The enabled run recorded 10 repeat retries, 1 reasoning-only retry, and 0 generation failures. Median time to first visible text rose from 1.13 s to 1.26 s, and the maximum rose from 3.55 s to 6.54 s. The remaining repeat was the same one-word cat name after a retry. Counts vary between runs.
+
+## Evaluate offline knowledge
+
+`evaluate_knowledge.py` measures lookup on the fixed questions in `knowledge_questions.json`. Each question has accepted answers, known wrong answers, and the Simple English Wikipedia article expected to hold the answer.
+
+| Split | Questions | Use |
+| --- | ---: | --- |
+| `dev` | 72 | Tuning only: 48 common facts and 24 recent or obscure facts |
+| `test` | 77 | Measured once per frozen setting: common, harder, recent, and obscure facts |
+| `fresh` | 52 | Written on December 11, 2026 before any tuning of that day and measured once |
+
+```powershell
+python -B evaluate_knowledge.py --retrieval-only --split dev --rerank-model all-minilm:22m
+python -B evaluate_knowledge.py --split test --repeats 2 --conditions baseline,lookup-rerank-noretry,lookup-rerank --think on --out replies.jsonl
+python -B evaluate_knowledge.py --grade-file replies.jsonl
+```
+
+`--retrieval-only` needs no chat model. It reports whether search finds each question's article and answer. With re-ranking on, it compares keyword search, a wider keyword search without embeddings, and re-ranked search. It also shows, for each similarity cut-off from 0.2 to 0.6, how many questions keep a passage and how many answers stay in the excerpt.
+
+A live run asks Ollama each question in a fresh chat, rotating the order of the conditions, and writes one JSON line per reply. The conditions are:
+
+| Condition | What the model gets |
+| --- | --- |
+| `baseline` | The question alone |
+| `retrieval`, `retrieval-open`, `oracle` | Research setups from PR #17: keyword passages with the strict or open rule, or the best passage of the expected article |
+| `lookup` | The app's keyword lookup, including the retry without excerpts |
+| `lookup-rerank` | The app's re-ranked lookup, including the retry without excerpts |
+| `lookup-rerank-noretry` | Re-ranked lookup as it was before December 11, 2026, with no retry |
+
+`--rerank-model`, `--pool`, `--fusion`, `--rrf-k`, and `--pool-kind` set the re-ranking. `--min-similarity` (`off` or a number) leaves out re-ranked passages less similar to the question than the cut-off. It is an experiment: the app keeps every passage. `--pack` defaults to the pack the app would use.
+
+The automatic grade matches answer words after case and accent folding. A reply that names an accepted answer is `correct`, or `contradictory` when it also names a known wrong answer. Without an answer, wordings such as “I don't know” or “the excerpts do not state” are `abstain` and anything else is `wrong`. Review the replies, add a `grade` field to override a line's `auto` grade, and recompute the tables with `--grade-file`. The summary lists counts per condition and category, questions that improved or worsened against `baseline`, keyword fallbacks, lookup replies that got no excerpt, and replies that were retried without excerpts.
 
 ## All 24 cases
 

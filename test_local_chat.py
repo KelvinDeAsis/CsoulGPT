@@ -1442,7 +1442,7 @@ class RepeatRetryTests(IsolatedEnvironmentTests):
         seen = []
         replies = iter(["First", None, "Done", "Last"])
 
-        def stream(args, messages, previous=None, translation=None):
+        def stream(args, messages, previous=None, translation=None, **_):
             seen.append(previous)
             text = next(replies)
             yield text or "Part"

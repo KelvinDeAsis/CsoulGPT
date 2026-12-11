@@ -10,14 +10,18 @@ A live run asks local Ollama each question without excerpts (baseline), with sea
 reply. The "lookup" condition builds each request as the app does for /lookup and the browser button
 (3 passages, the default word budget, so --k and --word-budget do not apply) and times the search too.
 "lookup-rerank" does the same with the keyword candidates re-ranked by an embedding model (see --rerank-model, --pool,
---fusion, --rrf-k, --pool-kind); with --retrieval-only and re-ranking on, the report compares keyword search, a wider
-keyword search (a control that uses no embeddings) and re-ranked search.
+--fusion, --rrf-k, --pool-kind). Both retry a reply that only says the excerpts do not answer once without them, as the
+app does; "lookup-rerank-noretry" is re-ranked lookup without that retry, as before December 11, 2026.
+--min-similarity leaves out re-ranked passages below a cut-off, an experiment the app does not use. With
+--retrieval-only and re-ranking on, the report compares keyword search, a wider keyword search (a control that uses no
+embeddings) and re-ranked search, and shows what each cut-off in the sweep would leave.
 --pack defaults to the pack the app would use. The automatic grades only match answer words, so review them: add a "grade" field to a line
 to override its "auto" grade, then recompute the summary with --grade-file.
 """
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -32,7 +36,8 @@ from types import SimpleNamespace
 from evaluate_chat import CASES, shorten
 from knowledge import (
     EXCERPT_RULE, NO_PACK, OPEN_EXCERPT_RULE, RERANK_METHOD, RERANK_METHODS, RERANK_POOL, RRF_K, Passage, PackError,
-    find_pack, fit_excerpts, open_pack, rerank_search, search, with_excerpts,
+    cosine, embedding_inputs, find_pack, fit_excerpts, open_pack, passage_pool, rerank_search, search, valid_vectors,
+    with_excerpts,
 )
 from local_chat import (
     DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, RERANK_ENV, ChatError, chat_messages, check_ollama, lookup_messages,
@@ -41,7 +46,10 @@ from local_chat import (
 
 
 QUESTIONS_PATH = Path(__file__).with_name("knowledge_questions.json")
-CONDITIONS = ("baseline", "retrieval", "retrieval-open", "oracle", "lookup", "lookup-rerank")
+CONDITIONS = ("baseline", "retrieval", "retrieval-open", "oracle", "lookup", "lookup-rerank", "lookup-rerank-noretry")
+RERANK_CONDITIONS = ("lookup-rerank", "lookup-rerank-noretry")
+# Conditions that, as the app does, retry a reply that only says the excerpts do not answer once without them.
+RETRY_CONDITIONS = ("lookup", "lookup-rerank")
 DEFAULT_CONDITIONS = ("baseline", "retrieval", "oracle")
 # Conditions that add excerpts after chat_messages(), with the rule each adds to the system prompt.
 RETRIEVAL_CONDITIONS = {"retrieval": EXCERPT_RULE, "retrieval-open": OPEN_EXCERPT_RULE, "oracle": EXCERPT_RULE}
@@ -49,6 +57,8 @@ KINDS = ("correct", "contradictory", "wrong", "abstain", "failed", "skipped")
 ANSWER_DEPTH = 3  # how many top passages are searched for an answer in the retrieval report
 DEPTHS = (3, 10, 20, 30, 50)  # "answer depth": the answer within the first N articles of a keyword search
 POOL_KINDS = ("articles", "passages")
+CUTOFF_SWEEP = (0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6)  # similarity cut-offs the retrieval report compares
+SPLITS = ("test", "dev", "fresh", "all")
 
 _PUNCTUATION = str.maketrans({
     **{mark: "-" for mark in "‐‑‒–—―−"},
@@ -59,6 +69,10 @@ _UNDECOMPOSED = str.maketrans({"ł": "l", "ø": "o", "đ": "d", "ħ": "h", "ı":
 _NUMBER = re.compile(r"\d[\d.,]*")
 _ABSTAIN = re.compile(
     r"\bi (?:do not|don't|dont) (?:know|have)\b"
+    r"|\b(?:excerpts?|passages?) (?:do|does|did)(?: not|n't) (?:\w+ ){0,3}?"
+    r"(?:say|state|specify|mention|provide|give|contain|include|answer|explain|tell|list|name|identify)\b"
+    r"|\bnone of the (?:\w+ )?(?:excerpts|passages) (?:\w+ ){0,2}?"
+    r"(?:say|state|specify|mention|provide|give|contain|include|answer|explain|tell|list|name|identify)"
     r"|\bi(?:'m| am) (?:not (?:entirely |completely |totally |100% )?(?:sure|certain)|unsure)\b"
     r"|\bnot certain\b"
     r"|\bi (?:can't|cannot|can not) confirm\b"
@@ -167,6 +181,21 @@ class _CachedEmbed:
         return vectors
 
 
+def _candidate_similarities(db, question, embed, pool, pool_kind, model):
+    """Return {passage: cosine similarity to the question} for the candidates re-ranking scores; {} if it cannot."""
+    candidates = passage_pool(db, question, pool) if pool_kind == "passages" else search(db, question, pool)
+    if not candidates:
+        return {}
+    try:
+        inputs = embedding_inputs(model or getattr(embed, "model", "") or "", question, candidates)
+        vectors = embed(inputs)
+    except Exception:
+        return {}
+    if not valid_vectors(vectors, len(inputs)):
+        return {}
+    return {passage: cosine(vectors[0], vector) for passage, vector in zip(candidates, vectors[1:])}
+
+
 def _retrieve_wide(db, item, question, limits, pool):
     start = perf_counter()
     wide = search(db, question, pool)
@@ -185,21 +214,33 @@ def _retrieve_reranked(db, item, question, limits, rerank):
     options = dict(
         pool=rerank.pool, method=rerank.method, rrf_k=rerank.rrf_k, pool_kind=rerank.pool_kind, model=rerank.model,
     )
+    cutoff = getattr(rerank, "min_similarity", None)
     embed = _CachedEmbed(rerank.embed)
     # The first call is the timed one and makes the only request; the other limits reuse its embeddings.
     start = perf_counter()
-    top, status = rerank_search(db, question, embed, ANSWER_DEPTH, **options)
+    top, status = rerank_search(db, question, embed, ANSWER_DEPTH, min_similarity=cutoff, **options)
     seconds = perf_counter() - start
     titles = {ANSWER_DEPTH: [passage.title for passage in top]}
     for limit in limits:
         if limit != ANSWER_DEPTH:
-            titles[limit] = [passage.title for passage in rerank_search(db, question, embed, limit, **options)[0]]
+            found = rerank_search(db, question, embed, limit, min_similarity=cutoff, **options)[0]
+            titles[limit] = [passage.title for passage in found]
+    # What each cut-off in the sweep would leave of the uncut top passages: (any passage left, answer in excerpt).
+    uncut = rerank_search(db, question, embed, ANSWER_DEPTH, **options)[0]
+    scores = _candidate_similarities(db, question, embed, rerank.pool, rerank.pool_kind, rerank.model)
+    sweep = {}
+    if not status.startswith("fallback"):
+        for value in getattr(rerank, "cutoffs", ()):
+            kept = [passage for passage in uncut if scores.get(passage, float("-inf")) >= value]
+            sweep[value] = (bool(kept), _in_excerpt(kept, item))
     return {
         "id": item["id"], "category": item["category"],
         "titles": titles[max(limits)] if max(limits) in titles else titles[ANSWER_DEPTH],
         "recall": {limit: item["article"] in titles.get(limit, titles[ANSWER_DEPTH]) for limit in limits},
         "answer_found": _found(top, item), "answer_in_excerpt": _in_excerpt(top, item), "seconds": seconds,
-        "status": status,
+        "status": status, "empty": not top, "sweep": sweep,
+        "similarity": [round(scores[passage], 4) for passage in uncut if passage in scores],
+        "answer_flags": [_found([passage], item) for passage in uncut],
     }
 
 
@@ -276,15 +317,33 @@ def _mode_line(mode, rows, limits):
         f"ms median {median(times):.1f}, max {max(times):.1f}"
     )
     if mode == "re-ranked":
-        line += f"; fallbacks {sum(row['status'].startswith('fallback') for row in rows)}/{len(rows)}"
+        line += (
+            f"; no passage left {sum(row.get('empty', False) for row in rows)}/{len(rows)}"
+            f"; fallbacks {sum(row['status'].startswith('fallback') for row in rows)}/{len(rows)}"
+        )
     return line
+
+
+def _sweep_lines(rows):
+    """Return one line per swept cut-off: questions that keep a passage and answers still in the excerpt."""
+    values = sorted({value for row in rows for value in row.get("sweep", {})})
+    lines = []
+    for value in values:
+        swept = [row["sweep"][value] for row in rows if value in row.get("sweep", {})]
+        lines.append(
+            f"    cut-off {value:g}: a passage left {sum(kept for kept, _ in swept)}/{len(swept)}, "
+            f"answer in excerpt {sum(answer for _, answer in swept)}/{len(swept)}"
+        )
+    return lines
 
 
 def _rerank_lines(rerank, limits):
     settings = rerank["settings"]
     fusion = settings.method + (f" (k {settings.rrf_k:g})" if settings.method == "rrf" else "")
+    cutoff = getattr(settings, "min_similarity", None)
     lines = [
-        f"Re-ranking {settings.model}: pool {settings.pool} {settings.pool_kind}, fusion {fusion}; "
+        f"Re-ranking {settings.model}: pool {settings.pool} {settings.pool_kind}, fusion {fusion}, "
+        f"similarity cut-off {'none' if cutoff is None else f'{cutoff:g}'}; "
         '"excerpt" is the block the model gets (250-word budget); "wide keyword" is search(pool)[:n], no embeddings'
     ]
     for label, group in rerank["groups"].items():
@@ -292,6 +351,10 @@ def _rerank_lines(rerank, limits):
             continue
         lines.append(f"{label}, side by side:")
         lines.extend(_mode_line(mode, group[mode], limits) for mode in ("keyword", "wide keyword", "re-ranked"))
+        sweep = _sweep_lines(group["re-ranked"])
+        if sweep:
+            lines.append("  similarity cut-offs, applied to the uncut re-ranked top passages:")
+            lines.extend(sweep)
         depths = group["depth"]
         lines.append(
             "  answer depth: "
@@ -374,17 +437,24 @@ def _answer(args, stream, db, item, condition):
     start = None
     passages = []
     status = None
+    embed = None
     if condition == "lookup":
         start = perf_counter()  # the app searches while the user waits
         messages, passages = lookup_messages(
             [], question, args.max_tokens, search(db, question, 3), model=args.model, language="en",
         )
-    elif condition == "lookup-rerank":
+    elif condition in RERANK_CONDITIONS:
+        embed = getattr(args, "embed", None)
+        embed = _CachedEmbed(embed) if embed is not None else None  # so the similarity record costs no request
+        cutoff = getattr(args, "min_similarity", None)
+        options = dict(
+            pool=getattr(args, "pool", RERANK_POOL), pool_kind=getattr(args, "pool_kind", "articles"),
+            model=getattr(args, "rerank_model", None),
+        )
         start = perf_counter()  # search and the embedding request both happen while the user waits
         found, status = rerank_search(
-            db, question, getattr(args, "embed", None), 3, pool=getattr(args, "pool", RERANK_POOL),
-            method=getattr(args, "method", RERANK_METHOD), rrf_k=getattr(args, "rrf_k", RRF_K),
-            pool_kind=getattr(args, "pool_kind", "articles"), model=getattr(args, "rerank_model", None),
+            db, question, embed, 3, method=getattr(args, "method", RERANK_METHOD), rrf_k=getattr(args, "rrf_k", RRF_K),
+            min_similarity=cutoff, **options,
         )
         messages, passages = lookup_messages([], question, args.max_tokens, found, model=args.model, language="en")
     else:
@@ -400,10 +470,18 @@ def _answer(args, stream, db, item, condition):
         messages = with_excerpts(messages, passages, args.word_budget, RETRIEVAL_CONDITIONS[condition])
     chunks = []
     error = None
+    retries = []
+    retry = {}
+    if condition in RETRY_CONDITIONS and passages:
+        # As in the app: a reply that only says the excerpts do not answer is retried once without them.
+        retry = {
+            "without_excerpts": chat_messages([], question, args.max_tokens, model=args.model, language="en"),
+            "on_retry": retries.append,
+        }
     if start is None:
         start = perf_counter()
     try:
-        chunks.extend(stream(args, messages))
+        chunks.extend(stream(args, messages, **retry))
         if not "".join(chunks).strip():
             raise ChatError(EMPTY_REPLY)
     except ChatError as failure:
@@ -416,8 +494,14 @@ def _answer(args, stream, db, item, condition):
         "titles": [passage.title for passage in passages],
         "seconds": round(seconds, 3),
     }
+    if retries:
+        row["retry"] = retries[0]
     if status is not None:
         row["rerank"] = status
+        if embed is not None and not status.startswith("fallback"):
+            scores = _candidate_similarities(db, question, embed, **options)
+            row["similarity"] = [round(scores[passage], 4) for passage in passages if passage in scores]
+            row["top_similarity"] = round(max(scores.values()), 4) if scores else None
     if error:
         row["error"] = error
     return row
@@ -493,7 +577,7 @@ def summarize(rows):
 
 def summary_lines(rows):
     summary = summarize(rows)
-    row = "{:<20}{:<16}{:<10}" + "{:>15}" * len(KINDS) + "{:>7}"
+    row = "{:<20}{:<19}{:<10}" + "{:>15}" * len(KINDS) + "{:>7}"
     lines = ["", row.format("Model", "Condition", "Category", *(kind.title() for kind in KINDS), "Total")]
     order = {condition: index for index, condition in enumerate(CONDITIONS)}
     for key in sorted(summary["counts"], key=lambda key: (key[0], order.get(key[1], len(order)), key[2])):
@@ -515,7 +599,21 @@ def summary_lines(rows):
             reranked[row["model"]] += 1
             fallbacks[row["model"]] += row["rerank"].startswith("fallback")
     for model in reranked:
-        lines.append(f"{model}, lookup-rerank keyword fallbacks: {fallbacks[model]} of {reranked[model]} replies")
+        lines.append(f"{model}, re-ranked lookup keyword fallbacks: {fallbacks[model]} of {reranked[model]} replies")
+    bare = Counter()
+    looked = Counter()
+    retried = Counter()
+    for row in rows:
+        if row["condition"].startswith("lookup") and row_kind(row) != "skipped":
+            key = row["model"], row["condition"]
+            looked[key] += 1
+            bare[key] += not row.get("titles")
+            retried[key] += row.get("retry") == "excerpts_lacking"
+    for key in sorted(looked, key=lambda key: (key[0], order.get(key[1], len(order)))):
+        lines.append(
+            f"{key[0]}, {key[1]}: {bare[key]} of {looked[key]} replies got no excerpt (no match, or every passage "
+            f"below the cut-off); {retried[key]} were retried without excerpts after saying they do not answer"
+        )
     for model, condition in sorted(summary["scores"], key=lambda key: (key[0], order.get(key[1], len(order)))):
         total, count = summary["scores"][model, condition]
         lines.append(f"{model}, {condition} summed score: {round(total, 2):g} of {count}")
@@ -529,6 +627,19 @@ def summary_lines(rows):
 
 
 # Command line.
+
+def _cutoff_value(text):
+    """argparse type for --min-similarity: 'off' (None) or a finite number."""
+    if text == "off":
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"use 'off' or a number, not {text!r}")
+    return value
+
 
 def load_questions(path, split="all"):
     items = json.loads(Path(path).read_text(encoding="utf-8"))["questions"]
@@ -545,7 +656,7 @@ def main(argv=None):
     parser.add_argument(
         "--pack", help="Knowledge pack to search (default: CSOULGPT_PACK, else the newest one in the packs folder).",
     )
-    parser.add_argument("--split", choices=("test", "dev", "all"), default="test")
+    parser.add_argument("--split", choices=SPLITS, default="test")
     parser.add_argument("--retrieval-only", action="store_true", help="Measure search only; no model is used.")
     parser.add_argument("--repeats", type=int, default=3, metavar="N")
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -572,6 +683,11 @@ def main(argv=None):
     parser.add_argument(
         "--pool-kind", choices=POOL_KINDS, default="articles",
         help="Candidates are the top --pool articles (one passage each) or the top --pool passages (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--min-similarity", type=_cutoff_value, default=None, metavar="CUTOFF",
+        help="Leave out re-ranked passages less similar to the question than this, in the re-ranked conditions and "
+        "the retrieval report: 'off' or a number. An experiment: the app keeps every passage (default: off).",
     )
     options = parser.parse_args(argv)
     conditions = tuple(name.strip() for name in options.conditions.split(",") if name.strip())
@@ -608,7 +724,7 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, PackError) as error:
         parser.exit(1, f"{error}\n")
     rerank = None
-    needs_rerank = options.retrieval_only or "lookup-rerank" in conditions
+    needs_rerank = options.retrieval_only or any(name in RERANK_CONDITIONS for name in conditions)
     if needs_rerank:
         model = rerank_model(options.rerank_model)
         embed, status = rerank_setup(model)
@@ -619,11 +735,11 @@ def main(argv=None):
             parser.exit(1, f"{status}\n")
         if model is None and not options.retrieval_only:
             db.close()
-            parser.exit(1, "The lookup-rerank condition needs a re-ranking model, but re-ranking is off.\n")
+            parser.exit(1, "The re-ranked lookup conditions need a re-ranking model, but re-ranking is off.\n")
         if embed is not None:
             rerank = SimpleNamespace(
                 embed=embed, model=model, pool=options.pool, method=options.fusion, rrf_k=options.rrf_k,
-                pool_kind=options.pool_kind,
+                pool_kind=options.pool_kind, min_similarity=options.min_similarity, cutoffs=CUTOFF_SWEEP,
             )
     with closing(db):
         if options.retrieval_only:
@@ -640,6 +756,7 @@ def main(argv=None):
         if rerank is not None:
             args.embed, args.rerank_model, args.pool = rerank.embed, rerank.model, rerank.pool
             args.method, args.rrf_k, args.pool_kind = rerank.method, rerank.rrf_k, rerank.pool_kind
+            args.min_similarity = rerank.min_similarity
         try:
             supported = check_ollama(args.model)
             args.think = {"on": True, "off": False}.get(options.think, supported)
@@ -652,7 +769,11 @@ def main(argv=None):
             f"Conditions: {', '.join(conditions)}"
         )
         if rerank is not None:
-            print(f"Re-ranking: {rerank.model}, pool {rerank.pool} {rerank.pool_kind}, fusion {rerank.method}")
+            cutoff = rerank.min_similarity
+            print(
+                f"Re-ranking: {rerank.model}, pool {rerank.pool} {rerank.pool_kind}, fusion {rerank.method}, "
+                f"similarity cut-off {'none' if cutoff is None else f'{cutoff:g}'}"
+            )
         rows = run_answers(args, stream_reply, db, items, options.repeats, conditions, out_path=options.out)
     for line in summary_lines(rows):
         print(line)

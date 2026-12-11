@@ -17,6 +17,7 @@ Dated results from unit-test runs, live model runs, and benchmarks, oldest first
 - [Offline knowledge research (PR #17, December 8, 2026)](#offline-knowledge-research-pr-17-december-8-2026)
 - [Offline knowledge search (PR #18, December 8, 2026)](#offline-knowledge-search-pr-18-december-8-2026)
 - [Lookup re-ranking (December 10, 2026)](#lookup-re-ranking-december-10-2026)
+- [Skipping bad excerpts (December 11, 2026)](#skipping-bad-excerpts-december-11-2026)
 - [Benchmark (November 30, 2026)](#benchmark-november-30-2026)
 
 ## Recorded LFM result
@@ -445,6 +446,59 @@ python -B evaluate_knowledge.py --split test --repeats 2 --conditions baseline,l
 With re-ranking on, `--retrieval-only` compares keyword search, a wider keyword control without embeddings, and re-ranking. It reports answer hits in the top three and inside the 250-word excerpt, expected articles at ranks 1, 3, and 5, median and maximum times, fallbacks, and how deep keyword search first finds each answer. The evaluator also accepts `--pool`, `--fusion similarity|rrf`, `--rrf-k`, and `--pool-kind articles|passages`. The live summary counts keyword fallbacks for `lookup-rerank`.
 
 For normal chat, 175 checked `chat_messages()` and `lookup_messages()` outputs across the 24 evaluation cases and repeat chats in English, Spanish, and Chinese were byte-identical to `main`. All 521 Python unit tests and 32 Node tests passed.
+
+## Skipping bad excerpts (December 11, 2026)
+
+Lookup lowered the facts the model already knows from 217 to 186 of 220 replies after re-ranking (December 10). Two fixes were tested on the dev questions only, with a decision rule written before the cut-off results: a similarity cut-off ships only if it adds at least 2 correct known-fact replies to the retry alone and loses no recent or obscure one.
+
+- **Similarity cut-off.** Leave out re-ranked passages whose cosine similarity to the question is below a threshold, so a weak match cannot mislead the model.
+- **Retry without excerpts.** When a short lookup reply only says the excerpts do not answer, or that the model does not know, ask once more without them.
+
+Every earlier dev question was a common fact, where lookup can only hurt, so 24 dev questions about 2025–2026 events and obscure facts were added. A fresh split of 52 questions (13 common, 11 harder, 19 recent, and 9 obscure, worded the way a user might ask) was written at the same time and was not used until the settings were frozen. Every answer was checked against the article text in the dump.
+
+**Similarity does not separate good passages from bad ones.** In the dev retrieval report, passages that held the answer scored as low as 0.42 (diamond), and passages without it as high as 0.70 (Vientiane). Without a cut-off, 69 of 72 excerpts held the answer. A cut-off of 0.4 changed nothing. At 0.45 every question kept a passage but one answer dropped out, at 0.5 70 questions kept a passage and 68 the answer, and at 0.55 67 and 66.
+
+**Live dev runs.** All runs used Windows 11, an RTX 4060 Ti, Ollama 0.40.19, `lfm2.5:8b` with thinking on, temperature 0.7, `all-minilm:22m`, and 2 replies per question.
+
+| Setup (dev, 72 questions) | Known facts (96 replies) | Recent and obscure (48) |
+| --- | ---: | ---: |
+| No lookup (batch 1) | 96 | 8 |
+| Re-ranked lookup as before (batch 1) | 84 | 47 |
+| Re-ranked lookup as before (batch 2) | 80 | 48 |
+| Retry without excerpts (batch 2) | **91** | **48** |
+| Retry and cut-off 0.50 | 92 | 48 |
+| Retry and cut-off 0.55 | 90 | 47 |
+
+In batch 2, the retry gained 11 known-fact replies over the same lookup without it, with a paired bootstrap 95% interval of +5 to +18 over questions. It fired 7 times out of 144 replies, and all 7 retried replies were correct. They took a median 4.29 s against 1.52 s for all re-ranked replies, so the overall median barely moved (1.48 s before). The 0.50 cut-off added 1 reply and the 0.55 cut-off lost 1 known and 1 recent reply, so neither passed the rule. The app keeps every passage, and `--min-similarity` remains an evaluation option.
+
+The remaining dev misses were confident answers from on-topic passages, which neither fix can catch: the peregrine falcon as the fastest land animal, WASP-12b as the hottest planet in the solar system, Antonio Meucci for the telephone, and “electronic money” for Japan's currency.
+
+**Frozen settings, measured once.** The retry on, no cut-off, `all-minilm:22m` re-ranking, and the same app path as above. The 77 test questions and the 52 fresh questions each ran 2 times per setup in two batches, with rotated setup order and a fresh chat per reply. Every reply the automatic grade did not mark correct, and every correct one that read like an abstention, was graded blind with the setup hidden (271 of 1,548). One reply, “The Green Party won” for the Gorton and Denton by-election, was counted correct, since the winner was the Green Party candidate. “Córdoba” for the January 2026 train crash and “New Glenn” for the rocket company were counted wrong.
+
+| Split and facts | No lookup | Re-ranked lookup, no retry | Re-ranked lookup with the retry |
+| --- | ---: | ---: | ---: |
+| Test, facts the model knows (220) | 217 | 191 | **218** |
+| Test, recent and obscure (88) | 4 | 78 | 78 |
+| Test, all (308) | 221 | 269 | **296** |
+| Fresh, facts the model knows (96) | 96 | 89 | **95** |
+| Fresh, recent and obscure (112) | 21 | 96 | 98 |
+| Fresh, all (208) | 117 | 185 | **193** |
+
+Per batch, the test went from 131 to 150 and from 138 to 146 of 154, and the fresh split from 93 to 97 and from 92 to 96 of 104. The pooled gain was 35 correct replies, with a paired bootstrap 95% interval over questions of +18 to +54 (test +27, interval +12 to +44; fresh +8, interval +1 to +16). Facts the model knows went from 280 to 313 of 316 with lookup, the same as the 313 without it. Recent and obscure facts went from 174 to 176 of 200.
+
+The retry fired in 54 of 516 replies. 36 retried replies were correct. 17 still said the model did not know, all recent or obscure facts whose excerpts lacked the answer. One obscure question turned an abstention into a wrong answer (Glafcos Clerides for the first president of Northern Cyprus). Retried replies took a median 3.71 s. The median for all replies with the retry was 1.45 s, against 1.52 s without it, and the maximum was 8.7 s.
+
+Three misses remain among facts the model knows. Two use wordings the check does not read: “Based on the provided excerpts, I cannot determine which lake is the largest in Africa.” and “None of the listed rivers flow through Baghdad.” They were found in this measurement, so the check was not widened to match them. The third was a confident wrong answer (Great Slave Lake as the deepest lake).
+
+The fresh split also checked the December 10 re-ranking on questions nobody had looked at. The answer was in the top three for 41 of 52 with keyword search and 47 of 52 after re-ranking.
+
+```powershell
+python -B evaluate_knowledge.py --retrieval-only --split dev --rerank-model all-minilm:22m
+python -B evaluate_knowledge.py --split dev --repeats 2 --conditions lookup-rerank --think on --min-similarity 0.5 --out dev.jsonl
+python -B evaluate_knowledge.py --split fresh --repeats 2 --conditions baseline,lookup-rerank-noretry,lookup-rerank --think on --out fresh.jsonl
+```
+
+Normal chats are unchanged: the retry runs only for a new lookup reply with excerpts, and `chat_messages()` and `lookup_messages()` were not changed. All 543 Python unit tests and 32 Node tests passed.
 
 ## Benchmark (November 30, 2026)
 

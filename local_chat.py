@@ -52,6 +52,11 @@ REPEAT = "repeat"
 ALREADY_TRANSLATED = "already_translated"
 # How much of a translation reply is held back to look for that claim.
 CLAIM_CHECK_LENGTH = 300
+# A short looked-up reply that only says the excerpts do not answer, or that it does not know. It is retried once
+# without the excerpts, so the model can answer from its own knowledge.
+EXCERPTS_LACKING = "excerpts_lacking"
+# Looked-up replies longer than this are not checked, which bounds how long text is held back.
+LOOKUP_CHECK_LENGTH = 300
 REPEAT_RATIO = 0.90
 # Replies after a longer previous reply are not checked, which bounds how long text is held back.
 REPEAT_CHECK_LIMIT = 600
@@ -1332,13 +1337,67 @@ def _unless_claims_target(attempt, target):
     return outcome
 
 
+# The first sentence of a looked-up reply that only says the excerpts lack the answer, or that the model does not know,
+# in English, Spanish or Chinese.
+_LACKING = re.compile(
+    r"\b(?:excerpts?|passages?|texts?|articles?|sources?|information)(?: (?:provided|given|above|here|shown))? "
+    r"(?:do|does|did)(?: not|n't)\b"
+    r"|\bnone of the (?:\w+ )?(?:excerpts|passages|texts|articles|sources)\b"
+    r"|\b(?:is|are|was|were) not (?:mentioned|specified|stated|provided|included|given|listed)\b"
+    r"|\bno (?:information|mention|details?)\b"
+    r"|\bi (?:do not|don't|dont) (?:know|have)\b|\bi(?:'m| am) not (?:sure|certain)\b"
+    r"|\b(?:los|las|el|la) (?:fragmentos?|extractos?|textos?|pasajes?)\b[^.!?]{0,40}\bno\b"
+    r"|\bno (?:tengo|hay|se (?:menciona|indica|especifica|dice))\b|\bno (?:lo )?s[eé]\b"
+    r"|没有(?:提到|提及|提供|说明|相关|关于)|未(?:提及|提到|说明)|不知道|不清楚|无法确定",
+    re.IGNORECASE,
+)
+# A reply that goes on with "but" or "however" answers anyway, so it is kept.
+_CONTRAST = re.compile(r"\b(?:but|however|although|though|still|pero|sin embargo|aunque)\b|但|不过|然而", re.IGNORECASE)
+_FIRST_SENTENCE = re.compile(r"(?<=[.!?。！？])\s|\n")
+
+
+def lacks_answer(reply):
+    """Report whether a looked-up reply only says the excerpts do not answer, or that the model does not know.
+
+    The first sentence must say so and nothing may follow a "but" or "however", so a reply that answers
+    after noting what the excerpts leave out is kept.
+    """
+    text = reply.strip().replace("’", "'")
+    first = _FIRST_SENTENCE.split(text, maxsplit=1)[0]
+    return bool(text) and bool(_LACKING.search(first)) and not _CONTRAST.search(text)
+
+
+def _unless_lacking(attempt):
+    """Hold back a looked-up reply until it is longer than LOOKUP_CHECK_LENGTH or ends, and return
+    EXCERPTS_LACKING, without yielding anything, when a reply that ended in that room lacks an answer."""
+    held = []
+    with closing(attempt):
+        while True:
+            try:
+                held.append(next(attempt))
+            except StopIteration as finished:
+                outcome = finished.value
+                break
+            except ChatError:
+                yield from held
+                raise
+            if len("".join(held)) > LOOKUP_CHECK_LENGTH:
+                yield from held
+                return (yield from attempt)
+    if outcome is None and held and lacks_answer("".join(held)):
+        return EXCERPTS_LACKING
+    yield from held
+    return outcome
+
+
 def translation_rule(translation):
     """Return the system rule added when a translation reply claimed its text was already translated."""
     target = language_name(translation.target)
     return f" The text to translate is in {language_name(translation.source)}, not {target}. Translate all of it into {target}."
 
 
-def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None, translation=None):
+def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None, translation=None,
+                 without_excerpts=None):
     """Stream the answer, retrying at most once when an attempt has no visible text or repeats.
 
     cancelled, when given, is asked before each request, while waiting for Ollama's
@@ -1346,16 +1405,26 @@ def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None
     raises ReplyCancelled. previous is the assistant reply a normal follow-up comes
     after; with it, a repeat of that reply is held back and retried. translation is the
     Translation the prompt asks for; when its text is in another language than the target, a
-    reply claiming the text is already in the target is held back and retried. on_retry is
-    called with the reason when a retry starts.
+    reply claiming the text is already in the target is held back and retried. without_excerpts
+    are the same request's messages without looked-up excerpts; with them, a short reply that
+    only says the excerpts do not answer is held back and retried once with those messages. on_retry
+    is called with the reason when a retry starts.
     """
     attempt = _stream_attempt(args, messages, args.max_tokens, cancelled)
     if previous is not None and len(normalize(previous)) <= REPEAT_CHECK_LIMIT:
         attempt = _unless_repeat(attempt, previous)
     if translation is not None and translation.source is not None:
         attempt = _unless_claims_target(attempt, translation.target)
+    if without_excerpts is not None:
+        attempt = _unless_lacking(attempt)
     outcome = yield from attempt
     if outcome is None:
+        return
+    if outcome == EXCERPTS_LACKING:
+        if on_retry is not None:
+            on_retry(outcome)
+        if (yield from _stream_attempt(args, without_excerpts, args.max_tokens, cancelled)) == CAP_NO_TEXT:
+            raise ReplyTruncated(NO_TEXT_LIMIT)
         return
     system, *conversation = messages
     if outcome == REPEAT:
@@ -1589,6 +1658,7 @@ def chat(args):
 
         chunks = []
         note = None  # names the articles behind a lookup reply
+        without_excerpts = None  # the request without its excerpts, for a reply that finds they do not answer
         # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
         previous = history[-1]["content"] if history and partial is None and not looking else None
         try:
@@ -1608,8 +1678,22 @@ def chat(args):
                 note = knowledge.sources_note(used if looking else passages)
                 if looking:
                     passages = used  # what /continue sends again
+                    if used:
+                        without_excerpts = chat_messages(
+                            history, prompt, args.max_tokens, model=args.model, language=turn_language,
+                        )
             translation = translation_task(history, prompt) if partial is None and passages is None else None
-            for chunk in stream_reply(args, messages, previous=previous, translation=translation):
+
+            def on_retry(outcome):
+                nonlocal note, passages
+                if outcome == EXCERPTS_LACKING:  # the retry answers without excerpts, so /continue sends none
+                    note, passages = knowledge.sources_note([]), []
+
+            replies = stream_reply(
+                args, messages, previous=previous, on_retry=on_retry, translation=translation,
+                without_excerpts=without_excerpts,
+            )
+            for chunk in replies:
                 if not chunks and not one_shot:
                     print("Bot> ", end="")
                 print(chunk, end="", flush=True)

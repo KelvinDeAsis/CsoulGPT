@@ -17,13 +17,15 @@ from knowledge import (
     lookup, sources_note,
 )
 from local_chat import (
-    DEFAULT_RERANK_MODEL, EMBED_TIMEOUT, RERANK_ENV, ollama_embed, rerank_model, rerank_setup,
-    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_MODEL, LANGUAGE_REMINDER, LOOKUP_USAGE, MESSAGE_TOO_LONG,
+    DEFAULT_RERANK_MODEL, EMBED_TIMEOUT, EXCERPTS_LACKING, LOOKUP_CHECK_LENGTH, REASONING_ONLY, RERANK_ENV, lacks_answer,
+    ollama_embed, rerank_model, rerank_setup, stream_reply,
+    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGE_REMINDER, LOOKUP_USAGE,
+    MESSAGE_TOO_LONG,
     ChatError, ReplyTruncated, chat, chat_messages, conversation, language_reminder, lookup_messages, message_cost,
     system_prompt,
 )
 from test_knowledge import Embedder, TempDirectory, page, write_dump
-from test_local_chat import patched_connections, reply
+from test_local_chat import auto_arguments, chat_stream, ollama_replies, patched_connections, reasoning_only, reply, sent_body
 
 
 PAGES = (
@@ -337,6 +339,44 @@ class TerminalLookupTests(PackTestCase):
             self.run_chat([f"/lookup {QUESTION}", "/continue", "/exit"], [None, "end."])
         search.assert_called_once_with(self.pack, QUESTION, embed=None)
 
+    def run_retrying(self, inputs, replies, args=None):
+        """Like run_chat, but the first lookup reply finds the excerpts do not answer and is retried."""
+        sent, seen = [], []
+        replies = iter(replies)
+
+        def stream(options, messages, **keywords):
+            sent.append(messages)
+            seen.append(keywords.get("without_excerpts"))
+            if keywords.get("without_excerpts") is not None:
+                keywords["on_retry"](EXCERPTS_LACKING)
+            text = next(replies, "Reply")
+            yield text or "Part"
+            if text is None:
+                raise ReplyTruncated()
+
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=stream), \
+                redirect_stdout(output), redirect_stderr(io.StringIO()):
+            self.assertEqual(chat(args or self.arguments()), 0)
+        return sent, seen, output.getvalue()
+
+    def test_a_reply_that_finds_no_answer_in_the_excerpts_names_no_article(self):
+        sent, seen, output = self.run_retrying([f"/lookup {QUESTION}", "Thanks", "/exit"], ["Canberra."])
+        self.assertEqual(seen, [plain([], QUESTION), None])  # a normal turn is never retried this way
+        self.assertIn(f"Bot> Canberra.\n{NO_SOURCES_NOTE}\n", output)
+        self.assertNotIn("Articles consulted", output)
+
+    def test_continuing_a_retried_reply_sends_no_excerpts(self):
+        sent, seen, output = self.run_retrying([f"/lookup {QUESTION}", "/continue", "/exit"], [None, "end."])
+        self.assertEqual(seen, [plain([], QUESTION), None])  # a continuation is not checked
+        self.assertEqual(sent[1], plain([], QUESTION, partial="Part"))
+        self.assertEqual(output.count(NO_SOURCES_NOTE), 2)
+
+    def test_one_shot_lookup_can_retry_without_excerpts(self):
+        sent, seen, output = self.run_retrying([], ["Canberra."], args=self.arguments(QUESTION, lookup=True))
+        self.assertEqual(seen, [plain([], QUESTION)])
+        self.assertIn(NO_SOURCES_NOTE, output)
+
     def test_reset_forgets_the_cut_off_lookup(self):
         sent, output, _ = self.run_chat([f"/lookup {QUESTION}", "/reset", "/continue", "Hi", "/exit"], [None])
         self.assertIn("There is no cut-off reply to continue.", output)
@@ -556,6 +596,122 @@ class BrowserLookupTests(PackTestCase):
         headers, body = self.get(host="example.com")
         self.assertIn("403", headers.splitlines()[0])
         self.assertNotIn(b"available", body)
+
+    def post_retrying(self, payload, retry=True, **changes):
+        """Post a request whose fake reply first finds the excerpts do not answer; return events and keywords."""
+        seen = []
+
+        def stream(options, messages, **keywords):
+            seen.append(keywords)
+            if retry and keywords.get("without_excerpts") is not None:
+                keywords["on_retry"](EXCERPTS_LACKING)
+            yield "Canberra."
+
+        body = json.dumps({"prompt": QUESTION, "history": [], **payload}).encode()
+        request = (
+            "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: http://127.0.0.1:8000\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        ).encode() + body
+        with patch("browser_chat.stream_reply", side_effect=stream):
+            _, events = self.handle(request, self.arguments(**changes))
+        return [json.loads(line) for line in events.splitlines()], seen
+
+    def test_a_reply_that_finds_no_answer_in_the_excerpts_changes_the_note(self):
+        events, seen = self.post_retrying({"lookup": True, "history": exchanges(1)})
+        self.assertEqual(seen[0]["without_excerpts"], plain(exchanges(1), QUESTION))
+        self.assertEqual(events, [
+            self.sources_event(self.found()), {"sources": [], "note": NO_SOURCES_NOTE, "without_excerpts": True},
+            {"text": "Canberra."},
+            {"done": True},
+        ])
+
+    def test_only_a_new_lookup_with_excerpts_can_retry_without_them(self):
+        for payload in (
+            {"lookup": True, "partial": "The capital", "history": exchanges(1)},  # a continuation is not checked
+            {"lookup": True, "prompt": "zzzqqq?"},  # no excerpt: nothing to drop
+            {"lookup": False},
+            {},
+        ):
+            with self.subTest(payload=payload):
+                events, seen = self.post_retrying(payload)
+                self.assertIsNone(seen[0]["without_excerpts"])
+                self.assertFalse(any(event.get("without_excerpts") for event in events))
+
+    def test_a_kept_reply_keeps_its_note(self):
+        events, _ = self.post_retrying({"lookup": True}, retry=False)
+        self.assertEqual(events, [self.sources_event(self.found()), {"text": "Canberra."}, {"done": True}])
+
+
+class LacksAnswerTests(unittest.TestCase):
+    def test_replies_that_only_say_the_excerpts_do_not_answer(self):
+        for reply in (
+            "The excerpt does not provide information about which river is the longest in South America.",
+            "The provided excerpts do not state who discovered the planet Uranus.",
+            "The excerpts don’t mention the capital of Palau.",
+            "That is not mentioned in the excerpts.",
+            "There is no information about a 2026 Mindanao earthquake in the excerpts.",
+            "None of the provided excerpts mention a river that flows through Cairo.",
+            "I don't know from the provided information which planet is the hottest.",
+            "I don't know.", "I’m not sure who that is.", "I do not have that information.",
+            "Los fragmentos no mencionan la capital de Palaos.", "No tengo información sobre eso.", "No lo sé.",
+            "摘录中没有提到帕劳的首都。", "我不知道。",
+        ):
+            with self.subTest(reply=reply):
+                self.assertTrue(lacks_answer(reply))
+
+    def test_replies_that_answer_are_kept(self):
+        for reply in (
+            "Canberra.", "The capital of Australia is Canberra.",
+            "The excerpts do not say, but the capital is Canberra.",
+            "The excerpts don't mention it. However, I believe it is Canberra.",
+            "Canberra is the capital. The excerpts do not mention its population.",  # the first sentence answers
+            "Los fragmentos no lo dicen, pero es Canberra.", "摘录中没有提到，但首都是堪培拉。",
+            "", "   ",
+        ):
+            with self.subTest(reply=reply):
+                self.assertFalse(lacks_answer(reply))
+
+
+class LackingRetryTests(unittest.TestCase):
+    QUESTION_MESSAGES = chat_messages([], QUESTION, DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
+
+    def collect(self, bodies, without_excerpts=QUESTION_MESSAGES):
+        looked = lookup_messages([], QUESTION, DEFAULT_MAX_TOKENS, [passage("Australia")], model=DEFAULT_MODEL)[0]
+        chunks, reasons = [], []
+        with ollama_replies(*bodies) as (http, connections):
+            for chunk in stream_reply(auto_arguments(), looked, on_retry=reasons.append, without_excerpts=without_excerpts):
+                chunks.append(chunk)
+            sent = [sent_body(connection) for connection in connections[:http.call_count]]
+        return "".join(chunks), reasons, sent, looked
+
+    def test_a_short_reply_without_an_answer_is_retried_without_the_excerpts(self):
+        text, reasons, sent, looked = self.collect([
+            chat_stream("The excerpts do not ", "mention the capital."), chat_stream("Canberra."),
+        ])
+        self.assertEqual((text, reasons), ("Canberra.", [EXCERPTS_LACKING]))
+        self.assertEqual(sent[0]["messages"], looked)
+        self.assertEqual(sent[1]["messages"], self.QUESTION_MESSAGES)  # no excerpt and no extra rule
+
+    def test_the_retry_is_not_checked_again(self):
+        text, reasons, sent, _ = self.collect([chat_stream("I don't know."), chat_stream("I don't know.")])
+        self.assertEqual((text, reasons, len(sent)), ("I don't know.", [EXCERPTS_LACKING], 2))
+
+    def test_answers_and_long_replies_pass_through(self):
+        long = "The excerpts do not mention it. " + "Here is a long explanation. " * 12
+        self.assertGreater(len(long), LOOKUP_CHECK_LENGTH)
+        for chunks in (["Canberra."], ["The excerpts do not say, ", "but it is Canberra."], [long[:100], long[100:]]):
+            with self.subTest(first=chunks[0][:30]):
+                text, reasons, sent, _ = self.collect([chat_stream(*chunks)])
+                self.assertEqual((text, reasons, len(sent)), ("".join(chunks), [], 1))
+
+    def test_without_the_option_nothing_is_checked(self):
+        text, reasons, sent, _ = self.collect([chat_stream("I don't know.")], without_excerpts=None)
+        self.assertEqual((text, reasons, len(sent)), ("I don't know.", [], 1))
+
+    def test_other_retries_still_work_on_lookup_turns(self):
+        text, reasons, sent, looked = self.collect([reasoning_only(), chat_stream("Canberra.")])
+        self.assertEqual((text, reasons), ("Canberra.", [REASONING_ONLY]))
+        self.assertEqual(sent[1]["messages"][1:], looked[1:])  # that retry keeps the excerpts
 
 
 class RerankModelTests(unittest.TestCase):

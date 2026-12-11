@@ -586,12 +586,14 @@ def valid_vectors(vectors, count):
     )
 
 
-def rerank(passages, vectors, method=RERANK_METHOD, limit=3, rrf_k=RRF_K):
+def rerank(passages, vectors, method=RERANK_METHOD, limit=3, rrf_k=RRF_K, min_similarity=None):
     """Return up to `limit` passages, one per article, ordered by meaning.
 
     `passages` are in keyword order; vectors[0] is the query's and vectors[1:] the passages'. "similarity" orders
     by cosine similarity; "rrf" adds 1 / (rrf_k + rank) for the keyword and the similarity rank. Ties keep the
-    keyword order.
+    keyword order. With `min_similarity`, passages less similar to the question than that are left out, so the
+    result can be empty. The app keeps every passage: on the dev questions a cut-off did not help (December 11, 2026),
+    so only evaluate_knowledge.py sets one.
     """
     if method not in RERANK_METHODS:
         raise ValueError(f"Unknown re-ranking method {method!r}; use one of {', '.join(RERANK_METHODS)}.")
@@ -603,6 +605,8 @@ def rerank(passages, vectors, method=RERANK_METHOD, limit=3, rrf_k=RRF_K):
         similarity_rank = {i: rank for rank, i in enumerate(order, 1)}
         score = {i: 1 / (rrf_k + i + 1) + 1 / (rrf_k + similarity_rank[i]) for i in range(len(passages))}
         order = sorted(range(len(passages)), key=lambda i: (-score[i], i))
+    if min_similarity is not None:
+        order = [i for i in order if similarity[i] >= min_similarity]
     chosen = []
     titles = set()
     for i in order:
@@ -620,13 +624,13 @@ def _reason(error):
 
 
 def rerank_search(db, question, embed, limit=3, pool=RERANK_POOL, method=RERANK_METHOD, rrf_k=RRF_K,
-                  pool_kind="articles", model=None):
+                  pool_kind="articles", model=None, min_similarity=None):
     """Return (passages, status): keyword search, re-ordered by meaning when `embed` works.
 
     `embed(texts)` returns one vector per text. It is called once, for the question and every candidate. status is
     "off" (no embed function), "reranked", or "fallback: <reason>", where the result is plain search(db, question,
     limit). A failing embed function never fails the lookup. `model` names the embedding model, which picks the
-    text formats; it defaults to embed.model, else a plain format is used.
+    text formats; it defaults to embed.model, else a plain format is used. `min_similarity` is passed to rerank().
     """
     if embed is None:
         return search(db, question, limit), "off"
@@ -638,12 +642,12 @@ def rerank_search(db, question, embed, limit=3, pool=RERANK_POOL, method=RERANK_
         raise ValueError(f"Unknown re-ranking method {method!r}; use one of {', '.join(RERANK_METHODS)}.")
     if not candidates:
         return [], "reranked"
-    try:  # everything after the keyword search, so odd vectors cannot fail the lookup either
-        inputs = embedding_inputs(model or getattr(embed, "model", ""), question, candidates)
+    try:  # everything after the keyword search, so odd vectors or model names cannot fail the lookup either
+        inputs = embedding_inputs(model or getattr(embed, "model", None) or "", question, candidates)
         vectors = embed(inputs)
         if not valid_vectors(vectors, len(inputs)):
             return search(db, question, limit), "fallback: unusable embeddings"
-        return rerank(candidates, vectors, method, limit, rrf_k), "reranked"
+        return rerank(candidates, vectors, method, limit, rrf_k, min_similarity), "reranked"
     except Exception as error:  # not BaseException: Ctrl+C still cancels
         return search(db, question, limit), f"fallback: {_reason(error)}"
 
