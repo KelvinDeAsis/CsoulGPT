@@ -146,7 +146,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         try:
-            deleted = chat_store.delete_chat(self.saving_to(), chat_id)
+            with chat_store.LOCK:
+                # A turn kept in memory after a failed save must not bring the chat back.
+                held = self.server.__dict__.setdefault("unsaved_chats", {}).pop(chat_id, None)
+                deleted = chat_store.delete_chat(self.saving_to(), chat_id) or held is not None
         except chat_store.ChatStoreError:
             self.send_error(404)  # not a saved chat, so it is not removed
             return
@@ -165,29 +168,31 @@ class ChatHandler(BaseHTTPRequestHandler):
         directory = self.saving_to()
         if directory is None:
             return {}
-        unsaved = self.server.__dict__.setdefault("unsaved_chats", {})
+        unsaved = self.server.__dict__.setdefault("unsaved_chats", {})  # id: (chat, whether its file was written)
         with chat_store.LOCK:
-            saved = unsaved.pop(turn.chat, None)
-            new = False
-            if saved is None:
+            saved, written = unsaved.pop(turn.chat, (None, False))
+            if saved is None and turn.chat:
                 try:
-                    saved = chat_store.load_chat(directory, turn.chat) if turn.chat else None
+                    saved, written = chat_store.load_chat(directory, turn.chat), True
+                except chat_store.ChatMissing:
+                    pass  # the page's own new id: the chat starts with this turn
                 except chat_store.ChatStoreError:
-                    saved = None  # an unknown or unreadable chat starts a new one
+                    turn = turn._replace(chat=None)  # damaged or unreadable: leave that file alone
             if saved is None:
-                new = True
                 settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
                 saved = chat_store.new_chat(
                     model=getattr(self.args, "model", None), language=turn.language, source="browser", settings=settings,
+                    chat_id=turn.chat,
                 )
             chat_store.add_turn(
                 saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
                 turn_id=turn.turn_id,
             )
             try:
-                chat_store.save_chat(directory, saved, new=new)
+                chat_store.save_chat(directory, saved, new=not written)
+                written = True
             except (OSError, ValueError) as error:
-                unsaved[saved["id"]] = saved
+                unsaved[saved["id"]] = saved, written
                 if not getattr(self.args, "save_warned", False):
                     self.args.save_warned = True
                     print(f"Could not save this chat: {error}", file=sys.stderr)

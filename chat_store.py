@@ -33,6 +33,10 @@ class ChatStoreError(Exception):
     """A saved chat cannot be used: bad id, missing or unreadable file, or an unknown format."""
 
 
+class ChatMissing(ChatStoreError):
+    """There is no file for this chat id."""
+
+
 def chats_dir(explicit=None, environ=os.environ):
     """The folder for saved chats: the explicit path, else CSOULGPT_CHATS, else the chats folder next to the app."""
     if explicit:
@@ -63,13 +67,16 @@ def _path(directory, chat_id):
     return Path(directory) / f"{chat_id}.json"
 
 
-def new_chat(*, model, language, source, settings=None, replay_of=None):
-    """Start a chat in memory. Nothing is written until save_chat."""
+def new_chat(*, model, language, source, settings=None, replay_of=None, chat_id=None):
+    """Start a chat in memory. Nothing is written until save_chat.
+
+    chat_id is an id the browser page chose for the chat; otherwise a new one is made.
+    """
     stamp = now()
     return {
         "format": FORMAT,
         "version": VERSION,
-        "id": new_id(),
+        "id": chat_id if is_valid_id(chat_id) else new_id(),
         "title": "",
         "created": stamp,
         "updated": stamp,
@@ -106,7 +113,8 @@ def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, tu
     messages = chat["messages"]
     for i in range(len(messages) - 2, -1, -2):
         if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
-            messages[i].update(language=language, lookup=lookup)
+            # A lookup reply continued without its excerpts was still a lookup.
+            messages[i].update(language=language, lookup=bool(messages[i].get("lookup")) or lookup)
             messages[i + 1].update(content=reply, time=stamp, truncated=truncated)
             break
     else:
@@ -171,6 +179,18 @@ def save_chat(directory, chat, *, new=False):
             raise
 
 
+_MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
+
+
+def _valid_message(message, index):
+    return (
+        isinstance(message, dict)
+        and message.get("role") == ("assistant" if index % 2 else "user")
+        and isinstance(message.get("content"), str)
+        and all(isinstance(message[key], kind) for key, kind in _MESSAGE_FIELDS.items() if key in message)
+    )
+
+
 def _check(chat, chat_id):
     """Raise ChatStoreError unless chat has the shape this app writes."""
     if not isinstance(chat, dict) or chat.get("format") != FORMAT:
@@ -184,12 +204,7 @@ def _check(chat, chat_id):
         or not isinstance(chat.get("settings"), dict)
         or not isinstance(chat.get("messages"), list)
         or len(chat["messages"]) % 2
-        or not all(
-            isinstance(message, dict)
-            and message.get("role") == ("assistant" if i % 2 else "user")
-            and isinstance(message.get("content"), str)
-            for i, message in enumerate(chat["messages"])
-        )
+        or not all(_valid_message(message, i) for i, message in enumerate(chat["messages"]))
     )
     if damaged:
         raise ChatStoreError(f"Saved chat {chat_id} is damaged.")
@@ -198,13 +213,19 @@ def _check(chat, chat_id):
 def load_chat(directory, chat_id):
     path = _path(directory, chat_id)
     with LOCK:  # a reader holding the file open would stop a save from replacing it on Windows
-        try:
-            with open(path, encoding="utf-8") as file:
-                chat = json.load(file)
-        except FileNotFoundError:
-            raise ChatStoreError(f"There is no saved chat {chat_id}.") from None
-        except (OSError, ValueError, RecursionError) as error:  # ValueError covers bad JSON and bad UTF-8
-            raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+        for attempt in range(REPLACE_TRIES):
+            try:
+                with open(path, encoding="utf-8") as file:
+                    chat = json.load(file)
+                break
+            except FileNotFoundError:
+                raise ChatMissing(f"There is no saved chat {chat_id}.") from None
+            except PermissionError as error:  # on Windows, briefly, while another program has it open
+                if attempt == REPLACE_TRIES - 1:
+                    raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+                time.sleep(0.05)
+            except (OSError, ValueError, RecursionError) as error:  # ValueError covers bad JSON and bad UTF-8
+                raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
     _check(chat, chat_id)
     return chat
 
@@ -276,7 +297,9 @@ def replay_inputs(chat, language=None):
         text = message["content"]
         if message.get("lookup"):
             lines.append(f"{LOOKUP_COMMAND} {text}")
-        elif ("\n" in text or text.lstrip().startswith("/")) and text.strip() != PASTE_END:  # the chat sends /end as text
+        elif ("\n" in text or text != text.strip() or text.lstrip().startswith("/")) and text != PASTE_END:
+            # Typed lines lose their outer spaces and can be commands; a paste keeps the text as it is.
+            # The chat sends a typed /end as text, and as a paste item it would end the block.
             lines += [PASTE_COMMAND, text, PASTE_END]
         else:
             lines.append(text)

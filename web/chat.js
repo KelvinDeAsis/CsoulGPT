@@ -37,7 +37,14 @@ function buildRequestBody({prompt, history, partial, language, lookup, chat, tur
   return start === history.length ? emptyBody : JSON.stringify({...request, history: history.slice(start)});
 }
 
-if (typeof module !== 'undefined') module.exports = {buildRequestBody, clipTitle};
+// A saved chat id, made here so the first reply's file is known even if its done event never arrives.
+function newChatId(date = new Date()) {
+  const time = date.toISOString();
+  const random = Array.from(crypto.getRandomValues(new Uint8Array(3)), byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${time.slice(0, 10).replaceAll('-', '')}-${time.slice(11, 19).replaceAll(':', '')}-${random}`;
+}
+
+if (typeof module !== 'undefined') module.exports = {buildRequestBody, clipTitle, newChatId};
 else startChat();
 
 function startChat() {
@@ -63,7 +70,7 @@ function startChat() {
   let lookupAvailable = false;
 
   function newChat() {
-    return {turns: [], draft: '', busy: false, controller: null, language: 'en', savedId: null};
+    return {turns: [], draft: '', busy: false, controller: null, language: 'en', savedId: newChatId()};
   }
 
   function languageTag(code) {
