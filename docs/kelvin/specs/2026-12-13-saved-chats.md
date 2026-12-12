@@ -33,7 +33,7 @@ File per chat: `<dir>/<id>.json`, UTF-8, `ensure_ascii=False`, indent 1. Id: `YY
 ```
 
 - `chats_dir(explicit=None, environ=os.environ)`: explicit path, else `CSOULGPT_CHATS`, else `<app>/chats`.
-- Writes are atomic: temp file in the same folder, then `os.replace`. Folder created on first save with mode `0o700`. A module lock serialises writes (browser server is threaded).
+- Writes are atomic: temp file in the same folder, then `os.replace`. Every save and delete holds a cross-process lock on `chats/.lock` (`msvcrt.locking` on Windows, `fcntl.flock` elsewhere), because the terminal, the browser server and the `chats` command can run at once. A delete leaves an empty `<id>.deleted` marker; a marked id is never written again. Folder created on first save with mode `0o700`. A module lock serialises writes (browser server is threaded).
 - `new_chat(...)`, `add_turn(chat, prompt, reply, *, language, lookup, truncated)`, `save_chat(directory, chat)`, `load_chat(directory, chat_id)`, `list_chats(directory)` (newest `updated` first; summaries without messages; unreadable files skipped), `delete_chat(directory, chat_id)`.
 - Browser turns carry a `turn` id (from `web/chat.js`); a continued or restarted turn replaces the saved reply with that id. The terminal records finished turns directly (`Recorder.record`), and `/reset` calls `Recorder.start_over()`; it never infers turns from the trimmed model history.
 - `replay_inputs(chat)`: terminal lines that reproduce the user turns: `/language xx` when the language changes, `/lookup <text>` for lookups, `/paste` blocks for multi-line prompts.
