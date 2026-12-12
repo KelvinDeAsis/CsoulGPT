@@ -12,6 +12,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 
 from terminal_input import PASTE_COMMAND, PASTE_END
 
@@ -23,8 +24,9 @@ VERSION = 1
 TITLE_LIMIT = 60
 ID_PATTERN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 LOOKUP_COMMAND = "/lookup"
-# Reentrant, so a caller can hold it around a load-change-save of one chat, which save_chat also takes.
-WRITE_LOCK = threading.RLock()
+# Reentrant, so a caller can hold it around a load-change-save of one chat. Reads take it too:
+# on Windows a file another thread has open cannot be replaced.
+LOCK = threading.RLock()
 
 
 class ChatStoreError(Exception):
@@ -87,24 +89,31 @@ def make_title(prompt):
     return line if len(line) <= TITLE_LIMIT else line[:TITLE_LIMIT - 1].rstrip() + "…"
 
 
-def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, continued=False):
+TURN_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def is_valid_turn_id(turn_id):
+    return isinstance(turn_id, str) and TURN_ID.fullmatch(turn_id) is not None
+
+
+def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, turn_id=None):
     """Add one user message and the reply to it.
 
-    With continued, a cut-off reply to the same prompt is replaced by the longer reply instead.
+    turn_id names a browser turn. When a user message with that id is already saved, the turn
+    was continued or restarted in another language, so its reply is replaced instead.
     """
     stamp = now()
     messages = chat["messages"]
-    if (
-        continued
-        and len(messages) >= 2
-        and messages[-1].get("role") == "assistant"
-        and messages[-1].get("truncated")
-        and messages[-2].get("role") == "user"
-        and messages[-2].get("content") == prompt
-    ):
-        messages[-1].update(content=reply, time=stamp, truncated=truncated)
+    for i in range(len(messages) - 2, -1, -2):
+        if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
+            messages[i].update(language=language, lookup=lookup)
+            messages[i + 1].update(content=reply, time=stamp, truncated=truncated)
+            break
     else:
-        messages.append({"role": "user", "content": prompt, "time": stamp, "language": language, "lookup": lookup})
+        user = {"role": "user", "content": prompt, "time": stamp, "language": language, "lookup": lookup}
+        if turn_id is not None:
+            user["turn"] = turn_id
+        messages.append(user)
         messages.append({"role": "assistant", "content": reply, "time": stamp, "truncated": truncated})
     if not chat.get("title"):
         chat["title"] = make_title(prompt)
@@ -112,56 +121,103 @@ def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, co
     return chat
 
 
-def save_chat(directory, chat):
+REPLACE_TRIES = 20  # Windows refuses to replace a file another program has open; it is usually brief
+
+
+def _write_temporary(directory, stem, chat):
+    """Write the chat to a new temporary file that only this user can read (on Linux and macOS)."""
+    while True:
+        temporary = directory / f"{stem}.{secrets.token_hex(4)}.tmp"
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with open(descriptor, "w", encoding="utf-8", newline="\n") as file:
+                json.dump(chat, file, ensure_ascii=False, indent=1)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        return temporary
+
+
+def save_chat(directory, chat, *, new=False):
     """Write the chat as <id>.json: to a temporary file in the same folder, then into place.
 
-    Raises ChatStoreError for a bad id and OSError (or ValueError for text that cannot be encoded)
-    when the file cannot be written; the old file, if any, is left as it was.
+    With new, the chat has never been saved: if another file already has its id, it gets a new
+    id rather than replacing that file. Raises ChatStoreError for a bad id and OSError (or
+    ValueError for text that cannot be encoded) when the file cannot be written; the old file,
+    if any, is left as it was.
     """
-    target = _path(directory, chat.get("id"))
-    directory = target.parent
-    with WRITE_LOCK:
+    with LOCK:
+        target = _path(directory, chat.get("id"))
+        directory = target.parent
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = directory / f"{target.stem}.{secrets.token_hex(4)}.tmp"
+        while new and target.exists():
+            chat["id"] = new_id()
+            target = _path(directory, chat["id"])
+        temporary = _write_temporary(directory, target.stem, chat)
         try:
-            with open(temporary, "w", encoding="utf-8", newline="\n") as file:
-                json.dump(chat, file, ensure_ascii=False, indent=1)
-            os.replace(temporary, target)
+            for attempt in range(REPLACE_TRIES):
+                try:
+                    os.replace(temporary, target)
+                    break
+                except PermissionError:
+                    if attempt == REPLACE_TRIES - 1:
+                        raise
+                    time.sleep(0.05)
         except BaseException:
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
+            temporary.unlink(missing_ok=True)
             raise
 
 
-def load_chat(directory, chat_id):
-    path = _path(directory, chat_id)
-    try:
-        with open(path, encoding="utf-8") as file:
-            chat = json.load(file)
-    except FileNotFoundError:
-        raise ChatStoreError(f"There is no saved chat {chat_id}.") from None
-    except (OSError, ValueError) as error:  # ValueError covers bad JSON and bad UTF-8
-        raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+def _check(chat, chat_id):
+    """Raise ChatStoreError unless chat has the shape this app writes."""
     if not isinstance(chat, dict) or chat.get("format") != FORMAT:
         raise ChatStoreError(f"{chat_id} is not a CsoulGPT saved chat.")
     if chat.get("version") != VERSION:
         raise ChatStoreError(f"Saved chat {chat_id} has version {chat.get('version')!r}; this app reads version {VERSION}.")
-    if chat.get("id") != chat_id or not isinstance(chat.get("messages"), list):
+    damaged = (
+        chat.get("id") != chat_id
+        or not all(isinstance(chat.get(key), str) for key in ("title", "created", "updated", "source", "model", "language"))
+        or not isinstance(chat.get("replay_of"), (str, type(None)))
+        or not isinstance(chat.get("settings"), dict)
+        or not isinstance(chat.get("messages"), list)
+        or len(chat["messages"]) % 2
+        or not all(
+            isinstance(message, dict)
+            and message.get("role") == ("assistant" if i % 2 else "user")
+            and isinstance(message.get("content"), str)
+            for i, message in enumerate(chat["messages"])
+        )
+    )
+    if damaged:
         raise ChatStoreError(f"Saved chat {chat_id} is damaged.")
+
+
+def load_chat(directory, chat_id):
+    path = _path(directory, chat_id)
+    with LOCK:  # a reader holding the file open would stop a save from replacing it on Windows
+        try:
+            with open(path, encoding="utf-8") as file:
+                chat = json.load(file)
+        except FileNotFoundError:
+            raise ChatStoreError(f"There is no saved chat {chat_id}.") from None
+        except (OSError, ValueError, RecursionError) as error:  # ValueError covers bad JSON and bad UTF-8
+            raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+    _check(chat, chat_id)
     return chat
 
 
 def summary(chat):
     return {
         "id": chat["id"],
-        "title": chat.get("title", ""),
-        "created": chat.get("created"),
-        "updated": chat.get("updated"),
-        "source": chat.get("source"),
-        "model": chat.get("model"),
-        "language": chat.get("language"),
+        "title": chat["title"],
+        "created": chat["created"],
+        "updated": chat["updated"],
+        "source": chat["source"],
+        "model": chat["model"],
+        "language": chat["language"],
         "messages": len(chat["messages"]),
     }
 
@@ -178,18 +234,23 @@ def list_chats(directory):
             found.append(summary(load_chat(directory, path.stem)))
         except ChatStoreError:
             continue
-    found.sort(key=lambda item: (item["updated"] or "", item["id"]), reverse=True)
+    found.sort(key=lambda item: (item["updated"], item["id"]), reverse=True)
     return found
 
 
 def delete_chat(directory, chat_id):
-    """Delete one chat. False when there was none."""
-    path = _path(directory, chat_id)
-    with WRITE_LOCK:
+    """Delete one saved chat. False when there was none.
+
+    Raises ChatStoreError when the file is not a saved chat, so no other file is ever removed.
+    """
+    with LOCK:
         try:
-            path.unlink()
-        except FileNotFoundError:
+            load_chat(directory, chat_id)
+        except ChatStoreError:
+            if _path(directory, chat_id).exists():
+                raise
             return False
+        _path(directory, chat_id).unlink()
     return True
 
 
@@ -198,7 +259,10 @@ def replay_inputs(chat, language=None):
 
     language is the reply language the terminal starts in; it defaults to the chat's own.
     A /language line comes before a message that was sent in another language. A lookup is
-    sent as /lookup. A message of several lines, or one that starts with "/", goes in a /paste block.
+    sent as /lookup followed by its text. A message of several lines, or one that starts with
+    "/", goes in a /paste block as a single item, so none of its lines can end the block or be
+    taken for a command. An item may hold line breaks: the terminal never types one, but the
+    chat reads it as the whole message.
     """
     current = language or chat.get("language") or "en"
     lines = []
@@ -211,52 +275,46 @@ def replay_inputs(chat, language=None):
             current = wanted
         text = message["content"]
         if message.get("lookup"):
-            lines.append(f"{LOOKUP_COMMAND} {' '.join(text.split())}")
-        elif "\n" in text or text.startswith("/"):
-            lines += [PASTE_COMMAND, *text.split("\n"), PASTE_END]
+            lines.append(f"{LOOKUP_COMMAND} {text}")
+        elif ("\n" in text or text.lstrip().startswith("/")) and text.strip() != PASTE_END:  # the chat sends /end as text
+            lines += [PASTE_COMMAND, text, PASTE_END]
         else:
             lines.append(text)
     return lines
 
 
 class Recorder:
-    """Saves a terminal chat as it goes, from the conversation history after each turn."""
+    """Saves a terminal chat turn by turn."""
 
     def __init__(self, directory, *, model, language, settings, replay_of=None):
         self.directory = Path(directory)
         self.model, self.language, self.settings, self.replay_of = model, language, settings, replay_of
         self.chat = None
-        self.saved = 0  # how many history messages are in the chat
-        self.seen = []  # the history list given last, to notice that it was cleared
+        self.written = False  # whether the chat's file has been written
         self.warned = False
 
     def start_over(self):
-        self.chat, self.saved = None, 0
+        """Begin a new chat with the next turn (the user typed /reset)."""
+        self.chat, self.written = None, False
 
-    def sync(self, history, *, language, lookup=False):
-        """Save the pairs in history that are not saved yet.
+    def record(self, prompt, reply, *, language, lookup=False, truncated=False):
+        """Add a finished turn and save the chat. Never raises.
 
-        A history that is shorter than what was saved, or no longer starts with it, is a new
-        conversation (the user typed /reset), so it goes to a new chat. Never raises.
+        A failed save keeps the turn in memory, so the next save writes it too. A chat whose
+        file was deleted while it was open goes on in a new file, without the deleted turns.
         """
         try:
-            if self.chat is not None and (
-                len(history) < self.saved
-                or len(self.seen) < self.saved
-                or [m["content"] for m in history[:self.saved]] != [m["content"] for m in self.chat["messages"]]
-            ):
+            if self.written and not (self.directory / f"{self.chat['id']}.json").exists():
                 self.start_over()
-            self.seen = history
-            for i in range(self.saved, len(history) - 1, 2):
-                if self.chat is None:
-                    self.chat = new_chat(
-                        model=self.model, language=self.language, source="terminal",
-                        settings=self.settings, replay_of=self.replay_of,
-                    )
-                add_turn(self.chat, history[i]["content"], history[i + 1]["content"], language=language, lookup=lookup)
-                self.saved = i + 2
-            if self.chat is not None and self.chat["messages"]:
-                save_chat(self.directory, self.chat)
+            new = self.chat is None
+            if new:
+                self.chat = new_chat(
+                    model=self.model, language=self.language, source="terminal",
+                    settings=self.settings, replay_of=self.replay_of,
+                )
+            add_turn(self.chat, prompt, reply, language=language, lookup=lookup, truncated=truncated)
+            save_chat(self.directory, self.chat, new=new or not self.written)
+            self.written = True
         except (OSError, ValueError, TypeError, KeyError) as error:
             if not self.warned:
                 self.warned = True

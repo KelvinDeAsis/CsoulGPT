@@ -100,6 +100,8 @@ def chat(args):
             elif prompt == "/reset":
                 history.clear()
                 pending = None
+                if recorder:
+                    recorder.start_over()
                 print("Conversation reset.")
                 continue
             elif prompt.split()[:1] == ["/language"]:
@@ -125,9 +127,11 @@ def chat(args):
                     print(f"Bot> {counted}")
                     if pending:  # keep the counted cut-off text in the conversation
                         history = [*history, {"role": "user", "content": pending[0]}, {"role": "assistant", "content": pending[1]}]
+                        if recorder:
+                            recorder.record(*pending[:2], language=pending[2], lookup=pending[3] is not None, truncated=True)
                     history = [*history, {"role": "user", "content": prompt}, {"role": "assistant", "content": counted}]
                     if recorder:
-                        recorder.sync(history, language=language)
+                        recorder.record(prompt, counted, language=language)
                     pending = None
                     continue
 
@@ -224,5 +228,5 @@ def chat(args):
             print_language_tip(prompt, turn_language)
         history = [*turns, {"role": "assistant", "content": answer}]
         if recorder:
-            recorder.sync(history, language=turn_language, lookup=passages is not None)
+            recorder.record(prompt, answer, language=turn_language, lookup=passages is not None)
         pending = None

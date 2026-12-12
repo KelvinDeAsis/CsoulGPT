@@ -15,10 +15,11 @@ function clipTitle(prompt, segmenter = titleSegmenter) {
 
 const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
 
-function buildRequestBody({prompt, history, partial, language, lookup, chat}) {
+function buildRequestBody({prompt, history, partial, language, lookup, chat, turnId}) {
   const request = {prompt, history: [], partial, language};
   if (lookup === true) request.lookup = true;
   if (typeof chat === 'string') request.chat = chat;  // the saved chat this turn belongs to
+  if (typeof turnId === 'string') request.turn = turnId;  // a continued or restarted turn replaces its saved reply
   const emptyBody = JSON.stringify(request);
   const encoder = new TextEncoder();
   let size = encoder.encode(emptyBody).length;
@@ -425,7 +426,7 @@ function startChat() {
       // A reply that was retried without excerpts continues without them too.
       const lookup = turn.lookup && !(turn.answer && turn.withoutExcerpts);
       const body = buildRequestBody({
-        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup, chat: chat.savedId,
+        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup, chat: chat.savedId, turnId: turn.id,
       });
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -510,11 +511,18 @@ function startChat() {
     }
   });
 
+  function newTurnId() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
   function sendDraft(lookup) {
     const prompt = active.draft.trim();
     if (!prompt || active.busy) return;
     if (!active.turns.length) chats.unshift(active);
-    const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language, lookup};
+    const turn = {
+      id: newTurnId(), prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language, lookup,
+    };
     active.turns.push(turn);
     active.draft = input.value = '';
     requestReply(active, turn, {allowSuggestion: true});
