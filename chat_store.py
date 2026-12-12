@@ -4,6 +4,7 @@ Standard library only. Nothing here talks to the network or to the model. A chat
 (see new_chat); save_chat writes it as <id>.json, atomically, so a crash never leaves a half file.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -139,6 +140,61 @@ def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, tu
 
 
 REPLACE_TRIES = 20  # Windows refuses to replace a file another program has open; it is usually brief
+LOCK_FILE = ".lock"
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock_file(handle):
+        handle.seek(0)
+        while True:  # LK_LOCK itself waits about 10 seconds before it gives up
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError as error:
+                if error.errno != 36:  # EDEADLOCK: still locked after those tries
+                    raise
+
+    def _unlock_file(handle):
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock_file(handle):
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+    def _unlock_file(handle):
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _folder_lock(directory):
+    """Hold the chats folder against every other save and delete, in this program and in others.
+
+    The terminal, the browser server and the chats command can all run at once, so a lock
+    inside one program is not enough: the lock is on a file in the folder, which the operating
+    system releases if the program dies.
+    """
+    with LOCK:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(directory / LOCK_FILE, "a+b") as handle:
+            _lock_file(handle)
+            try:
+                yield
+            finally:
+                _unlock_file(handle)
+
+
+def _retry_locked(action):
+    """Run action, again for a while if Windows says another program has the file open."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.05)
 
 
 def _write_temporary(directory, stem, chat):
@@ -162,15 +218,14 @@ def save_chat(directory, chat, *, new=False):
     """Write the chat as <id>.json: to a temporary file in the same folder, then into place.
 
     With new, the chat has never been saved: if another file already has its id, it gets a new
-    id rather than replacing that file. Raises ChatDeleted when the id was deleted, even by
-    another program while this one was writing; ChatStoreError for a bad id; and OSError (or
-    ValueError for text that cannot be encoded) when the file cannot be written. On an error
-    the old file, if any, is left as it was.
+    id rather than replacing that file. Raises ChatDeleted when the id was deleted;
+    ChatStoreError for a bad id; and OSError (or ValueError for text that cannot be encoded)
+    when the file cannot be written. On an error the old file, if any, is left as it was. The
+    whole save holds the folder lock, so no delete or other save can come in between.
     """
-    with LOCK:
-        target = _path(directory, chat.get("id"))
-        directory = target.parent
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = _path(directory, chat.get("id"))
+    directory = target.parent
+    with _folder_lock(directory):
         while new and (target.exists() or _marker(directory, target.stem).exists()):
             chat["id"] = new_id()
             target = _path(directory, chat["id"])
@@ -178,22 +233,10 @@ def save_chat(directory, chat, *, new=False):
             raise ChatDeleted(f"Saved chat {target.stem} was deleted.")
         temporary = _write_temporary(directory, target.stem, chat)
         try:
-            for attempt in range(REPLACE_TRIES):
-                try:
-                    os.replace(temporary, target)
-                    break
-                except PermissionError:
-                    if attempt == REPLACE_TRIES - 1:
-                        raise
-                    time.sleep(0.05)
+            _retry_locked(lambda: os.replace(temporary, target))
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
-        # delete_chat writes the marker before it removes the file, so a delete that raced
-        # this save is seen here, and the file just written goes too.
-        if _marker(directory, target.stem).exists():
-            target.unlink(missing_ok=True)
-            raise ChatDeleted(f"Saved chat {target.stem} was deleted.")
 
 
 _MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
@@ -283,29 +326,34 @@ def is_deleted(directory, chat_id):
 def mark_deleted(directory, chat_id):
     """Record that chat_id was deleted, so no save writes it again."""
     marker = _marker(directory, chat_id)
-    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    marker.touch()
+    with _folder_lock(marker.parent):
+        marker.touch()
 
 
 def delete_chat(directory, chat_id):
     """Delete one saved chat. False when there was none.
 
-    The id is marked deleted first, so a chat still open in the terminal or the browser is not
-    saved again. Raises ChatStoreError when the file is not a saved chat, so no other file is
-    ever removed.
+    The id is marked deleted, so a chat still open in the terminal or the browser is not saved
+    again. The file and the marker change together under the folder lock: a failed delete
+    leaves both as they were. Raises ChatStoreError when the file is not a saved chat, so no
+    other file is ever removed.
     """
-    with LOCK:
+    path = _path(directory, chat_id)
+    if not path.parent.is_dir():
+        return False
+    with _folder_lock(path.parent):
         try:
             load_chat(directory, chat_id)
         except ChatStoreError:
-            if _path(directory, chat_id).exists():
+            if path.exists():
                 raise
             return False
-        mark_deleted(directory, chat_id)
+        marker = _marker(directory, chat_id)
+        marker.touch()
         try:
-            _path(directory, chat_id).unlink()
+            _retry_locked(path.unlink)
         except BaseException:
-            _marker(directory, chat_id).unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
             raise
     return True
 

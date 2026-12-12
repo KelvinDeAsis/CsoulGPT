@@ -4,7 +4,10 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -49,7 +52,8 @@ class TempDirTests(unittest.TestCase):
         return saved
 
     def files(self):
-        return sorted(path.name for path in self.dir.iterdir()) if self.dir.exists() else []
+        """The files in the chats folder, without the lock file."""
+        return sorted(p.name for p in self.dir.iterdir() if p.name != chat_store.LOCK_FILE) if self.dir.exists() else []
 
 
 class IdAndPathTests(TempDirTests):
@@ -206,22 +210,46 @@ class StoreTests(TempDirTests):
         chat_store.save_chat(self.dir, again, new=True)  # a new chat with that id gets another one
         self.assertNotEqual(again["id"], saved["id"])
 
-    def test_a_delete_during_a_save_wins(self):
+    def test_a_delete_from_another_program_waits_for_a_save_and_then_wins(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
-        real = os.replace
-
-        def replace_after_another_program_deletes(*paths):
-            # Another process (no shared lock) deletes the chat just before this save lands.
-            (self.dir / f"{saved['id']}.deleted").touch()
-            (self.dir / f"{saved['id']}.json").unlink()
-            real(*paths)
-
         chat_store.add_turn(saved, "More", "r", language="en")
-        with patch("chat_store.os.replace", side_effect=replace_after_another_program_deletes):
-            with self.assertRaises(chat_store.ChatDeleted):
-                chat_store.save_chat(self.dir, saved)
+        with chat_store._folder_lock(self.dir):  # this program is in the middle of a save
+            deleting = subprocess.Popen(
+                [sys.executable, "-B", "main.py", "chats", "delete", saved["id"], "--chats", str(self.dir)],
+                cwd=Path(chat_store.__file__).parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.5)
+            self.assertIsNone(deleting.poll())  # it waits for the lock
+            self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        out, err = deleting.communicate(timeout=30)
+        self.assertEqual((deleting.returncode, out.strip(), err), (0, f"Deleted {saved['id']}.", ""))
+        with self.assertRaises(chat_store.ChatDeleted):
+            chat_store.save_chat(self.dir, saved)
         self.assertEqual(self.files(), [f"{saved['id']}.deleted"])
+
+    def test_another_program_holding_the_folder_lock_makes_a_save_wait(self):
+        saved = self.make(("Hi", "Hello"))
+        ready = self.dir.parent / "locked"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store\n"
+            "from pathlib import Path\n"
+            "with chat_store._folder_lock(Path(sys.argv[1])):\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "    time.sleep(1.0)\n",
+            str(self.dir), str(ready),
+        ], cwd=Path(chat_store.__file__).parent)
+        self.addCleanup(holder.wait)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        started = time.monotonic()
+        chat_store.save_chat(self.dir, saved)
+        self.assertGreater(time.monotonic() - started, 0.5)
+        self.assertEqual(holder.wait(timeout=20), 0)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
 
     def test_a_failed_delete_keeps_the_chat_savable(self):
         saved = self.make(("Hi", "Hello"))

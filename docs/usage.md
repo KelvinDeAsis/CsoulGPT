@@ -301,7 +301,7 @@ The app prints `Replaying chat <id>: <n> messages with <model>.`, then each save
 
 ### Browser
 
-Each browser chat gets one file. The page makes the chat id when the chat starts and sends it with every message, so a chat's turns go into the same file even if a reply's last event never arrives. In the rare case that the id is already taken, the server picks another and sends it back with the finished reply. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. Each message the page sends also carries a turn id. When a cut-off reply is continued, or a reply is restarted in another language, the saved reply for that turn is replaced, so the file matches the page.
+Each browser chat gets one file. The page makes the chat id when the chat starts and sends it with every message, so a chat's turns go into the same file even if a reply's last event never arrives. In the rare case that the id is already taken or its file is damaged, the server picks another and sends it back with the finished reply. If that one reply's last event is lost, the next message starts another file. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. Each message the page sends also carries a turn id. When a cut-off reply is continued, or a reply is restarted in another language, the saved reply for that turn is replaced, so the file matches the page.
 
 The local server has three endpoints for saved chats. They are only for the local page. The two `GET` requests check the Host header, as the page's other `GET` requests do. `DELETE` checks both Host and Origin, as `POST /api/chat` does.
 
@@ -321,7 +321,7 @@ Chat files stay on this computer. The app sends them nowhere. Your messages stil
 
 - A terminal reply that stops at the token limit is saved once `/continue` finishes it, or when a letter count asks about it (then it is marked `"truncated": true`). A cut-off reply you move on from is not saved, because it is not part of the conversation either.
 - A browser reply that you stop before it finishes is not saved. If you continue it later, the whole reply is saved then.
-- A chat deleted while it is still open is not saved again. The terminal says so once; type `/reset` to start a new saved chat. In the browser, select **New chat**. This also holds when another window deletes the chat in the middle of a save.
+- A chat deleted while it is still open is not saved again. The terminal says so once; type `/reset` to start a new saved chat. In the browser, select **New chat**. Saves and deletes take turns through a lock file, `chats/.lock`, so this also holds when the terminal, the browser and the `chats` command run at once.
 - `chats delete` and `DELETE /api/chats/<id>` refuse a file that is not a saved chat, even when its name looks like one.
 - The app has no search inside chats, no renaming, no export and no encryption.
 - If a save fails, the chat goes on. The app prints one warning, `Could not save this chat: ...`, to stderr, keeps the turns in memory, and writes them with the next save that works. In the browser that memory lasts until the server stops.
