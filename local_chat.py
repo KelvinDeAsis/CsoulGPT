@@ -17,6 +17,7 @@ import sys
 import time
 from typing import NamedTuple
 
+import chat_store
 import knowledge
 from terminal_input import MAX_PASTE_CHARS, PASTE_COMMAND, PASTE_END, collect_paste
 
@@ -1574,10 +1575,10 @@ def print_language_tip(prompt, language):
         print(f"Tip: type /language {suggestion} to get replies in {LANGUAGES[suggestion]}.")
 
 
-def read_paste():
+def read_paste(read_line=input):
     """Collect a pasted block at the terminal and report why, when it is not to be sent."""
     print(PASTE_HINT)
-    paste = collect_paste(lambda: input("... "))
+    paste = collect_paste(lambda: read_line("... "))
     if paste.ended != "end":
         print()  # leave the unfinished input line
     if paste.status == "empty":
@@ -1595,6 +1596,16 @@ def chat(args):
     pending = None
     language = getattr(args, "language", "en")
     pack = getattr(args, "pack", None)
+    recorder = None if one_shot else chat_store.recorder_for(args)  # None: saving is off
+    replay = iter(getattr(args, "replay_lines", None) or ())
+
+    def read_line(label):  # saved chat lines first, then the keyboard
+        line = next(replay, None)
+        if line is None:
+            return input(label)
+        print(f"{label}{line}")
+        return line
+
     if not one_shot:
         print(f"CsoulGPT | {args.model} via Ollama | thinking {'on' if args.think else 'off'}")
         print(f"Type {PASTE_COMMAND} to send several lines as one message (end with {PASTE_END}), "
@@ -1606,7 +1617,7 @@ def chat(args):
 
     while True:
         try:
-            prompt = (args.prompt if one_shot else input("You> ")).strip()
+            prompt = (args.prompt if one_shot else read_line("You> ")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
@@ -1616,7 +1627,7 @@ def chat(args):
         looking = one_shot and getattr(args, "lookup", False)  # the pack is still to be searched
         if not one_shot:
             if prompt == PASTE_COMMAND:
-                paste = read_paste()
+                paste = read_paste(read_line)
                 if paste.ended == "eof":
                     return 0
                 if paste.status != "sent":
@@ -1627,6 +1638,8 @@ def chat(args):
             elif prompt == "/reset":
                 history.clear()
                 pending = None
+                if recorder:
+                    recorder.start_over()
                 print("Conversation reset.")
                 continue
             elif prompt.split()[:1] == ["/language"]:
@@ -1652,7 +1665,11 @@ def chat(args):
                     print(f"Bot> {counted}")
                     if pending:  # keep the counted cut-off text in the conversation
                         history = [*history, {"role": "user", "content": pending[0]}, {"role": "assistant", "content": pending[1]}]
+                        if recorder:
+                            recorder.record(*pending[:2], language=pending[2], lookup=pending[3] is not None, truncated=True)
                     history = [*history, {"role": "user", "content": prompt}, {"role": "assistant", "content": counted}]
+                    if recorder:
+                        recorder.record(prompt, counted, language=language)
                     pending = None
                     continue
 
@@ -1748,4 +1765,6 @@ def chat(args):
         else:
             print_language_tip(prompt, turn_language)
         history = [*turns, {"role": "assistant", "content": answer}]
+        if recorder:
+            recorder.record(prompt, answer, language=turn_language, lookup=passages is not None)
         pending = None

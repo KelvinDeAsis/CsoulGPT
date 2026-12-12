@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const {parseReply} = require('./markdown.js');
-const {buildRequestBody, clipTitle} = require('./chat.js');
+const {buildRequestBody, clipTitle, newChatId} = require('./chat.js');
 
 const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});
@@ -222,6 +222,24 @@ test('includes lookup on initial and continued lookup requests', () => {
     const request = {prompt: 'current', history: exchange('earlier'), partial, language: 'es', lookup: true};
     assert.deepEqual(JSON.parse(buildRequestBody(request)), request);
   }
+});
+
+test('includes the saved chat id only when there is one', () => {
+  const request = {prompt: 'current', history: [], partial: null, language: 'en'};
+  assert.equal(JSON.parse(buildRequestBody(request)).chat, undefined);
+  assert.equal(JSON.parse(buildRequestBody({...request, chat: null})).chat, undefined);
+  assert.equal(JSON.parse(buildRequestBody({...request, chat: '20261213-101500-abc123'})).chat, '20261213-101500-abc123');
+});
+
+test('makes saved chat ids in the server\'s format', () => {
+  assert.match(newChatId(new Date('2026-12-13T04:05:06.789Z')), /^20261213-040506-[0-9a-f]{6}$/);
+  assert.notEqual(newChatId(), newChatId());
+});
+
+test('includes the turn id only when there is one', () => {
+  const request = {prompt: 'current', history: [], partial: null, language: 'en'};
+  assert.equal(JSON.parse(buildRequestBody(request)).turn, undefined);
+  assert.equal(JSON.parse(buildRequestBody({...request, turnId: 'abc-123'})).turn, 'abc-123');
 });
 
 test('drops the oldest whole exchange using serialized UTF-8 bytes', () => {

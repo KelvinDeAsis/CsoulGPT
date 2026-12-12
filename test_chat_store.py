@@ -1,0 +1,1082 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import chat_store
+from chat_store import ChatStoreError
+from local_chat import DEFAULT_MODEL, ReplyTruncated, chat
+from terminal_input import PASTE_COMMAND, PASTE_END
+
+
+LANGUAGES = ("en", "es", "zh", "pt")
+HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
+
+
+REAL_UNLINK = Path.unlink
+
+
+def unlink_except_chats(path, *args, **kwargs):
+    """Path.unlink that fails for chat files, as when another program has one open on Windows."""
+    if path.suffix == ".json":
+        raise PermissionError("in use")
+    return REAL_UNLINK(path, *args, **kwargs)
+
+
+class TempDirTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name) / "chats"  # not created yet, as on a first run
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop(chat_store.CHATS_ENV, None)
+        os.environ.pop("OLLAMA_HOST", None)
+        os.environ["CSOULGPT_RERANK_MODEL"] = "off"
+
+    def make(self, *turns, **kwargs):
+        """A chat in memory with the given (prompt, reply) turns."""
+        saved = chat_store.new_chat(**{"model": "m", "language": "en", "source": "terminal", **kwargs})
+        for prompt, reply in turns:
+            chat_store.add_turn(saved, prompt, reply, language="en")
+        return saved
+
+    def files(self):
+        """The files in the chats folder, without the lock file."""
+        return sorted(p.name for p in self.dir.iterdir() if p.name != chat_store.LOCK_FILE) if self.dir.exists() else []
+
+
+class IdAndPathTests(TempDirTests):
+    def test_id_format(self):
+        for _ in range(20):
+            self.assertRegex(chat_store.new_chat(model="m", language="en", source="terminal")["id"], r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+        self.assertNotEqual(chat_store.new_id(), chat_store.new_id())
+
+    def test_bad_ids_never_reach_a_path(self):
+        outside = self.dir.parent / "x.json"
+        outside.write_text("{}")
+        for bad in [
+            "../x", "..\\x", "..", "/etc/passwd", "C:\\Windows\\win", str(outside), "", None, 5,
+            "20261213-100000-abcde", "20261213-100000-abcdeg", "20261213-100000-ABCDEF", "20261213-100000-abcdef.json",
+            "20261213-100000-abcdef\n", "20261213-100000-abcdef/../x", "2026121-100000-abcdef",
+        ]:
+            with self.subTest(bad=bad):
+                self.assertFalse(chat_store.is_valid_id(bad))
+                with self.assertRaises(ChatStoreError):
+                    chat_store.load_chat(self.dir, bad)
+                with self.assertRaises(ChatStoreError):
+                    chat_store.delete_chat(self.dir, bad)
+                with self.assertRaises(ChatStoreError):
+                    chat_store.save_chat(self.dir, {**self.make(), "id": bad})
+        self.assertTrue(outside.exists())
+        self.assertFalse(self.dir.exists())
+
+    def test_chats_dir_order(self):
+        self.assertEqual(chat_store.chats_dir(None, {}), chat_store.DEFAULT_CHATS_DIR)
+        self.assertEqual(chat_store.DEFAULT_CHATS_DIR.name, "chats")
+        self.assertEqual(chat_store.chats_dir(None, {chat_store.CHATS_ENV: "/from/env"}), Path("/from/env"))
+        self.assertEqual(chat_store.chats_dir("/given", {chat_store.CHATS_ENV: "/from/env"}), Path("/given"))
+        self.assertEqual(chat_store.chats_dir(None, {chat_store.CHATS_ENV: "  "}), chat_store.DEFAULT_CHATS_DIR)
+
+    def test_timestamps_are_utc_iso_with_z(self):
+        saved = self.make(("Hi", "Hello"))
+        for stamp in (saved["created"], saved["updated"], saved["messages"][0]["time"]):
+            self.assertRegex(stamp, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+class StoreTests(TempDirTests):
+    def test_round_trip_with_non_ascii(self):
+        saved = self.make(("你好，世界 🙂", "¿Qué tal? 😀 日本語"), settings={"temperature": 0.7, "max_tokens": 256, "think": True})
+        chat_store.save_chat(self.dir, saved)
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"]), saved)
+        raw = (self.dir / f"{saved['id']}.json").read_text(encoding="utf-8")
+        self.assertIn("你好，世界 🙂", raw)  # written as text, not \u escapes
+        self.assertEqual(saved["format"], "csoulgpt-chat")
+        self.assertEqual(saved["version"], 1)
+        self.assertEqual(saved["messages"][0].keys(), {"role", "content", "time", "language", "lookup"})
+        self.assertEqual(saved["messages"][1].keys(), {"role", "content", "time", "truncated"})
+
+    def test_write_is_atomic_and_leaves_no_temp_file(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        before = (self.dir / f"{saved['id']}.json").read_bytes()
+        chat_store.add_turn(saved, "More", "Reply", language="en")
+        with patch("chat_store.json.dump", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        self.assertEqual((self.dir / f"{saved['id']}.json").read_bytes(), before)
+        self.assertEqual(len(chat_store.load_chat(self.dir, saved["id"])["messages"]), 2)
+
+    def test_a_failure_while_writing_the_first_file_leaves_nothing(self):
+        saved = self.make(("Hi", "Hello"))
+        with patch("chat_store.os.replace", side_effect=PermissionError("no")) as replace, patch("chat_store.time.sleep"):
+            with self.assertRaises(OSError):
+                chat_store.save_chat(self.dir, saved)
+        self.assertEqual(replace.call_count, chat_store.REPLACE_TRIES)
+        self.assertEqual(self.files(), [])
+
+    def test_a_briefly_locked_file_is_replaced_on_a_later_try(self):
+        saved = self.make(("Hi", "Hello"))
+        real = os.replace
+        calls = iter([PermissionError("in use"), PermissionError("in use")])
+
+        def replace(*paths):
+            error = next(calls, None)
+            if error:
+                raise error
+            real(*paths)
+
+        with patch("chat_store.os.replace", side_effect=replace), patch("chat_store.time.sleep"):
+            chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+
+    def test_a_new_chat_never_replaces_another_file_with_its_id(self):
+        first = self.make(("First", "r"))
+        chat_store.save_chat(self.dir, first)
+        second = self.make(("Second", "r"))
+        second["id"] = first["id"]
+        chat_store.save_chat(self.dir, second, new=True)
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(chat_store.load_chat(self.dir, first["id"])["title"], "First")
+        self.assertEqual(len(self.files()), 2)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_files_are_private_on_posix(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.dir / f"{saved['id']}.json").stat().st_mode & 0o777, 0o600)
+
+    def test_text_that_cannot_be_encoded_is_a_value_error_and_leaves_no_file(self):
+        saved = self.make(("Hi \ud800", "Hello"))
+        with self.assertRaises(ValueError):
+            chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [])
+
+    def test_list_is_newest_first_and_skips_bad_files(self):
+        old, new = self.make(("Old one", "r")), self.make(("New one", "r"))
+        old["updated"], new["updated"] = "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"
+        chat_store.save_chat(self.dir, old)
+        chat_store.save_chat(self.dir, new)
+        (self.dir / "20260101-000000-aaaaaa.json").write_text("{not json", encoding="utf-8")
+        (self.dir / "20260101-000000-bbbbbb.json").write_bytes(b"\xff\xfe\x00")
+        (self.dir / "20260101-000000-cccccc.json").write_text(json.dumps({"format": "other", "version": 1}), encoding="utf-8")
+        (self.dir / "notes.json").write_text("{}", encoding="utf-8")
+        (self.dir / "readme.txt").write_text("hi", encoding="utf-8")
+        (self.dir / "20260101-000000-dddddd.json").write_text(
+            json.dumps({**new, "id": "20260101-000000-dddddd", "updated": 5}), encoding="utf-8",
+        )
+        found = chat_store.list_chats(self.dir)
+        self.assertEqual([item["id"] for item in found], [new["id"], old["id"]])
+        self.assertEqual(found[0], {
+            "id": new["id"], "title": "New one", "created": new["created"], "updated": "2026-02-01T00:00:00Z",
+            "source": "terminal", "model": "m", "language": "en", "messages": 2,
+        })
+
+    def test_list_of_a_missing_folder_is_empty(self):
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_delete(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        self.assertTrue(chat_store.delete_chat(self.dir, saved["id"]))
+        self.assertFalse(chat_store.delete_chat(self.dir, saved["id"]))
+        self.assertFalse(chat_store.delete_chat(self.dir.parent / "nowhere", saved["id"]))
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_deleted_id_is_never_written_again(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        chat_store.delete_chat(self.dir, saved["id"])
+        self.assertEqual(self.files(), [f"{saved['id']}.deleted"])
+        self.assertEqual((self.dir / f"{saved['id']}.deleted").read_bytes(), b"")  # no text from the chat
+        with self.assertRaises(chat_store.ChatDeleted):
+            chat_store.save_chat(self.dir, saved)
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+        again = self.make(("New", "r"))
+        again["id"] = saved["id"]
+        chat_store.save_chat(self.dir, again, new=True)  # a new chat with that id gets another one
+        self.assertNotEqual(again["id"], saved["id"])
+
+    def test_a_delete_from_another_program_waits_for_a_save_and_then_wins(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        chat_store.add_turn(saved, "More", "r", language="en")
+        with chat_store._folder_lock(self.dir):  # this program is in the middle of a save
+            deleting = subprocess.Popen(
+                [sys.executable, "-B", "main.py", "chats", "delete", saved["id"], "--chats", str(self.dir)],
+                cwd=Path(chat_store.__file__).parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.5)
+            self.assertIsNone(deleting.poll())  # it waits for the lock
+            self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        out, err = deleting.communicate(timeout=30)
+        self.assertEqual((deleting.returncode, out.strip(), err), (0, f"Deleted {saved['id']}.", ""))
+        with self.assertRaises(chat_store.ChatDeleted):
+            chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [f"{saved['id']}.deleted"])
+
+    def test_another_program_holding_the_folder_lock_makes_a_save_wait(self):
+        saved = self.make(("Hi", "Hello"))
+        ready = self.dir.parent / "locked"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store\n"
+            "from pathlib import Path\n"
+            "with chat_store._folder_lock(Path(sys.argv[1])):\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "    time.sleep(1.0)\n",
+            str(self.dir), str(ready),
+        ], cwd=Path(chat_store.__file__).parent)
+        self.addCleanup(holder.wait)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        started = time.monotonic()
+        chat_store.save_chat(self.dir, saved)
+        self.assertGreater(time.monotonic() - started, 0.5)
+        self.assertEqual(holder.wait(timeout=20), 0)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+
+    def test_a_failed_delete_keeps_the_chat_savable(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_except_chats):
+            with self.assertRaises(PermissionError):
+                chat_store.delete_chat(self.dir, saved["id"])
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        chat_store.save_chat(self.dir, saved)
+
+    def test_delete_never_removes_a_file_that_is_not_a_saved_chat(self):
+        self.dir.mkdir()
+        other = self.dir / "20260101-000000-aaaaaa.json"
+        for content in ('{"some": "other data"}', "{broken"):
+            with self.subTest(content=content):
+                other.write_text(content, encoding="utf-8")
+                with self.assertRaises(ChatStoreError):
+                    chat_store.delete_chat(self.dir, "20260101-000000-aaaaaa")
+                self.assertTrue(other.exists())
+
+    def test_load_errors(self):
+        saved = self.make(("Hi", "Hello"))
+        with self.assertRaises(ChatStoreError):  # missing
+            chat_store.load_chat(self.dir, saved["id"])
+        self.dir.mkdir()
+        path = self.dir / f"{saved['id']}.json"
+        for content, why in [
+            ("{broken", "bad JSON"), (json.dumps([1]), "not an object"),
+            (json.dumps({**saved, "version": 2}), "newer version"), (json.dumps({**saved, "version": "1"}), "string version"),
+            (json.dumps({**saved, "format": "other"}), "other format"),
+            (json.dumps({**saved, "id": "20260101-000000-aaaaaa"}), "id does not match the file"),
+            (json.dumps({**saved, "messages": "x"}), "messages not a list"),
+            (json.dumps({**saved, "updated": 5}), "number for a time"),
+            (json.dumps({**saved, "model": 5}), "number for the model"),
+            (json.dumps({**saved, "title": None}), "no title"),
+            (json.dumps({**saved, "replay_of": 5}), "number for replay_of"),
+            (json.dumps({**saved, "settings": []}), "settings not an object"),
+            (json.dumps({**saved, "messages": saved["messages"][:1]}), "odd number of messages"),
+            (json.dumps({**saved, "messages": saved["messages"][::-1]}), "roles out of order"),
+            (json.dumps({**saved, "messages": [saved["messages"][0], {"role": "assistant", "content": 5}]}), "content not text"),
+            (json.dumps({**saved, "messages": [1, 2]}), "messages not objects"),
+            (json.dumps({**saved, "messages": [{**saved["messages"][0], "lookup": "false"}, saved["messages"][1]]}), "lookup as text"),
+            (json.dumps({**saved, "messages": [{**saved["messages"][0], "language": 1}, saved["messages"][1]]}), "language as a number"),
+            (json.dumps({**saved, "messages": [saved["messages"][0], {**saved["messages"][1], "truncated": 1}]}), "truncated as a number"),
+            ("[" * 100000 + "]" * 100000, "nested too deep"),
+        ]:
+            with self.subTest(why=why):
+                path.write_text(content, encoding="utf-8")
+                with self.assertRaises(ChatStoreError):
+                    chat_store.load_chat(self.dir, saved["id"])
+        path.write_bytes(b"\xff\xfe")
+        with self.assertRaises(ChatStoreError):
+            chat_store.load_chat(self.dir, saved["id"])
+
+    def test_folder_is_created_on_first_save(self):
+        self.assertFalse(self.dir.exists())
+        chat_store.save_chat(self.dir, self.make(("Hi", "Hello")))
+        self.assertTrue(self.dir.is_dir())
+
+
+class TurnTests(TempDirTests):
+    def test_title_is_the_first_line_cut_at_sixty(self):
+        for prompt, title in [
+            ("  Hello there\nsecond line  ", "Hello there"),
+            ("\n\n  Later line\nmore", "Later line"),
+            ("x" * 60, "x" * 60),
+            ("x" * 61, "x" * 59 + "…"),
+            ("你" * 70, "你" * 59 + "…"),
+        ]:
+            with self.subTest(prompt=prompt[:10]):
+                saved = self.make((prompt, "r"))
+                self.assertEqual(saved["title"], title)
+                self.assertLessEqual(len(saved["title"]), 60)
+        self.assertEqual(chat_store.new_chat(model="m", language="en", source="browser")["title"], "")
+
+    def test_the_title_comes_from_the_first_turn_only(self):
+        self.assertEqual(self.make(("First", "r"), ("Second", "r"))["title"], "First")
+
+    def test_a_turn_id_seen_before_replaces_its_reply(self):
+        saved = self.make()
+        chat_store.add_turn(saved, "Tell a story", "Once upon", language="en", truncated=True, turn_id="t1")
+        self.assertEqual((saved["messages"][0]["turn"], saved["messages"][1]["truncated"]), ("t1", True))
+        # Continued and cut off again: still one reply, still marked.
+        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far", language="en", truncated=True, turn_id="t1")
+        self.assertEqual(len(saved["messages"]), 2)
+        self.assertTrue(saved["messages"][1]["truncated"])
+        # Restarted in Spanish: the reply and the message's language change.
+        chat_store.add_turn(saved, "Tell a story", "Había una vez.", language="es", turn_id="t1")
+        self.assertEqual(len(saved["messages"]), 2)
+        self.assertEqual((saved["messages"][0]["language"], saved["messages"][1]["content"]), ("es", "Había una vez."))
+        self.assertFalse(saved["messages"][1]["truncated"])
+
+    def test_the_same_prompt_in_another_turn_is_a_new_exchange(self):
+        saved = self.make()
+        chat_store.add_turn(saved, "Story", "Cut", language="en", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "Story", "Whole", language="en", turn_id="t2")
+        chat_store.add_turn(saved, "Story", "Again", language="en")  # the terminal has no turn ids
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "Cut", "Story", "Whole", "Story", "Again"])
+        self.assertNotIn("turn", saved["messages"][4])
+
+    def test_updated_moves_forward(self):
+        saved = self.make(("Hi", "Hello"))
+        saved["updated"] = "2000-01-01T00:00:00Z"
+        chat_store.add_turn(saved, "More", "r", language="en")
+        self.assertGreater(saved["updated"], "2000-01-01T00:00:00Z")
+
+
+class ReplayInputsTests(TempDirTests):
+    def inputs(self, *turns, language="en", **kwargs):
+        saved = self.make(language=language)
+        for prompt, turn_language, lookup in turns:
+            chat_store.add_turn(saved, prompt, "reply", language=turn_language, lookup=lookup)
+        return chat_store.replay_inputs(saved, **kwargs)
+
+    def test_plain_prompts_are_sent_as_they_are(self):
+        self.assertEqual(self.inputs(("Hi", "en", False), ("How are you?", "en", False)), ["Hi", "How are you?"])
+
+    def test_language_changes_come_before_the_message(self):
+        self.assertEqual(
+            self.inputs(("Hola", "es", False), ("Otra", "es", False), ("Back", "en", False)),
+            ["/language es", "Hola", "Otra", "/language en", "Back"],
+        )
+        self.assertEqual(self.inputs(("你好", "zh", False), language="zh"), ["你好"])
+
+    def test_the_starting_language_can_be_given(self):
+        saved = self.make(("Hola", "r"), language="en")  # the turn is in English
+        self.assertEqual(chat_store.replay_inputs(saved, language="es"), ["/language en", "Hola"])
+        self.assertEqual(chat_store.replay_inputs(saved), ["Hola"])
+
+    def test_lookups(self):
+        self.assertEqual(self.inputs(("What is a\n  bike?", "en", True)), ["/lookup What is a\n  bike?"])
+        self.assertEqual(self.inputs(("Hola", "es", True)), ["/language es", "/lookup Hola"])
+
+    def test_multi_line_and_slash_prompts_are_one_paste_item(self):
+        text = "line one\n  line two\n\n/end\nline five"
+        self.assertEqual(self.inputs((text, "en", False)), [PASTE_COMMAND, text, PASTE_END])
+        self.assertEqual(self.inputs(("/exit", "en", False)), [PASTE_COMMAND, "/exit", PASTE_END])
+        self.assertEqual(self.inputs(("/lookup tricky", "en", False)), [PASTE_COMMAND, "/lookup tricky", PASTE_END])
+        self.assertEqual(self.inputs(("  /reset", "en", False)), [PASTE_COMMAND, "  /reset", PASTE_END])
+        self.assertEqual(self.inputs((PASTE_END, "en", False)), [PASTE_END])  # the chat sends /end as text
+        self.assertEqual(self.inputs((" /end", "en", False)), [PASTE_COMMAND, " /end", PASTE_END])
+        self.assertEqual(self.inputs(("  keep spaces ", "en", False)), [PASTE_COMMAND, "  keep spaces ", PASTE_END])
+
+    def test_assistant_messages_are_not_replayed(self):
+        saved = self.make(("A", "answer one"), ("B", "answer two"))
+        self.assertEqual(chat_store.replay_inputs(saved), ["A", "B"])
+        self.assertEqual(chat_store.replay_inputs(self.make()), [])
+
+
+class RecorderTests(TempDirTests):
+    def recorder(self, **kwargs):
+        return chat_store.Recorder(self.dir, **{
+            "model": "m", "language": "en", "settings": {"temperature": 0.7, "max_tokens": 256, "think": True}, **kwargs,
+        })
+
+    def test_nothing_is_written_before_the_first_turn(self):
+        recorder = self.recorder()
+        recorder.start_over()
+        self.assertIsNone(recorder.chat)
+        self.assertFalse(self.dir.exists())
+
+    def test_turns_go_to_one_file(self):
+        recorder = self.recorder(replay_of="20260101-000000-aaaaaa")
+        recorder.record("Say hi.", "Hi there!", language="en")
+        first_id = recorder.chat["id"]
+        recorder.record("Next", "Sure", language="es", lookup=True)
+        recorder.record("Cut", "Par", language="es", truncated=True)
+        self.assertEqual(recorder.chat["id"], first_id)
+        self.assertEqual(self.files(), [f"{first_id}.json"])
+        saved = chat_store.load_chat(self.dir, first_id)
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Say hi.", "Hi there!", "Next", "Sure", "Cut", "Par"])
+        self.assertEqual([(m["language"], m["lookup"]) for m in saved["messages"][::2]], [("en", False), ("es", True), ("es", False)])
+        self.assertEqual([m["truncated"] for m in saved["messages"][1::2]], [False, False, True])
+        self.assertEqual((saved["source"], saved["model"], saved["replay_of"]), ("terminal", "m", "20260101-000000-aaaaaa"))
+        self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
+
+    def test_start_over_begins_a_new_file(self):
+        recorder = self.recorder()
+        recorder.record("A", "a", language="en")
+        first_id = recorder.chat["id"]
+        recorder.start_over()
+        recorder.record("A", "a", language="en")  # the same exchange again still gets its own file
+        self.assertNotEqual(recorder.chat["id"], first_id)
+        self.assertEqual(len(self.files()), 2)
+
+    def test_a_chat_deleted_while_open_is_not_saved_again_until_reset(self):
+        recorder = self.recorder()
+        recorder.record("Private", "ok", language="en")
+        first_id = recorder.chat["id"]
+        self.assertTrue(chat_store.delete_chat(self.dir, first_id))
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            recorder.record("Later", "ok", language="en")
+            recorder.record("Even later", "ok", language="en")
+        self.assertEqual(errors.getvalue().count("This chat was deleted"), 1)
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+        recorder.start_over()
+        recorder.record("Fresh", "ok", language="en")
+        (saved,) = [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)]
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Fresh", "ok"])
+        self.assertNotEqual(saved["id"], first_id)
+
+    def test_a_file_removed_by_hand_while_open_is_not_written_again(self):
+        recorder = self.recorder()
+        recorder.record("Private", "ok", language="en")
+        (self.dir / f"{recorder.chat['id']}.json").unlink()
+        with redirect_stderr(io.StringIO()):
+            recorder.record("Later", "ok", language="en")
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_save_failure_warns_once_keeps_the_turns_and_never_raises(self):
+        self.dir.write_text("a file, not a folder")
+        recorder = self.recorder()
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            recorder.record("One", "1", language="en")
+            recorder.record("Two", "2", language="en")
+        self.assertEqual(errors.getvalue().count("Could not save this chat:"), 1)
+        self.assertEqual(len(recorder.chat["messages"]), 4)  # kept in memory
+        # Once the folder works, the next turn writes everything.
+        self.dir.unlink()
+        recorder.record("Three", "3", language="en")
+        self.assertEqual(len(chat_store.load_chat(self.dir, recorder.chat["id"])["messages"]), 6)
+
+    def test_recorder_for(self):
+        self.assertIsNone(chat_store.recorder_for(SimpleNamespace()))
+        self.assertIsNone(chat_store.recorder_for(SimpleNamespace(chats=None)))
+        args = SimpleNamespace(chats=self.dir, model="x", language="es", temperature=0.2, max_tokens=9, think=False, replay_of="r")
+        recorder = chat_store.recorder_for(args)
+        self.assertEqual((recorder.model, recorder.language, recorder.replay_of), ("x", "es", "r"))
+        self.assertEqual(recorder.settings, {"temperature": 0.2, "max_tokens": 9, "think": False})
+        bare = chat_store.recorder_for(SimpleNamespace(chats=self.dir, model="x"))
+        self.assertEqual(bare.settings, {"temperature": None, "max_tokens": None, "think": None})
+        self.assertIsNone(bare.replay_of)
+
+
+def terminal_args(**extra):
+    return SimpleNamespace(prompt=None, model=DEFAULT_MODEL, max_tokens=256, temperature=0.7, think=True, **extra)
+
+
+class TerminalChatTests(TempDirTests):
+    def setUp(self):
+        super().setUp()
+        self.errors = io.StringIO()
+
+    def run_chat(self, inputs, args, replies=()):
+        sent = []
+        replies = iter(replies)
+
+        def stream(args, messages, **_):
+            sent.append(messages[-1]["content"])
+            text = next(replies, "Reply")
+            yield text or "Part"
+            if text is None:
+                raise ReplyTruncated()
+
+        output = io.StringIO()
+        with patch("local_chat.APPROVED_LANGUAGES", LANGUAGES), patch("builtins.input", side_effect=inputs) as read, \
+                patch("local_chat.stream_reply", side_effect=stream), redirect_stdout(output), redirect_stderr(self.errors):
+            self.assertEqual(chat(args), 0)
+        return sent, output.getvalue(), read
+
+    def saved(self):
+        return [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)]
+
+    def test_a_conversation_is_saved(self):
+        self.run_chat(["Hello there", "/language es", "Hola", "/exit"], terminal_args(chats=self.dir, language="en"), ["First", "Segundo"])
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello there", "First", "Hola", "Segundo"])
+        self.assertEqual([m.get("language") for m in saved["messages"][::2]], ["en", "es"])
+        self.assertEqual((saved["title"], saved["source"], saved["model"]), ("Hello there", "terminal", DEFAULT_MODEL))
+        self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
+
+    def test_nothing_is_saved_without_a_chats_folder(self):
+        self.run_chat(["Hello", "/exit"], terminal_args())
+        self.run_chat(["Hello", "/exit"], terminal_args(chats=None))
+        self.assertFalse(self.dir.exists())
+
+    def test_a_one_shot_prompt_is_never_saved(self):
+        args = SimpleNamespace(**{**vars(terminal_args(chats=self.dir)), "prompt": "Hi"})
+        with patch("local_chat.stream_reply", return_value=iter(["Hello"])), redirect_stdout(io.StringIO()):
+            self.assertEqual(chat(args), 0)
+        self.assertFalse(self.dir.exists())
+
+    def test_a_chat_with_no_exchange_leaves_no_file(self):
+        self.run_chat(["/exit"], terminal_args(chats=self.dir))
+        self.run_chat(["/language es", "/reset", "/exit"], terminal_args(chats=self.dir))
+        self.assertFalse(self.dir.exists())
+
+    def test_reset_starts_a_new_chat_file(self):
+        self.run_chat(["Alpha", "/reset", "Beta", "/exit"], terminal_args(chats=self.dir))
+        found = sorted(self.saved(), key=lambda item: item["title"])
+        self.assertEqual([item["title"] for item in found], ["Alpha", "Beta"])
+        self.assertEqual([len(item["messages"]) for item in found], [2, 2])
+
+    def test_a_shortcut_reply_is_saved(self):
+        self.run_chat(["Say hi", "How many letters?", "/exit"], terminal_args(chats=self.dir), ["Hi there!"])
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Say hi", "Hi there!", "How many letters?", "7 letters."])
+
+    def test_a_continued_reply_is_saved_whole(self):
+        self.run_chat(["Story", "/continue", "/exit"], terminal_args(chats=self.dir), [None, "end"])
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "Part\nend"])
+
+    def test_a_long_chat_stays_in_one_file_when_old_turns_no_longer_fit(self):
+        long_reply = "word " * 600
+        prompts = [f"Question {n}" for n in range(6)]
+        args = SimpleNamespace(**{**vars(terminal_args(chats=self.dir)), "max_tokens": 4096})  # leaves room for only a few turns of context
+        sent, _, _ = self.run_chat([*prompts, "/exit"], args, [long_reply] * 6)
+        self.assertEqual(sent, prompts)
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"][::2]], prompts)
+
+    def test_a_cut_off_lookup_counted_in_another_language_keeps_its_own_details(self):
+        with patch("local_chat.knowledge.lookup", return_value=[]):
+            self.run_chat(
+                ["/lookup bicycles", "/language es", "¿Cuántas letras tiene tu última respuesta?", "/exit"], terminal_args(chats=self.dir, language="en"),
+                [None],
+            )
+        (saved,) = self.saved()
+        first, cut, second, counted = saved["messages"]
+        self.assertEqual((first["content"], first["language"], first["lookup"]), ("bicycles", "en", True))
+        self.assertEqual((cut["content"], cut["truncated"]), ("Part", True))
+        self.assertEqual((second["language"], second["lookup"], counted["truncated"]), ("es", False, False))
+
+    def test_awkward_prompts_replay_unchanged(self):
+        saved = chat_store.new_chat(model="m", language="en", source="browser")
+        prompts = [
+            ("line one\n/end\nline three", False), ("  /reset", False), ("/end", False),
+            ("what is a\n  bicycle?", True), ("/language es", False),
+        ]
+        for prompt, lookup in prompts:
+            chat_store.add_turn(saved, prompt, "r", language="en", lookup=lookup)
+        with patch("local_chat.knowledge.lookup", return_value=[]) as lookup:
+            sent, _, _ = self.run_chat(["/exit"], terminal_args(language="en", replay_lines=chat_store.replay_inputs(saved)))
+        self.assertEqual(sent, ["line one\n/end\nline three", "  /reset", "/end", "what is a\n  bicycle?", "/language es"])
+        typed = ["/paste", "  keep spaces", "/end", "/paste", " /end", "/end", "/exit"]
+        self.run_chat(typed, terminal_args(chats=self.dir))
+        (original,) = self.saved()
+        sent, _, _ = self.run_chat(["/exit"], terminal_args(replay_lines=chat_store.replay_inputs(original)))
+        self.assertEqual(sent, ["  keep spaces", " /end"])
+        self.assertEqual(lookup.call_args.args[1], "what is a\n  bicycle?")
+
+    def test_a_lookup_is_marked(self):
+        passages = []
+        with patch("local_chat.knowledge.lookup", return_value=passages):
+            self.run_chat(["/lookup bicycles", "/exit"], terminal_args(chats=self.dir))
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"]][:1], ["bicycles"])
+        self.assertTrue(saved["messages"][0]["lookup"])
+
+    def test_a_save_failure_does_not_stop_the_chat(self):
+        self.dir.write_text("a file, not a folder")
+        sent, _, _ = self.run_chat(["One", "Two", "/exit"], terminal_args(chats=self.dir))
+        self.assertEqual(sent, ["One", "Two"])
+        self.assertEqual(self.errors.getvalue().count("Could not save this chat"), 1)
+
+    def test_replay_lines_come_before_the_keyboard(self):
+        replay = ["First", "/language es", "Segundo", PASTE_COMMAND, "a", "b", PASTE_END]
+        sent, output, read = self.run_chat(
+            ["Mine", "/exit"], terminal_args(chats=self.dir, replay_lines=replay, replay_of="20260101-000000-aaaaaa"),
+        )
+        self.assertEqual(sent, ["First", "Segundo", "a\nb", "Mine"])
+        self.assertEqual(read.call_count, 2)  # only "Mine" and "/exit" were typed
+        self.assertIn("You> First\n", output)
+        self.assertIn("You> /language es\n", output)
+        self.assertIn("... a\n", output)
+        (saved,) = self.saved()
+        self.assertEqual(saved["replay_of"], "20260101-000000-aaaaaa")
+        self.assertEqual([m["content"] for m in saved["messages"][::2]], ["First", "Segundo", "a\nb", "Mine"])
+        self.assertEqual([m["language"] for m in saved["messages"][::2]], ["en", "es", "es", "es"])
+
+    def test_a_saved_chat_replays_to_the_same_messages(self):
+        self.run_chat(
+            ["What is 2+2?", "/language es", PASTE_COMMAND, "line one", "/line two", PASTE_END, "/exit"],
+            terminal_args(chats=self.dir, language="en"),
+        )
+        (original,) = self.saved()
+        lines = chat_store.replay_inputs(original)
+        sent, _, _ = self.run_chat(["/exit"], terminal_args(chats=self.dir, language="en", replay_lines=lines))
+        self.assertEqual(sent, ["What is 2+2?", "line one\n/line two"])
+
+    def test_replay_without_saving(self):
+        sent, _, _ = self.run_chat(["/exit"], terminal_args(chats=None, replay_lines=["Hi"]))
+        self.assertEqual(sent, ["Hi"])
+        self.assertFalse(self.dir.exists())
+
+
+class BrowserTests(TempDirTests):
+    HOST = "127.0.0.1:8000"
+
+    def args(self, **extra):
+        return SimpleNamespace(
+            prompt=None, model="m", max_tokens=256, temperature=0.7, think=True, **{"chats": self.dir, **extra},
+        )
+
+    def request(self, method, path, payload=None, args=None, headers=None):
+        from browser_chat import ChatHandler
+
+        body = json.dumps(payload).encode() if payload is not None else b""
+        sent = {"Host": self.HOST, "Origin": f"http://{self.HOST}", **(headers or {})}
+        if payload is not None:
+            sent.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
+        text = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in sent.items() if v is not None) + "\r\n"
+        client = Mock()
+        client.makefile.return_value = io.BytesIO(text.encode() + body)
+        output = io.BytesIO()
+        client.sendall.side_effect = output.write
+        if not hasattr(self, "server"):
+            self.server = SimpleNamespace(server_port=8000)
+        with patch.object(ChatHandler, "client_gone", Mock(return_value=False)):
+            ChatHandler(client, ("127.0.0.1", 1234), self.server, args=args or self.args())
+        head, _, content = output.getvalue().partition(b"\r\n\r\n")
+        status = int(re.match(rb"HTTP/1\.\d (\d+)", head).group(1))
+        return status, head.decode("latin-1"), content
+
+    def post(self, payload, chunks=("ok",), error=None, args=None):
+        def stream(*_, **__):
+            yield from chunks
+            if error:
+                raise error
+
+        with patch("browser_chat.stream_reply", side_effect=stream), patch("browser_chat.APPROVED_LANGUAGES", LANGUAGES):
+            status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args)
+        self.assertEqual(status, 200)
+        return [json.loads(line) for line in content.splitlines()]
+
+    def test_the_first_turn_creates_a_chat_and_the_done_event_names_it(self):
+        events = self.post({"prompt": " Hello ", "language": "es", "lookup": False})
+        self.assertEqual(events[0], {"text": "ok"})
+        chat_id = events[-1]["chat"]
+        self.assertTrue(chat_store.is_valid_id(chat_id))
+        self.assertEqual(events[-1], {"done": True, "chat": chat_id})
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual((saved["source"], saved["model"], saved["language"], saved["title"]), ("browser", "m", "es", "Hello"))
+        self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
+        self.assertEqual([(m["role"], m["content"]) for m in saved["messages"]], [("user", "Hello"), ("assistant", "ok")])
+        self.assertEqual(saved["messages"][0]["language"], "es")
+        self.assertFalse(saved["messages"][1]["truncated"])
+
+    def test_a_later_turn_with_the_chat_id_is_appended(self):
+        chat_id = self.post({"prompt": "First"})[-1]["chat"]
+        history = [{"role": "user", "content": "First"}, {"role": "assistant", "content": "ok"}]
+        again = self.post({"prompt": "Second", "history": history, "chat": chat_id}, chunks=("two",))
+        self.assertEqual(again[-1]["chat"], chat_id)
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"]], ["First", "ok", "Second", "two"])
+        self.assertEqual(len(self.files()), 1)
+
+    def test_a_lookup_turn_is_marked(self):
+        with patch("browser_chat.lookup", return_value=[]):
+            chat_id = self.post({"prompt": "bicycles", "lookup": True})[-1]["chat"]
+        self.assertTrue(chat_store.load_chat(self.dir, chat_id)["messages"][0]["lookup"])
+
+    def test_the_page_chooses_the_id_of_a_new_chat(self):
+        chosen = "20260101-000000-aaaaaa"
+        events = self.post({"prompt": "Hi", "chat": chosen, "turn": "t1"}, chunks=("Hel",), error=ReplyTruncated("limit"))
+        self.assertEqual(events[-1]["chat"], chosen)
+        # Even if that done event was lost, the continuation goes to the same file.
+        self.post({"prompt": "Hi", "partial": "Hel", "chat": chosen, "turn": "t1"}, chunks=("lo",))
+        self.assertEqual(self.files(), [f"{chosen}.json"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chosen)["messages"]], ["Hi", "Hel\nlo"])
+
+    def test_an_unreadable_chat_is_left_alone_and_a_new_one_starts(self):
+        damaged = "20260101-000000-aaaaaa"
+        self.dir.mkdir()
+        (self.dir / f"{damaged}.json").write_text("{broken", encoding="utf-8")
+        again = self.post({"prompt": "Hi", "chat": damaged})[-1]["chat"]
+        self.assertNotEqual(again, damaged)
+        self.assertEqual((self.dir / f"{damaged}.json").read_text(encoding="utf-8"), "{broken")
+
+    def test_a_briefly_unreadable_chat_is_read_again(self):
+        chat_id = self.post({"prompt": "First"})[-1]["chat"]
+        real_open = open
+        failures = iter([PermissionError("in use")])
+
+        def flaky_open(path, *rest, **options):
+            if str(path).endswith(f"{chat_id}.json") and "w" not in (rest[:1] or ("r",))[0]:
+                error = next(failures, None)
+                if error:
+                    raise error
+            return real_open(path, *rest, **options)
+
+        with patch("builtins.open", side_effect=flaky_open), patch("chat_store.time.sleep"):
+            self.post({"prompt": "Second", "chat": chat_id})
+        self.assertIsNone(next(failures, None))  # the read did fail once
+        self.assertEqual(self.files(), [f"{chat_id}.json"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["First", "Second"])
+
+    def test_continuing_a_lookup_without_its_excerpts_keeps_it_a_lookup(self):
+        with patch("browser_chat.lookup", return_value=[]):
+            chat_id = self.post({"prompt": "bikes", "lookup": True, "turn": "t1"}, error=ReplyTruncated("limit"))[-1]["chat"]
+        self.post({"prompt": "bikes", "partial": "ok", "chat": chat_id, "turn": "t1"})  # the page sends lookup=false here
+        self.assertTrue(chat_store.load_chat(self.dir, chat_id)["messages"][0]["lookup"])
+
+    def test_a_malformed_chat_field_is_a_bad_request(self):
+        for bad in ["../x", "x", 5, ["a"], {"id": 1}, "", True]:
+            with self.subTest(bad=bad):
+                events = self.post({"prompt": "Hi", "chat": bad})
+                self.assertEqual(len(events), 1)
+                self.assertIn("error", events[0])
+        self.assertFalse(self.dir.exists())
+        self.assertEqual(self.post({"prompt": "Hi", "chat": None})[-1].keys(), {"done", "chat"})
+
+    def test_a_truncated_reply_is_saved_and_its_continuation_replaces_it(self):
+        cut = self.post({"prompt": "Story", "turn": "t1"}, chunks=("Once upon",), error=ReplyTruncated("limit"))
+        chat_id = cut[-1]["chat"]
+        self.assertEqual(cut[-1], {"done": True, "truncated": True, "chat": chat_id})
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([(m["content"], m.get("truncated")) for m in saved["messages"]], [("Story", None), ("Once upon", True)])
+        done = self.post({"prompt": "Story", "partial": "Once upon", "chat": chat_id, "turn": "t1"}, chunks=(" a time", ".\n"))
+        self.assertEqual(done[-1], {"done": True, "chat": chat_id})
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([(m["content"], m.get("truncated")) for m in saved["messages"]], [("Story", None), ("Once upon\na time.", False)])
+
+    def test_continuing_a_repeated_question_never_overwrites_the_first_reply(self):
+        chat_id = self.post({"prompt": "Story", "turn": "t1"}, chunks=("First",), error=ReplyTruncated("limit"))[-1]["chat"]
+        # The same question again in a new turn, stopped (so not saved), then continued.
+        self.post({"prompt": "Story", "partial": "Sec", "chat": chat_id, "turn": "t2"}, chunks=("ond",))
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "First", "Story", "Sec\nond"])
+
+    def test_a_reply_restarted_in_another_language_replaces_the_saved_one(self):
+        chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",))[-1]["chat"]
+        self.post({"prompt": "Hello", "language": "es", "chat": chat_id, "turn": "t1"}, chunks=("Hola",))
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hola"])
+        self.assertEqual(saved["messages"][0]["language"], "es")
+
+    def test_a_malformed_turn_field_is_a_bad_request(self):
+        for bad in ["", "a b", "../x", "x" * 65, 5, ["t"]]:
+            with self.subTest(bad=bad):
+                events = self.post({"prompt": "Hi", "turn": bad})
+                self.assertEqual(len(events), 1)
+                self.assertIn("error", events[0])
+
+    def test_a_reply_with_no_text_saves_nothing(self):
+        events = self.post({"prompt": "Hi"}, chunks=(), error=ReplyTruncated("limit"))
+        self.assertEqual([list(event) for event in events], [["error"]])
+        self.assertFalse(self.dir.exists())
+
+    def test_a_shortcut_answer_is_saved(self):
+        events = self.post({"prompt": "How many letters?", "history": HISTORY})
+        chat_id = events[-1]["chat"]
+        self.assertEqual(events, [{"text": "7 letters."}, {"done": True, "chat": chat_id}])
+        self.assertEqual(
+            [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"]], ["How many letters?", "7 letters."],
+        )
+
+    def test_saving_off_adds_no_chat_field_and_no_file(self):
+        for args in (self.args(chats=None), SimpleNamespace(prompt=None, model="m", max_tokens=256, temperature=0.7, think=True)):
+            self.assertEqual(self.post({"prompt": "Hi"}, args=args), [{"text": "ok"}, {"done": True}])
+        self.assertFalse(self.dir.exists())
+
+    def test_a_save_failure_warns_once_and_the_next_save_keeps_the_turn(self):
+        self.dir.write_text("a file, not a folder")
+        args = self.args()
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            first = self.post({"prompt": "Hi"}, args=args)
+            chat_id = first[-1]["chat"]
+            second = self.post({"prompt": "Hi again", "chat": chat_id}, args=args)
+        self.assertEqual(first, [{"text": "ok"}, {"done": True, "chat": chat_id}])
+        self.assertEqual(second, [{"text": "ok"}, {"done": True, "chat": chat_id}])
+        self.assertEqual(errors.getvalue().count("Could not save this chat:"), 1)
+        self.dir.unlink()  # the folder works again
+        self.post({"prompt": "Third", "chat": chat_id}, args=args)
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Hi", "Hi again", "Third"])
+
+    def test_a_chat_deleted_after_a_failed_save_stays_deleted(self):
+        for how in ("browser", "command line"):
+            with self.subTest(how=how):
+                args = self.args()
+                chat_id = self.post({"prompt": "One"}, args=args)[-1]["chat"]
+                with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+                    self.post({"prompt": "Two", "chat": chat_id}, args=args)  # kept in memory only
+                if how == "browser":
+                    status, _, content = self.request("DELETE", f"/api/chats/{chat_id}", args=args)
+                    self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
+                else:
+                    self.assertTrue(chat_store.delete_chat(self.dir, chat_id))
+                events = self.post({"prompt": "Three", "chat": chat_id}, args=args)
+                self.assertEqual(events[-1], {"done": True})  # answered, but not saved
+                self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_continuing_a_deleted_chat_does_not_save_it_again(self):
+        chat_id = self.post({"prompt": "Story", "turn": "t1"}, error=ReplyTruncated("limit"))[-1]["chat"]
+        self.request("DELETE", f"/api/chats/{chat_id}")
+        self.post({"prompt": "Story", "partial": "ok", "chat": chat_id, "turn": "t1"})
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_failed_delete_keeps_turns_held_in_memory(self):
+        chat_id = self.post({"prompt": "One"})[-1]["chat"]
+        with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Two", "chat": chat_id})
+        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_except_chats):
+            self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}")[0], 500)
+        self.post({"prompt": "Three", "chat": chat_id})
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Two", "Three"])
+
+    def test_a_page_id_that_names_a_terminal_chat_starts_a_new_chat(self):
+        terminal = chat_store.new_chat(model="m", language="en", source="terminal")
+        chat_store.add_turn(terminal, "Mine", "r", language="en")
+        chat_store.save_chat(self.dir, terminal)
+        new_id = self.post({"prompt": "Browser", "chat": terminal["id"]})[-1]["chat"]
+        self.assertNotEqual(new_id, terminal["id"])
+        self.assertEqual(len(chat_store.load_chat(self.dir, terminal["id"])["messages"]), 2)
+
+    def test_retrying_a_failed_first_save_never_replaces_another_chat(self):
+        args = self.args()
+        chosen = "20260101-000000-aaaaaa"
+        with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Mine", "chat": chosen}, args=args)  # never written
+        other = chat_store.new_chat(model="m", language="en", source="terminal", chat_id=chosen)
+        chat_store.add_turn(other, "Someone else's", "r", language="en")
+        chat_store.save_chat(self.dir, other)
+        new_id = self.post({"prompt": "Next", "chat": chosen}, args=args)[-1]["chat"]
+        self.assertNotEqual(new_id, chosen)
+        self.assertEqual(chat_store.load_chat(self.dir, chosen)["title"], "Someone else's")
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, new_id)["messages"][::2]], ["Mine", "Next"])
+
+    def test_list_endpoint(self):
+        status, head, content = self.request("GET", "/api/chats")
+        self.assertEqual((status, json.loads(content)), (200, {"saving": True, "chats": []}))
+        self.assertIn("Cache-Control: no-store", head)
+        self.assertIn("application/json", head)
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        _, _, content = self.request("GET", "/api/chats")
+        (found,) = json.loads(content)["chats"]
+        self.assertEqual((found["id"], found["title"], found["messages"], found["source"]), (chat_id, "Hello", 2, "browser"))
+        off = self.args(chats=None)
+        _, _, content = self.request("GET", "/api/chats", args=off)
+        self.assertEqual(json.loads(content), {"saving": False, "chats": []})
+
+    def test_get_one_chat(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        status, head, content = self.request("GET", f"/api/chats/{chat_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("Cache-Control: no-store", head)
+        self.assertEqual(json.loads(content), chat_store.load_chat(self.dir, chat_id))
+        for path in [
+            "/api/chats/20260101-000000-aaaaaa", "/api/chats/..%2Fx", "/api/chats/../x", "/api/chats/x", "/api/chats/",
+            f"/api/chats/{chat_id}/more", f"/api/chats/{chat_id}?x=1",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.request("GET", path)[0], 404)
+        self.assertEqual(self.request("GET", f"/api/chats/{chat_id}", args=self.args(chats=None))[0], 404)
+
+    def test_get_endpoints_check_the_host(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        for path in ("/api/chats", f"/api/chats/{chat_id}"):
+            self.assertEqual(self.request("GET", path, headers={"Host": "evil.example"})[0], 403)
+
+    def test_delete_endpoint(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        status, _, content = self.request("DELETE", f"/api/chats/{chat_id}")
+        self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
+        self.assertEqual(self.files(), [f"{chat_id}.deleted"])
+        status, _, content = self.request("DELETE", f"/api/chats/{chat_id}")
+        self.assertEqual((status, json.loads(content)), (200, {"deleted": False}))
+
+    def test_delete_needs_host_and_origin_and_a_valid_id(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        for headers in ({"Origin": None}, {"Origin": "http://evil.example"}, {"Origin": f"http://localhost:8000"}, {"Host": "evil.example"}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}", headers=headers)[0], 403)
+        for path in ["/api/chats/x", "/api/chats/../x", "/api/chats", "/api/chats/", "/api/chat", "/"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.request("DELETE", path)[0], 404)
+        self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}", args=self.args(chats=None))[0], 404)
+        self.assertEqual(self.files(), [f"{chat_id}.json"])
+        (self.dir / "20260101-000000-aaaaaa.json").write_text('{"not": "a chat"}', encoding="utf-8")
+        self.assertEqual(self.request("DELETE", "/api/chats/20260101-000000-aaaaaa")[0], 404)
+        self.assertTrue((self.dir / "20260101-000000-aaaaaa.json").exists())
+
+
+class CommandLineTests(TempDirTests):
+    def run_main(self, argv, **chat_patch):
+        import main
+
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("sys.argv", ["main.py", *argv]), patch("main.APPROVED_LANGUAGES", LANGUAGES), \
+                patch("main.supports_thinking", return_value=False), patch("main.check_ollama", return_value=False) as ollama, \
+                patch("main.chat", **(chat_patch or {"return_value": 0})) as chat_command, \
+                patch("browser_chat.serve", return_value=0) as serve, redirect_stdout(output), redirect_stderr(errors):
+            code = main.main()
+        return code, chat_command, serve, ollama, output.getvalue(), errors.getvalue()
+
+    def save(self, *turns, **kwargs):
+        saved = self.make(*turns, **kwargs)
+        chat_store.save_chat(self.dir, saved)
+        return saved
+
+    def test_chats_list_show_and_delete(self):
+        first, second = self.save(("Older chat", "Reply one")), self.save(("Newer chat\nmore", "Reply two"))
+        first["updated"], second["updated"] = "2026-01-01T00:00:00Z", "2026-03-01T00:00:00Z"
+        chat_store.save_chat(self.dir, first)
+        chat_store.save_chat(self.dir, second)
+        code, chat_command, serve, ollama, output, errors = self.run_main(["chats", "list", "--chats", str(self.dir)])
+        self.assertEqual(code, 0)
+        self.assertEqual(output.splitlines(), [
+            f"{second['id']}  2026-03-01T00:00:00Z  2 messages  Newer chat",
+            f"{first['id']}  2026-01-01T00:00:00Z  2 messages  Older chat",
+        ])
+        for unused in (chat_command, serve, ollama):
+            unused.assert_not_called()
+        code, *_, output, errors = self.run_main(["chats", "show", second["id"], "--chats", str(self.dir)])
+        self.assertEqual(code, 0)
+        self.assertEqual(output.splitlines()[0], f"{second['id']}  m  en  {second['created']}")
+        self.assertIn(f"{second['id']}  m  en  {second['created']}", output)
+        self.assertIn("You> Newer chat\nmore\n", output)
+        self.assertIn("Bot> Reply two\n", output)
+        code, *_, output, errors = self.run_main(["chats", "delete", first["id"], "--chats", str(self.dir)])
+        self.assertEqual((code, output, errors), (0, f"Deleted {first['id']}.\n", ""))
+        self.assertEqual([item["id"] for item in chat_store.list_chats(self.dir)], [second["id"]])
+
+    def test_chats_list_of_an_empty_folder(self):
+        code, *_, output, _ = self.run_main(["chats", "list", "--chats", str(self.dir)])
+        self.assertEqual((code, output), (0, f"No saved chats in {self.dir}.\n"))
+
+    def test_chats_uses_the_environment_folder(self):
+        saved = self.save(("Hi", "Hello"))
+        os.environ[chat_store.CHATS_ENV] = str(self.dir)
+        code, *_, output, _ = self.run_main(["chats", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn(saved["id"], output)
+
+    def test_chats_errors_exit_1(self):
+        for argv in (["show", "20260101-000000-aaaaaa"], ["delete", "20260101-000000-aaaaaa"], ["show", "../x"], ["delete", "nope"]):
+            with self.subTest(argv=argv):
+                code, _, _, _, output, errors = self.run_main(["chats", *argv, "--chats", str(self.dir)])
+                self.assertEqual((code, output), (1, ""))
+                self.assertTrue(errors)
+        code, _, _, _, _, errors = self.run_main(["chats", "show", "--chats", str(self.dir)])
+        self.assertEqual(code, 2)
+        with self.assertRaises(SystemExit):
+            with redirect_stderr(io.StringIO()):
+                self.run_main(["chats", "wipe"])
+
+    def test_saving_is_on_for_the_interactive_chat_and_the_browser(self):
+        _, chat_command, *_ = self.run_main(["chat", "--chats", str(self.dir)])
+        self.assertEqual(chat_command.call_args.args[0].chats, self.dir)
+        os.environ[chat_store.CHATS_ENV] = str(self.dir)
+        _, chat_command, *_ = self.run_main(["chat"])
+        self.assertEqual(chat_command.call_args.args[0].chats, self.dir)
+        _, _, serve, *_ = self.run_main(["web", "--no-browser"])
+        self.assertEqual(serve.call_args.args[0].chats, self.dir)
+        del os.environ[chat_store.CHATS_ENV]
+        _, chat_command, *_ = self.run_main(["chat"])
+        self.assertEqual(chat_command.call_args.args[0].chats, chat_store.DEFAULT_CHATS_DIR)
+
+    def test_no_save_and_one_shot_runs_do_not_save(self):
+        for argv in (["chat", "--no-save"], ["chat", "--prompt", "Hi"], ["chat", "--stdin"], ["chat", "--prompt", "Hi", "--chats", str(self.dir)]):
+            with self.subTest(argv=argv), patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"Hi"))):
+                _, chat_command, *_ = self.run_main(argv)
+                self.assertIsNone(chat_command.call_args.args[0].chats)
+        _, _, serve, *_ = self.run_main(["web", "--no-browser", "--no-save"])
+        self.assertIsNone(serve.call_args.args[0].chats)
+
+    def test_defaults_are_unchanged(self):
+        _, chat_command, *_ = self.run_main(["chat"])
+        args = chat_command.call_args.args[0]
+        self.assertEqual((args.model, args.language, args.replay), (DEFAULT_MODEL, "en", None))
+        self.assertFalse(hasattr(args, "replay_lines"))
+        _, chat_command, *_ = self.run_main(["chat", "--model", "other", "--language", "es"])
+        self.assertEqual((chat_command.call_args.args[0].model, chat_command.call_args.args[0].language), ("other", "es"))
+        with self.assertRaises(SystemExit):
+            with redirect_stderr(io.StringIO()):
+                self.run_main(["chat", "--model", " "])
+
+    def test_replay_uses_the_saved_model_and_language(self):
+        saved = self.save(("Hola", "r"), model="saved-model", language="es")
+        saved["messages"][0]["language"] = "es"
+        chat_store.add_turn(saved, "Back in English", "r", language="en")
+        chat_store.save_chat(self.dir, saved)
+        code, chat_command, _, _, output, _ = self.run_main(["chat", "--replay", saved["id"], "--chats", str(self.dir)])
+        self.assertEqual(code, 0)
+        args = chat_command.call_args.args[0]
+        self.assertEqual((args.model, args.language, args.replay_of), ("saved-model", "es", saved["id"]))
+        self.assertEqual(args.replay_lines, ["Hola", "/language en", "Back in English"])
+        self.assertEqual(args.chats, self.dir)
+        self.assertEqual(output, f"Replaying chat {saved['id']}: 4 messages with saved-model.\n")
+
+    def test_replay_flags_override_the_saved_chat(self):
+        saved = self.make(("Hola", "r"), model="saved-model", language="es")
+        saved["messages"][0]["language"] = "es"
+        chat_store.save_chat(self.dir, saved)
+        _, chat_command, *_ = self.run_main(
+            ["chat", "--replay", saved["id"], "--chats", str(self.dir), "--model", "mine", "--language", "pt"],
+        )
+        args = chat_command.call_args.args[0]
+        self.assertEqual((args.model, args.language), ("mine", "pt"))
+        self.assertEqual(args.replay_lines, ["/language es", "Hola"])  # the terminal starts in pt
+
+    def test_replay_of_a_missing_chat_stops_before_ollama(self):
+        for replay in ("20260101-000000-aaaaaa", "../x"):
+            with self.subTest(replay=replay):
+                code, chat_command, _, ollama, output, errors = self.run_main(
+                    ["chat", "--replay", replay, "--chats", str(self.dir)],
+                )
+                self.assertEqual((code, output), (1, ""))
+                self.assertTrue(errors)
+                chat_command.assert_not_called()
+                ollama.assert_not_called()
+
+    def test_replay_cannot_be_combined_with_a_prompt(self):
+        for extra in (["--prompt", "Hi"], ["--stdin"]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                self.run_main(["chat", "--replay", "20260101-000000-aaaaaa", *extra])
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_replay_runs_the_real_chat(self):
+        saved = self.save(("Hello", "r"), ("Second", "r"))
+        sent = []
+        with patch("local_chat.stream_reply", side_effect=lambda args, messages, **_: sent.append(messages[-1]["content"]) or iter(["Again"])), \
+                patch("builtins.input", side_effect=["/exit"]):
+            code, *_, output, _ = self.run_main(["chat", "--replay", saved["id"], "--chats", str(self.dir)], side_effect=chat)
+        self.assertEqual(code, 0)
+        self.assertEqual(sent, ["Hello", "Second"])
+        self.assertIn("You> Hello", output)
+        copies = [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir) if item["id"] != saved["id"]]
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0]["replay_of"], saved["id"])
+        self.assertEqual([m["content"] for m in copies[0]["messages"]], ["Hello", "Again", "Second", "Again"])
+
+
+if __name__ == "__main__":
+    unittest.main()

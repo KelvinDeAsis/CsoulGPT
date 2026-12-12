@@ -15,9 +15,11 @@ function clipTitle(prompt, segmenter = titleSegmenter) {
 
 const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
 
-function buildRequestBody({prompt, history, partial, language, lookup}) {
+function buildRequestBody({prompt, history, partial, language, lookup, chat, turnId}) {
   const request = {prompt, history: [], partial, language};
   if (lookup === true) request.lookup = true;
+  if (typeof chat === 'string') request.chat = chat;  // the saved chat this turn belongs to
+  if (typeof turnId === 'string') request.turn = turnId;  // a continued or restarted turn replaces its saved reply
   const emptyBody = JSON.stringify(request);
   const encoder = new TextEncoder();
   let size = encoder.encode(emptyBody).length;
@@ -35,7 +37,14 @@ function buildRequestBody({prompt, history, partial, language, lookup}) {
   return start === history.length ? emptyBody : JSON.stringify({...request, history: history.slice(start)});
 }
 
-if (typeof module !== 'undefined') module.exports = {buildRequestBody, clipTitle};
+// A saved chat id, made here so the first reply's file is known even if its done event never arrives.
+function newChatId(date = new Date()) {
+  const time = date.toISOString();
+  const random = Array.from(crypto.getRandomValues(new Uint8Array(3)), byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${time.slice(0, 10).replaceAll('-', '')}-${time.slice(11, 19).replaceAll(':', '')}-${random}`;
+}
+
+if (typeof module !== 'undefined') module.exports = {buildRequestBody, clipTitle, newChatId};
 else startChat();
 
 function startChat() {
@@ -61,7 +70,7 @@ function startChat() {
   let lookupAvailable = false;
 
   function newChat() {
-    return {turns: [], draft: '', busy: false, controller: null, language: 'en'};
+    return {turns: [], draft: '', busy: false, controller: null, language: 'en', savedId: newChatId()};
   }
 
   function languageTag(code) {
@@ -424,7 +433,7 @@ function startChat() {
       // A reply that was retried without excerpts continues without them too.
       const lookup = turn.lookup && !(turn.answer && turn.withoutExcerpts);
       const body = buildRequestBody({
-        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup,
+        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup, chat: chat.savedId, turnId: turn.id,
       });
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -453,6 +462,7 @@ function startChat() {
               if (!segment) throw new Error('The model returned no answer. Try again.');
               appendSegment(turn, segment);
               turn.truncated = Boolean(event.truncated);
+              if (typeof event.chat === 'string') chat.savedId = event.chat;
               const {suggest} = event;
               if (allowSuggestion && chat.language === turn.language && typeof suggest === 'string' &&
                   Object.hasOwn(LANGUAGES, suggest) && suggest !== turn.language) {
@@ -508,11 +518,18 @@ function startChat() {
     }
   });
 
+  function newTurnId() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
   function sendDraft(lookup) {
     const prompt = active.draft.trim();
     if (!prompt || active.busy) return;
     if (!active.turns.length) chats.unshift(active);
-    const turn = {prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language, lookup};
+    const turn = {
+      id: newTurnId(), prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language, lookup,
+    };
     active.turns.push(turn);
     active.draft = input.value = '';
     requestReply(active, turn, {allowSuggestion: true});

@@ -1,0 +1,449 @@
+"""Saved chats: one small JSON file per conversation, kept on this computer.
+
+Standard library only. Nothing here talks to the network or to the model. A chat is a plain dict
+(see new_chat); save_chat writes it as <id>.json, atomically, so a crash never leaves a half file.
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import threading
+import time
+
+from terminal_input import PASTE_COMMAND, PASTE_END
+
+
+CHATS_ENV = "CSOULGPT_CHATS"
+DEFAULT_CHATS_DIR = Path(__file__).resolve().parent / "chats"
+FORMAT = "csoulgpt-chat"
+VERSION = 1
+TITLE_LIMIT = 60
+ID_PATTERN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
+LOOKUP_COMMAND = "/lookup"
+# Reentrant, so a caller can hold it around a load-change-save of one chat. Reads take it too:
+# on Windows a file another thread has open cannot be replaced.
+LOCK = threading.RLock()
+
+
+class ChatStoreError(Exception):
+    """A saved chat cannot be used: bad id, missing or unreadable file, or an unknown format."""
+
+
+class ChatMissing(ChatStoreError):
+    """There is no file for this chat id."""
+
+
+class ChatDeleted(ChatStoreError):
+    """The chat was deleted, so its id is never written again."""
+
+
+def chats_dir(explicit=None, environ=os.environ):
+    """The folder for saved chats: the explicit path, else CSOULGPT_CHATS, else the chats folder next to the app."""
+    if explicit:
+        return Path(explicit).expanduser()
+    configured = environ.get(CHATS_ENV)
+    if configured and configured.strip():
+        return Path(configured).expanduser()
+    return DEFAULT_CHATS_DIR
+
+
+def now():
+    """The current UTC time as ISO 8601 with a Z, to the second."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_valid_id(chat_id):
+    return isinstance(chat_id, str) and ID_PATTERN.fullmatch(chat_id) is not None
+
+
+def new_id():
+    return f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+
+
+def _marker(directory, chat_id):
+    """The empty file that records a deleted chat id. It holds no text from the chat."""
+    return _path(directory, chat_id).with_suffix(".deleted")
+
+
+def _path(directory, chat_id):
+    """The file of a chat. The id is checked first, so no other text ever reaches the path."""
+    if not is_valid_id(chat_id):
+        raise ChatStoreError("That is not a saved chat id.")
+    return Path(directory) / f"{chat_id}.json"
+
+
+def new_chat(*, model, language, source, settings=None, replay_of=None, chat_id=None):
+    """Start a chat in memory. Nothing is written until save_chat.
+
+    chat_id is an id the browser page chose for the chat; otherwise a new one is made.
+    """
+    stamp = now()
+    return {
+        "format": FORMAT,
+        "version": VERSION,
+        "id": chat_id if is_valid_id(chat_id) else new_id(),
+        "title": "",
+        "created": stamp,
+        "updated": stamp,
+        "source": source,
+        "model": model,
+        "language": language,
+        "settings": dict(settings or {}),
+        "replay_of": replay_of,
+        "messages": [],
+    }
+
+
+def make_title(prompt):
+    """The first line of the first message, at most TITLE_LIMIT characters, with an ellipsis where cut."""
+    lines = prompt.strip().splitlines()
+    line = lines[0].strip() if lines else ""
+    return line if len(line) <= TITLE_LIMIT else line[:TITLE_LIMIT - 1].rstrip() + "…"
+
+
+TURN_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def is_valid_turn_id(turn_id):
+    return isinstance(turn_id, str) and TURN_ID.fullmatch(turn_id) is not None
+
+
+def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, turn_id=None):
+    """Add one user message and the reply to it.
+
+    turn_id names a browser turn. When a user message with that id is already saved, the turn
+    was continued or restarted in another language, so its reply is replaced instead.
+    """
+    stamp = now()
+    messages = chat["messages"]
+    for i in range(len(messages) - 2, -1, -2):
+        if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
+            # A lookup reply continued without its excerpts was still a lookup.
+            messages[i].update(language=language, lookup=bool(messages[i].get("lookup")) or lookup)
+            messages[i + 1].update(content=reply, time=stamp, truncated=truncated)
+            break
+    else:
+        user = {"role": "user", "content": prompt, "time": stamp, "language": language, "lookup": lookup}
+        if turn_id is not None:
+            user["turn"] = turn_id
+        messages.append(user)
+        messages.append({"role": "assistant", "content": reply, "time": stamp, "truncated": truncated})
+    if not chat.get("title"):
+        chat["title"] = make_title(prompt)
+    chat["updated"] = stamp
+    return chat
+
+
+REPLACE_TRIES = 20  # Windows refuses to replace a file another program has open; it is usually brief
+LOCK_FILE = ".lock"
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock_file(handle):
+        handle.seek(0)
+        while True:  # LK_LOCK itself waits about 10 seconds before it gives up
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError as error:
+                if error.errno != 36:  # EDEADLOCK: still locked after those tries
+                    raise
+
+    def _unlock_file(handle):
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock_file(handle):
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+    def _unlock_file(handle):
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _folder_lock(directory):
+    """Hold the chats folder against every other save and delete, in this program and in others.
+
+    The terminal, the browser server and the chats command can all run at once, so a lock
+    inside one program is not enough: the lock is on a file in the folder, which the operating
+    system releases if the program dies.
+    """
+    with LOCK:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(directory / LOCK_FILE, "a+b") as handle:
+            _lock_file(handle)
+            try:
+                yield
+            finally:
+                _unlock_file(handle)
+
+
+def _retry_locked(action):
+    """Run action, again for a while if Windows says another program has the file open."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.05)
+
+
+def _write_temporary(directory, stem, chat):
+    """Write the chat to a new temporary file that only this user can read (on Linux and macOS)."""
+    while True:
+        temporary = directory / f"{stem}.{secrets.token_hex(4)}.tmp"
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with open(descriptor, "w", encoding="utf-8", newline="\n") as file:
+                json.dump(chat, file, ensure_ascii=False, indent=1)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        return temporary
+
+
+def save_chat(directory, chat, *, new=False):
+    """Write the chat as <id>.json: to a temporary file in the same folder, then into place.
+
+    With new, the chat has never been saved: if another file already has its id, it gets a new
+    id rather than replacing that file. Raises ChatDeleted when the id was deleted;
+    ChatStoreError for a bad id; and OSError (or ValueError for text that cannot be encoded)
+    when the file cannot be written. On an error the old file, if any, is left as it was. The
+    whole save holds the folder lock, so no delete or other save can come in between.
+    """
+    target = _path(directory, chat.get("id"))
+    directory = target.parent
+    with _folder_lock(directory):
+        while new and (target.exists() or _marker(directory, target.stem).exists()):
+            chat["id"] = new_id()
+            target = _path(directory, chat["id"])
+        if _marker(directory, target.stem).exists():
+            raise ChatDeleted(f"Saved chat {target.stem} was deleted.")
+        temporary = _write_temporary(directory, target.stem, chat)
+        try:
+            _retry_locked(lambda: os.replace(temporary, target))
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+
+
+_MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
+
+
+def _valid_message(message, index):
+    return (
+        isinstance(message, dict)
+        and message.get("role") == ("assistant" if index % 2 else "user")
+        and isinstance(message.get("content"), str)
+        and all(isinstance(message[key], kind) for key, kind in _MESSAGE_FIELDS.items() if key in message)
+    )
+
+
+def _check(chat, chat_id):
+    """Raise ChatStoreError unless chat has the shape this app writes."""
+    if not isinstance(chat, dict) or chat.get("format") != FORMAT:
+        raise ChatStoreError(f"{chat_id} is not a CsoulGPT saved chat.")
+    if chat.get("version") != VERSION:
+        raise ChatStoreError(f"Saved chat {chat_id} has version {chat.get('version')!r}; this app reads version {VERSION}.")
+    damaged = (
+        chat.get("id") != chat_id
+        or not all(isinstance(chat.get(key), str) for key in ("title", "created", "updated", "source", "model", "language"))
+        or not isinstance(chat.get("replay_of"), (str, type(None)))
+        or not isinstance(chat.get("settings"), dict)
+        or not isinstance(chat.get("messages"), list)
+        or len(chat["messages"]) % 2
+        or not all(_valid_message(message, i) for i, message in enumerate(chat["messages"]))
+    )
+    if damaged:
+        raise ChatStoreError(f"Saved chat {chat_id} is damaged.")
+
+
+def load_chat(directory, chat_id):
+    path = _path(directory, chat_id)
+    with LOCK:  # a reader holding the file open would stop a save from replacing it on Windows
+        for attempt in range(REPLACE_TRIES):
+            try:
+                with open(path, encoding="utf-8") as file:
+                    chat = json.load(file)
+                break
+            except FileNotFoundError:
+                raise ChatMissing(f"There is no saved chat {chat_id}.") from None
+            except PermissionError as error:  # on Windows, briefly, while another program has it open
+                if attempt == REPLACE_TRIES - 1:
+                    raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+                time.sleep(0.05)
+            except (OSError, ValueError, RecursionError) as error:  # ValueError covers bad JSON and bad UTF-8
+                raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+    _check(chat, chat_id)
+    return chat
+
+
+def summary(chat):
+    return {
+        "id": chat["id"],
+        "title": chat["title"],
+        "created": chat["created"],
+        "updated": chat["updated"],
+        "source": chat["source"],
+        "model": chat["model"],
+        "language": chat["language"],
+        "messages": len(chat["messages"]),
+    }
+
+
+def list_chats(directory):
+    """Summaries of the saved chats, newest first. Files that cannot be read are skipped."""
+    try:
+        paths = [path for path in Path(directory).glob("*.json") if is_valid_id(path.stem)]
+    except OSError:
+        return []
+    found = []
+    for path in paths:
+        try:
+            found.append(summary(load_chat(directory, path.stem)))
+        except ChatStoreError:
+            continue
+    found.sort(key=lambda item: (item["updated"], item["id"]), reverse=True)
+    return found
+
+
+def is_deleted(directory, chat_id):
+    return _marker(directory, chat_id).exists()
+
+
+def mark_deleted(directory, chat_id):
+    """Record that chat_id was deleted, so no save writes it again."""
+    marker = _marker(directory, chat_id)
+    with _folder_lock(marker.parent):
+        marker.touch()
+
+
+def delete_chat(directory, chat_id):
+    """Delete one saved chat. False when there was none.
+
+    The id is marked deleted, so a chat still open in the terminal or the browser is not saved
+    again. The file and the marker change together under the folder lock: a failed delete
+    leaves both as they were. Raises ChatStoreError when the file is not a saved chat, so no
+    other file is ever removed.
+    """
+    path = _path(directory, chat_id)
+    if not path.parent.is_dir():
+        return False
+    with _folder_lock(path.parent):
+        try:
+            load_chat(directory, chat_id)
+        except ChatStoreError:
+            if path.exists():
+                raise
+            return False
+        marker = _marker(directory, chat_id)
+        marker.touch()
+        try:
+            _retry_locked(path.unlink)
+        except BaseException:
+            marker.unlink(missing_ok=True)
+            raise
+    return True
+
+
+def replay_inputs(chat, language=None):
+    """Terminal input lines that send the chat's user messages again, in order.
+
+    language is the reply language the terminal starts in; it defaults to the chat's own.
+    A /language line comes before a message that was sent in another language. A lookup is
+    sent as /lookup followed by its text. A message of several lines, or one that starts with
+    "/", goes in a /paste block as a single item, so none of its lines can end the block or be
+    taken for a command. An item may hold line breaks: the terminal never types one, but the
+    chat reads it as the whole message.
+    """
+    current = language or chat.get("language") or "en"
+    lines = []
+    for message in chat["messages"]:
+        if message.get("role") != "user":
+            continue
+        wanted = message.get("language") or current
+        if wanted != current:
+            lines.append(f"/language {wanted}")
+            current = wanted
+        text = message["content"]
+        if message.get("lookup"):
+            lines.append(f"{LOOKUP_COMMAND} {text}")
+        elif ("\n" in text or text != text.strip() or text.lstrip().startswith("/")) and text != PASTE_END:
+            # Typed lines lose their outer spaces and can be commands; a paste keeps the text as it is.
+            # The chat sends a typed /end as text, and as a paste item it would end the block.
+            lines += [PASTE_COMMAND, text, PASTE_END]
+        else:
+            lines.append(text)
+    return lines
+
+
+class Recorder:
+    """Saves a terminal chat turn by turn."""
+
+    def __init__(self, directory, *, model, language, settings, replay_of=None):
+        self.directory = Path(directory)
+        self.model, self.language, self.settings, self.replay_of = model, language, settings, replay_of
+        self.chat = None
+        self.written = False  # whether the chat's file has been written
+        self.deleted = False  # the chat was deleted while open, so it is not saved again
+        self.warned = False
+
+    def start_over(self):
+        """Begin a new chat with the next turn (the user typed /reset)."""
+        self.chat, self.written, self.deleted = None, False, False
+
+    def record(self, prompt, reply, *, language, lookup=False, truncated=False):
+        """Add a finished turn and save the chat. Never raises.
+
+        A failed save keeps the turn in memory, so the next save writes it too. A chat that was
+        deleted while it was open is not saved again until /reset starts a new one.
+        """
+        if self.deleted:
+            return
+        try:
+            if self.written and not (self.directory / f"{self.chat['id']}.json").exists():
+                raise ChatDeleted("its file is gone")
+            new = self.chat is None
+            if new:
+                self.chat = new_chat(
+                    model=self.model, language=self.language, source="terminal",
+                    settings=self.settings, replay_of=self.replay_of,
+                )
+            add_turn(self.chat, prompt, reply, language=language, lookup=lookup, truncated=truncated)
+            save_chat(self.directory, self.chat, new=new or not self.written)
+            self.written = True
+        except ChatDeleted:
+            self.deleted, self.chat = True, None
+            print("This chat was deleted, so it is no longer saved. Type /reset to start a new saved chat.", file=sys.stderr)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            if not self.warned:
+                self.warned = True
+                print(f"Could not save this chat: {error}", file=sys.stderr)
+
+
+def recorder_for(args):
+    """A Recorder for the terminal chat when args.chats is a folder, else None (saving is off)."""
+    directory = getattr(args, "chats", None)
+    if directory is None:
+        return None
+    settings = {
+        "temperature": getattr(args, "temperature", None),
+        "max_tokens": getattr(args, "max_tokens", None),
+        "think": getattr(args, "think", None),
+    }
+    return Recorder(
+        directory, model=getattr(args, "model", None), language=getattr(args, "language", "en"),
+        settings=settings, replay_of=getattr(args, "replay_of", None),
+    )
