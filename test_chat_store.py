@@ -255,6 +255,15 @@ class StoreTests(TempDirTests):
                 chat_store.save_chat(self.dir, saved)
         self.assertEqual(self.files(), [f"{saved['id']}.json"])
 
+    def test_a_delete_removes_what_a_killed_save_left_behind(self):
+        saved = self.make(("Private words", "r"))
+        chat_store.save_chat(self.dir, saved)
+        leftover = self.dir / f"{saved['id']}.0badf00d.tmp"
+        leftover.write_text(json.dumps(saved), encoding="utf-8")  # a save killed before its replace
+        self.assertTrue(chat_store.delete_chat(self.dir, saved["id"]))
+        self.assertFalse(leftover.exists())
+        self.assertNotIn("Private words", "".join(p.read_text(encoding="utf-8") for p in self.dir.iterdir()))
+
     def test_a_failed_delete_keeps_the_chat_savable(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
@@ -477,6 +486,12 @@ class RecorderTests(TempDirTests):
         self.dir.unlink()
         recorder.record("Three", "3", language="en")
         self.assertEqual(len(chat_store.load_chat(self.dir, recorder.chat["id"])["messages"]), 6)
+
+    def test_a_chat_starts_in_the_language_of_its_first_turn(self):
+        recorder = self.recorder(language="en")
+        recorder.record("Hola", "Hola", language="es")  # after /language es, or /language es then /reset
+        self.assertEqual(recorder.chat["language"], "es")
+        self.assertEqual(chat_store.replay_inputs(recorder.chat, "es"), ["Hola"])
 
     def test_recorder_for(self):
         self.assertIsNone(chat_store.recorder_for(SimpleNamespace()))
@@ -895,6 +910,35 @@ class BrowserTests(TempDirTests):
         self.post({"prompt": "Hi"})
         self.assertGreater(time.monotonic() - started, 0.5)
         self.assertEqual(holder.wait(timeout=20), 0)
+
+    def test_a_chat_that_could_not_be_locked_stays_one_chat(self):
+        chat_id = self.post({"prompt": "One"})[-1]["chat"]
+        with patch("chat_store.locked", side_effect=OSError("folder busy")), redirect_stderr(io.StringIO()):
+            self.assertEqual(self.post({"prompt": "Two", "chat": chat_id})[-1]["chat"], chat_id)
+        self.post({"prompt": "Three", "chat": chat_id})
+        self.assertEqual(self.files(), [f"{chat_id}.json"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Two", "Three"])
+
+    def test_turns_held_after_a_lock_failure_are_dropped_when_the_chat_is_deleted(self):
+        chat_id = self.post({"prompt": "One"})[-1]["chat"]
+        with patch("chat_store.locked", side_effect=OSError("folder busy")), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Two", "chat": chat_id})
+        self.assertTrue(chat_store.delete_chat(self.dir, chat_id))  # from the command line
+        self.assertEqual(self.post({"prompt": "Three", "chat": chat_id})[-1], {"done": True})
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+        self.assertEqual(self.files(), [f"{chat_id}.json"])  # only the deleted note
+
+    def test_a_held_turn_never_drops_a_turn_another_server_saved(self):
+        chat_id = self.post({"prompt": "One"})[-1]["chat"]
+        first_server = self.server
+        with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Two", "chat": chat_id})  # held in this server's memory
+        self.server = SimpleNamespace(server_port=8000)  # another web server on the same folder
+        self.post({"prompt": "Three", "chat": chat_id})
+        self.server = first_server
+        self.post({"prompt": "Four", "chat": chat_id})
+        saved = [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]]
+        self.assertEqual(sorted(saved), ["Four", "One", "Three", "Two"])
 
     def test_list_endpoint(self):
         status, head, content = self.request("GET", "/api/chats")

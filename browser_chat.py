@@ -145,7 +145,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         if chat_id is None:
             self.send_error(404)
             return
-        unsaved = self.server.__dict__.setdefault("unsaved_chats", {})
+        unsaved = self.server.__dict__.setdefault("unsaved_turns", {})
         try:
             with chat_store.locked(self.saving_to()):
                 held = unsaved.pop(chat_id, None)  # turns kept in memory after a failed save
@@ -167,58 +167,55 @@ class ChatHandler(BaseHTTPRequestHandler):
         """Save a finished turn in its chat and return the done event's chat field ({} when nothing was saved).
 
         reply is the whole reply; for a continuation, the text sent before it plus the new text.
-        A failure is reported once on stderr and does not stop the reply. The chat is then kept
-        in memory under its id, which the page still gets, so the next save writes this turn too.
+        A failure is reported once on stderr and does not stop the reply. Only the turns that were
+        not saved are then kept in memory, and the next save adds them to the chat as it is on
+        disk at that time, so a turn another program saved meanwhile is kept and a chat deleted
+        meanwhile stays deleted.
         """
         directory = self.saving_to()
         if directory is None:
             return {}
-        unsaved = self.server.__dict__.setdefault("unsaved_chats", {})  # id: (chat, whether its file was written)
-        changed = None  # (chat, written) once this turn is in it
-
-        def with_turn(saved, written, chat_id):
-            if saved is None:
-                settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
-                saved, written = chat_store.new_chat(
-                    model=getattr(self.args, "model", None), language=turn.language, source="browser", settings=settings,
-                    chat_id=chat_id,
-                ), False
-            chat_store.add_turn(
-                saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
-                turn_id=turn.turn_id,
-            )
-            return saved, written
-
+        unsaved = self.server.__dict__.setdefault("unsaved_turns", {})  # chat id: turns not yet on disk
+        this_turn = {
+            "prompt": turn.prompt, "reply": reply, "language": turn.language, "lookup": turn.lookup,
+            "truncated": truncated, "turn_id": turn.turn_id,
+        }
+        chat_id = turn.chat or chat_store.new_id()
+        pending = None
         try:
             # Held from load to save, so another program saving or deleting this chat waits.
             with chat_store.locked(directory):
-                saved, written = unsaved.pop(turn.chat, (None, False))
-                chat_id = turn.chat
-                if saved is None and chat_id:
-                    try:
-                        saved, written = chat_store.load_chat(directory, chat_id), True
-                        if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
-                            saved, written, chat_id = None, False, None
-                    except chat_store.ChatMissing:
-                        pass  # the page's own new id: the chat starts with this turn
-                    except chat_store.ChatDeleted:
-                        raise
-                    except chat_store.ChatStoreError:
-                        chat_id = None  # damaged or unreadable: leave that file alone
-                changed = with_turn(saved, written, chat_id)
-                chat_store.save_chat(directory, changed[0], new=not changed[1])
-                return {"chat": changed[0]["id"]}
+                pending = [*unsaved.pop(chat_id, []), this_turn]
+                saved = None
+                try:
+                    saved = chat_store.load_chat(directory, chat_id)
+                    if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
+                        saved = None
+                except chat_store.ChatMissing:
+                    pass  # the page's own new id: the chat starts with these turns
+                except chat_store.ChatDeleted:
+                    return {}  # deleted while the page still had it open: its turns are not saved again
+                except chat_store.ChatStoreError:
+                    pass  # damaged or unreadable: leave that file alone and start another
+                new = saved is None
+                if new:
+                    settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
+                    saved = chat_store.new_chat(
+                        model=getattr(self.args, "model", None), language=pending[0]["language"], source="browser",
+                        settings=settings, chat_id=chat_id,
+                    )
+                for each in pending:
+                    chat_store.add_turn(saved, **each)
+                chat_store.save_chat(directory, saved, new=new)
+                return {"chat": saved["id"]}
         except chat_store.ChatDeleted:
-            return {}  # deleted while the page still had it open: its turns are not saved again
+            return {}
         except (OSError, ValueError) as error:
-            if changed is None:  # the folder could not even be locked: keep the turn in memory anyway
-                saved, written = unsaved.pop(turn.chat, (None, False))
-                changed = with_turn(saved, written, turn.chat)
-            unsaved[changed[0]["id"]] = changed
+            unsaved[chat_id] = pending if pending is not None else [*unsaved.pop(chat_id, []), this_turn]
             if not getattr(self.args, "save_warned", False):
                 self.args.save_warned = True
                 print(f"Could not save this chat: {error}", file=sys.stderr)
-            return {"chat": changed[0]["id"]}
+            return {"chat": chat_id}
 
     def read_request(self):
         """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts, turn).

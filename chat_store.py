@@ -258,7 +258,17 @@ def save_chat(directory, chat, *, new=False):
         _replace(directory, target, chat)
 
 
+def _remove_temporaries(directory, chat_id):
+    """Remove what a save that was killed before it finished left behind for this chat.
+
+    Only called while holding the folder lock, when no save of it can be running.
+    """
+    for leftover in Path(directory).glob(f"{chat_id}.*.tmp"):
+        leftover.unlink(missing_ok=True)
+
+
 def _replace(directory, target, data):
+    _remove_temporaries(directory, target.stem)
     temporary = _write_temporary(directory, target.stem, data)
     try:
         _retry_locked(lambda: os.replace(temporary, target))
@@ -432,8 +442,8 @@ class Recorder:
                 raise ChatDeleted("its file is gone")
             new = self.chat is None
             if new:
-                self.chat = new_chat(
-                    model=self.model, language=self.language, source="terminal",
+                self.chat = new_chat(  # it starts in the language of its first turn, also after /reset
+                    model=self.model, language=language, source="terminal",
                     settings=self.settings, replay_of=self.replay_of,
                 )
             add_turn(self.chat, prompt, reply, language=language, lookup=lookup, truncated=truncated)
