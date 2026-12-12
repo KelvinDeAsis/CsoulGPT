@@ -19,6 +19,16 @@ LANGUAGES = ("en", "es", "zh", "pt")
 HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
 
 
+REAL_UNLINK = Path.unlink
+
+
+def unlink_except_chats(path, *args, **kwargs):
+    """Path.unlink that fails for chat files, as when another program has one open on Windows."""
+    if path.suffix == ".json":
+        raise PermissionError("in use")
+    return REAL_UNLINK(path, *args, **kwargs)
+
+
 class TempDirTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -181,6 +191,46 @@ class StoreTests(TempDirTests):
         self.assertFalse(chat_store.delete_chat(self.dir, saved["id"]))
         self.assertFalse(chat_store.delete_chat(self.dir.parent / "nowhere", saved["id"]))
         self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_deleted_id_is_never_written_again(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        chat_store.delete_chat(self.dir, saved["id"])
+        self.assertEqual(self.files(), [f"{saved['id']}.deleted"])
+        self.assertEqual((self.dir / f"{saved['id']}.deleted").read_bytes(), b"")  # no text from the chat
+        with self.assertRaises(chat_store.ChatDeleted):
+            chat_store.save_chat(self.dir, saved)
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+        again = self.make(("New", "r"))
+        again["id"] = saved["id"]
+        chat_store.save_chat(self.dir, again, new=True)  # a new chat with that id gets another one
+        self.assertNotEqual(again["id"], saved["id"])
+
+    def test_a_delete_during_a_save_wins(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        real = os.replace
+
+        def replace_after_another_program_deletes(*paths):
+            # Another process (no shared lock) deletes the chat just before this save lands.
+            (self.dir / f"{saved['id']}.deleted").touch()
+            (self.dir / f"{saved['id']}.json").unlink()
+            real(*paths)
+
+        chat_store.add_turn(saved, "More", "r", language="en")
+        with patch("chat_store.os.replace", side_effect=replace_after_another_program_deletes):
+            with self.assertRaises(chat_store.ChatDeleted):
+                chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [f"{saved['id']}.deleted"])
+
+    def test_a_failed_delete_keeps_the_chat_savable(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_except_chats):
+            with self.assertRaises(PermissionError):
+                chat_store.delete_chat(self.dir, saved["id"])
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        chat_store.save_chat(self.dir, saved)
 
     def test_delete_never_removes_a_file_that_is_not_a_saved_chat(self):
         self.dir.mkdir()
@@ -357,15 +407,30 @@ class RecorderTests(TempDirTests):
         self.assertNotEqual(recorder.chat["id"], first_id)
         self.assertEqual(len(self.files()), 2)
 
-    def test_a_chat_deleted_while_open_goes_on_in_a_new_file(self):
+    def test_a_chat_deleted_while_open_is_not_saved_again_until_reset(self):
         recorder = self.recorder()
         recorder.record("Private", "ok", language="en")
         first_id = recorder.chat["id"]
         self.assertTrue(chat_store.delete_chat(self.dir, first_id))
-        recorder.record("Later", "ok", language="en")
-        self.assertNotEqual(recorder.chat["id"], first_id)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            recorder.record("Later", "ok", language="en")
+            recorder.record("Even later", "ok", language="en")
+        self.assertEqual(errors.getvalue().count("This chat was deleted"), 1)
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+        recorder.start_over()
+        recorder.record("Fresh", "ok", language="en")
         (saved,) = [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)]
-        self.assertEqual([m["content"] for m in saved["messages"]], ["Later", "ok"])
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Fresh", "ok"])
+        self.assertNotEqual(saved["id"], first_id)
+
+    def test_a_file_removed_by_hand_while_open_is_not_written_again(self):
+        recorder = self.recorder()
+        recorder.record("Private", "ok", language="en")
+        (self.dir / f"{recorder.chat['id']}.json").unlink()
+        with redirect_stderr(io.StringIO()):
+            recorder.record("Later", "ok", language="en")
+        self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_a_save_failure_warns_once_keeps_the_turns_and_never_raises(self):
         self.dir.write_text("a file, not a folder")
@@ -729,14 +794,43 @@ class BrowserTests(TempDirTests):
         self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Hi", "Hi again", "Third"])
 
     def test_a_chat_deleted_after_a_failed_save_stays_deleted(self):
-        args = self.args()
-        chat_id = self.post({"prompt": "One"}, args=args)[-1]["chat"]
+        for how in ("browser", "command line"):
+            with self.subTest(how=how):
+                args = self.args()
+                chat_id = self.post({"prompt": "One"}, args=args)[-1]["chat"]
+                with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+                    self.post({"prompt": "Two", "chat": chat_id}, args=args)  # kept in memory only
+                if how == "browser":
+                    status, _, content = self.request("DELETE", f"/api/chats/{chat_id}", args=args)
+                    self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
+                else:
+                    self.assertTrue(chat_store.delete_chat(self.dir, chat_id))
+                events = self.post({"prompt": "Three", "chat": chat_id}, args=args)
+                self.assertEqual(events[-1], {"done": True})  # answered, but not saved
+                self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_continuing_a_deleted_chat_does_not_save_it_again(self):
+        chat_id = self.post({"prompt": "Story", "turn": "t1"}, error=ReplyTruncated("limit"))[-1]["chat"]
+        self.request("DELETE", f"/api/chats/{chat_id}")
+        self.post({"prompt": "Story", "partial": "ok", "chat": chat_id, "turn": "t1"})
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_failed_delete_keeps_turns_held_in_memory(self):
+        chat_id = self.post({"prompt": "One"})[-1]["chat"]
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
-            self.post({"prompt": "Two", "chat": chat_id}, args=args)  # kept in memory only
-        status, _, content = self.request("DELETE", f"/api/chats/{chat_id}", args=args)
-        self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
-        self.post({"prompt": "Three", "chat": chat_id}, args=args)
-        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["Three"])
+            self.post({"prompt": "Two", "chat": chat_id})
+        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_except_chats):
+            self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}")[0], 500)
+        self.post({"prompt": "Three", "chat": chat_id})
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Two", "Three"])
+
+    def test_a_page_id_that_names_a_terminal_chat_starts_a_new_chat(self):
+        terminal = chat_store.new_chat(model="m", language="en", source="terminal")
+        chat_store.add_turn(terminal, "Mine", "r", language="en")
+        chat_store.save_chat(self.dir, terminal)
+        new_id = self.post({"prompt": "Browser", "chat": terminal["id"]})[-1]["chat"]
+        self.assertNotEqual(new_id, terminal["id"])
+        self.assertEqual(len(chat_store.load_chat(self.dir, terminal["id"])["messages"]), 2)
 
     def test_retrying_a_failed_first_save_never_replaces_another_chat(self):
         args = self.args()
@@ -787,7 +881,7 @@ class BrowserTests(TempDirTests):
         chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
         status, _, content = self.request("DELETE", f"/api/chats/{chat_id}")
         self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
-        self.assertEqual(self.files(), [])
+        self.assertEqual(self.files(), [f"{chat_id}.deleted"])
         status, _, content = self.request("DELETE", f"/api/chats/{chat_id}")
         self.assertEqual((status, json.loads(content)), (200, {"deleted": False}))
 
