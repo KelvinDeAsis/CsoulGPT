@@ -213,6 +213,9 @@ class StoreTests(TempDirTests):
             (json.dumps({**saved, "messages": saved["messages"][::-1]}), "roles out of order"),
             (json.dumps({**saved, "messages": [saved["messages"][0], {"role": "assistant", "content": 5}]}), "content not text"),
             (json.dumps({**saved, "messages": [1, 2]}), "messages not objects"),
+            (json.dumps({**saved, "messages": [{**saved["messages"][0], "lookup": "false"}, saved["messages"][1]]}), "lookup as text"),
+            (json.dumps({**saved, "messages": [{**saved["messages"][0], "language": 1}, saved["messages"][1]]}), "language as a number"),
+            (json.dumps({**saved, "messages": [saved["messages"][0], {**saved["messages"][1], "truncated": 1}]}), "truncated as a number"),
             ("[" * 100000 + "]" * 100000, "nested too deep"),
         ]:
             with self.subTest(why=why):
@@ -309,6 +312,8 @@ class ReplayInputsTests(TempDirTests):
         self.assertEqual(self.inputs(("/lookup tricky", "en", False)), [PASTE_COMMAND, "/lookup tricky", PASTE_END])
         self.assertEqual(self.inputs(("  /reset", "en", False)), [PASTE_COMMAND, "  /reset", PASTE_END])
         self.assertEqual(self.inputs((PASTE_END, "en", False)), [PASTE_END])  # the chat sends /end as text
+        self.assertEqual(self.inputs((" /end", "en", False)), [PASTE_COMMAND, " /end", PASTE_END])
+        self.assertEqual(self.inputs(("  keep spaces ", "en", False)), [PASTE_COMMAND, "  keep spaces ", PASTE_END])
 
     def test_assistant_messages_are_not_replayed(self):
         saved = self.make(("A", "answer one"), ("B", "answer two"))
@@ -489,6 +494,11 @@ class TerminalChatTests(TempDirTests):
         with patch("local_chat.knowledge.lookup", return_value=[]) as lookup:
             sent, _, _ = self.run_chat(["/exit"], terminal_args(language="en", replay_lines=chat_store.replay_inputs(saved)))
         self.assertEqual(sent, ["line one\n/end\nline three", "  /reset", "/end", "what is a\n  bicycle?", "/language es"])
+        typed = ["/paste", "  keep spaces", "/end", "/paste", " /end", "/end", "/exit"]
+        self.run_chat(typed, terminal_args(chats=self.dir))
+        (original,) = self.saved()
+        sent, _, _ = self.run_chat(["/exit"], terminal_args(replay_lines=chat_store.replay_inputs(original)))
+        self.assertEqual(sent, ["  keep spaces", " /end"])
         self.assertEqual(lookup.call_args.args[1], "what is a\n  bicycle?")
 
     def test_a_lookup_is_marked(self):
@@ -602,14 +612,46 @@ class BrowserTests(TempDirTests):
             chat_id = self.post({"prompt": "bicycles", "lookup": True})[-1]["chat"]
         self.assertTrue(chat_store.load_chat(self.dir, chat_id)["messages"][0]["lookup"])
 
-    def test_an_unknown_or_unreadable_chat_starts_a_new_one(self):
-        missing = "20260101-000000-aaaaaa"
-        new_id = self.post({"prompt": "Hi", "chat": missing})[-1]["chat"]
-        self.assertNotEqual(new_id, missing)
-        (self.dir / f"{missing}.json").write_text("{broken", encoding="utf-8")
-        again = self.post({"prompt": "Hi", "chat": missing})[-1]["chat"]
-        self.assertNotIn(again, (missing, new_id))
-        self.assertEqual((self.dir / f"{missing}.json").read_text(encoding="utf-8"), "{broken")
+    def test_the_page_chooses_the_id_of_a_new_chat(self):
+        chosen = "20260101-000000-aaaaaa"
+        events = self.post({"prompt": "Hi", "chat": chosen, "turn": "t1"}, chunks=("Hel",), error=ReplyTruncated("limit"))
+        self.assertEqual(events[-1]["chat"], chosen)
+        # Even if that done event was lost, the continuation goes to the same file.
+        self.post({"prompt": "Hi", "partial": "Hel", "chat": chosen, "turn": "t1"}, chunks=("lo",))
+        self.assertEqual(self.files(), [f"{chosen}.json"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chosen)["messages"]], ["Hi", "Hel\nlo"])
+
+    def test_an_unreadable_chat_is_left_alone_and_a_new_one_starts(self):
+        damaged = "20260101-000000-aaaaaa"
+        self.dir.mkdir()
+        (self.dir / f"{damaged}.json").write_text("{broken", encoding="utf-8")
+        again = self.post({"prompt": "Hi", "chat": damaged})[-1]["chat"]
+        self.assertNotEqual(again, damaged)
+        self.assertEqual((self.dir / f"{damaged}.json").read_text(encoding="utf-8"), "{broken")
+
+    def test_a_briefly_unreadable_chat_is_read_again(self):
+        chat_id = self.post({"prompt": "First"})[-1]["chat"]
+        real_open = open
+        failures = iter([PermissionError("in use")])
+
+        def flaky_open(path, *rest, **options):
+            if str(path).endswith(f"{chat_id}.json") and "w" not in (rest[:1] or ("r",))[0]:
+                error = next(failures, None)
+                if error:
+                    raise error
+            return real_open(path, *rest, **options)
+
+        with patch("builtins.open", side_effect=flaky_open), patch("chat_store.time.sleep"):
+            self.post({"prompt": "Second", "chat": chat_id})
+        self.assertIsNone(next(failures, None))  # the read did fail once
+        self.assertEqual(self.files(), [f"{chat_id}.json"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["First", "Second"])
+
+    def test_continuing_a_lookup_without_its_excerpts_keeps_it_a_lookup(self):
+        with patch("browser_chat.lookup", return_value=[]):
+            chat_id = self.post({"prompt": "bikes", "lookup": True, "turn": "t1"}, error=ReplyTruncated("limit"))[-1]["chat"]
+        self.post({"prompt": "bikes", "partial": "ok", "chat": chat_id, "turn": "t1"})  # the page sends lookup=false here
+        self.assertTrue(chat_store.load_chat(self.dir, chat_id)["messages"][0]["lookup"])
 
     def test_a_malformed_chat_field_is_a_bad_request(self):
         for bad in ["../x", "x", 5, ["a"], {"id": 1}, "", True]:
@@ -685,6 +727,29 @@ class BrowserTests(TempDirTests):
         self.post({"prompt": "Third", "chat": chat_id}, args=args)
         saved = chat_store.load_chat(self.dir, chat_id)
         self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Hi", "Hi again", "Third"])
+
+    def test_a_chat_deleted_after_a_failed_save_stays_deleted(self):
+        args = self.args()
+        chat_id = self.post({"prompt": "One"}, args=args)[-1]["chat"]
+        with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Two", "chat": chat_id}, args=args)  # kept in memory only
+        status, _, content = self.request("DELETE", f"/api/chats/{chat_id}", args=args)
+        self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
+        self.post({"prompt": "Three", "chat": chat_id}, args=args)
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["Three"])
+
+    def test_retrying_a_failed_first_save_never_replaces_another_chat(self):
+        args = self.args()
+        chosen = "20260101-000000-aaaaaa"
+        with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Mine", "chat": chosen}, args=args)  # never written
+        other = chat_store.new_chat(model="m", language="en", source="terminal", chat_id=chosen)
+        chat_store.add_turn(other, "Someone else's", "r", language="en")
+        chat_store.save_chat(self.dir, other)
+        new_id = self.post({"prompt": "Next", "chat": chosen}, args=args)[-1]["chat"]
+        self.assertNotEqual(new_id, chosen)
+        self.assertEqual(chat_store.load_chat(self.dir, chosen)["title"], "Someone else's")
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, new_id)["messages"][::2]], ["Mine", "Next"])
 
     def test_list_endpoint(self):
         status, head, content = self.request("GET", "/api/chats")

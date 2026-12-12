@@ -5,7 +5,7 @@
 - **What it does:** every terminal or browser conversation is saved as one small JSON file. You can list, open, delete and replay saved chats. The coming UI gets a chat history from this.
 - **Where:** a `chats` folder next to the app, the same way `packs` holds knowledge packs. It is git-ignored, so chats never reach GitHub. `CSOULGPT_CHATS` or `--chats PATH` picks another folder.
 - **On by default** for the terminal chat and the browser, because the UI needs a history. `--no-save` turns it off for a session. One-shot `--prompt` / `--stdin` never saves, so scripts and evals leave no files.
-- **Privacy:** files stay on this computer. Nothing is sent anywhere. On Linux/macOS the folder is private to your user account; on Windows it inherits the permissions of the folder around it.
+- **Privacy:** files stay on this computer. Nothing is sent anywhere. On Linux/macOS the folder is private to your user account; on Windows, current Python versions limit a new folder to your account plus SYSTEM and administrators (checked with Python 3.13.7).
 - **Replay:** `python main.py chat --replay <id>` sends a saved chat's messages again, in order, with its saved model and language, to reproduce a bug. The replay saves as a new chat that points back to the original.
 - **Not included:** search inside chats, renaming, export, encryption, a history panel in the browser (that is UI work).
 - **Cost:** no new dependencies. No change to prompts or replies, so no eval re-run is needed.
@@ -44,7 +44,7 @@ File per chat: `<dir>/<id>.json`, UTF-8, `ensure_ascii=False`, indent 1. Id: `YY
 - Terminal `chat()`: recorder created from `args` (`getattr(args, "chats", None)`; None = off, so existing tests and one-shot runs do not save); record after each completed reply and after a shortcut reply; `/reset` starts a new chat; replay lines read before `input()`.
 - `browser_chat.py`: optional `chat` id in the request; after `done`, save the turn and send `chat: <id>` in the done event. `GET /api/chats`, `GET /api/chats/<id>`, `DELETE /api/chats/<id>` (same Host/Origin checks as today).
 - `main.py`: `--chats PATH`, `--no-save`, `chat --replay ID`, `chats list|show|delete` (no Ollama check).
-- `web/chat.js`: remember the `chat` id from `done`, send it back, forget it on a new chat.
+- `web/chat.js`: makes the chat id when a chat starts (same format as the server's) and a turn id per message, sends both with every request, and adopts a different id if `done` names one.
 - `.gitignore`: `chats/`.
 
 ### Measurements

@@ -295,13 +295,13 @@ The app prints `Replaying chat <id>: <n> messages with <model>.`, then each save
 
 - `/language xx` before a message that was sent in a different language.
 - `/lookup <text>` for a message that was a lookup.
-- A `/paste` block for a message with several lines or one that starts with `/`. The whole message is passed in as one piece after `... `, so none of its lines can end the block or run as a command.
+- A `/paste` block for a message with several lines, spaces at either end, or a leading `/`. The whole message is passed in as one piece after `... `, so none of its lines can end the block or run as a command.
 
 `--language` only sets the language the replay starts in: a saved message sent in another language still switches to it first, as it did in the original chat. When the saved lines run out, the chat continues from the keyboard. The replay is saved as a new chat whose `replay_of` is the original id, unless `--no-save` is used. The original is not changed.
 
 ### Browser
 
-Each browser chat gets one file. The server sends the chat id back with the finished reply, and the page sends it with the next message, so a chat's turns go into the same file. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. Each message the page sends also carries a turn id. When a cut-off reply is continued, or a reply is restarted in another language, the saved reply for that turn is replaced, so the file matches the page.
+Each browser chat gets one file. The page makes the chat id when the chat starts and sends it with every message, so a chat's turns go into the same file even if a reply's last event never arrives. In the rare case that the id is already taken, the server picks another and sends it back with the finished reply. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. Each message the page sends also carries a turn id. When a cut-off reply is continued, or a reply is restarted in another language, the saved reply for that turn is replaced, so the file matches the page.
 
 The local server has three endpoints for saved chats. They are only for the local page. The two `GET` requests check the Host header, as the page's other `GET` requests do. `DELETE` checks both Host and Origin, as `POST /api/chat` does.
 
@@ -321,7 +321,7 @@ Chat files stay on this computer. The app sends them nowhere. Your messages stil
 
 - A terminal reply that stops at the token limit is saved once `/continue` finishes it, or when a letter count asks about it (then it is marked `"truncated": true`). A cut-off reply you move on from is not saved, because it is not part of the conversation either.
 - A browser reply that you stop before it finishes is not saved. If you continue it later, the whole reply is saved then.
-- A chat deleted while it is still open in the terminal goes on in a new file. The deleted turns are not written again.
+- A chat deleted while it is still open goes on with only the turns after the delete: the terminal starts a new file, and the browser starts the file again under the same id. The deleted turns are not written again.
 - `chats delete` and `DELETE /api/chats/<id>` refuse a file that is not a saved chat, even when its name looks like one.
 - The app has no search inside chats, no renaming, no export and no encryption.
 - If a save fails, the chat goes on. The app prints one warning, `Could not save this chat: ...`, to stderr, keeps the turns in memory, and writes them with the next save that works. In the browser that memory lasts until the server stops.
