@@ -6,7 +6,7 @@ This is the full guide to the browser app and the command line. For setup, see t
 
 Start the app with `./Start-CsoulGPT.cmd` or `python .\main.py web`.
 
-The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. Chats remain in the active browser tab and are cleared when it is refreshed or closed.
+The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. The chat list in the sidebar belongs to the open tab and is cleared when it is refreshed or closed. The chats themselves are also saved to disk; see [Saved chats](#saved-chats).
 
 Select **Look it up** beside Send to search the optional [offline knowledge pack](../README.md#offline-knowledge) with your draft. Enter and Send still start a normal reply. The button is disabled while a reply is running, when the draft is empty, or when the pack is unavailable. Its tooltip explains pack errors. The source note appears as plain text under the reply. Retry, Continue, and “Reply in <language>” keep the lookup.
 
@@ -201,3 +201,126 @@ Sometimes the excerpts are on topic but do not hold the answer, and the model sa
 The pack is English only. Spanish and Chinese chats search with the words the user typed and keep the selected reply language. Re-ranking left the answer-in-top-three results at 1 of 10 Spanish questions and 0 of 10 Chinese questions. It can only reorder what keyword search finds in the English pack. For the Chinese questions, keyword search found no candidates. A live Spanish chat lookup replied in Spanish on December 8, 2026.
 
 The local server accepts an optional JSON boolean `lookup` on `POST /api/chat`. The first event of a successful lookup request contains `{"sources": [titles], "note": "..."}` with the titles used and the plain-text note. When the reply is retried without its excerpts, a second event `{"sources": [], "note": "...", "without_excerpts": true}` arrives before any text. `GET /api/knowledge` reports `available`, `message`, and `rerank`. The status line appears in `rerank` and at the end of `message`.
+
+## Saved chats
+
+The terminal chat and the browser save each conversation as one JSON file on this computer. The files are for looking back at a chat and for replaying it to reproduce a problem. One-shot `--prompt` and `--stdin` runs never save, so scripts and evaluations leave no files.
+
+### What a file holds
+
+The file is named `<id>.json`. The id is the UTC start time plus six random hex characters, such as `20261212-185154-051174`. The title is the first line of the first message, cut to 60 characters.
+
+```json
+{
+ "format": "csoulgpt-chat",
+ "version": 1,
+ "id": "20261212-185154-051174",
+ "title": "What is a haiku?",
+ "created": "2026-12-12T18:51:54Z",
+ "updated": "2026-12-12T18:51:54Z",
+ "source": "browser",
+ "model": "lfm2.5:8b",
+ "language": "en",
+ "settings": {"temperature": 0.7, "max_tokens": 2048, "think": true},
+ "replay_of": null,
+ "messages": [
+  {"role": "user", "content": "What is a haiku?", "time": "2026-12-12T18:51:54Z", "language": "en", "lookup": false},
+  {"role": "assistant", "content": "A haiku is a short Japanese poem of three lines.", "time": "2026-12-12T18:51:54Z", "truncated": false}
+ ]
+}
+```
+
+Each user message keeps the reply language it was sent in and whether it was a lookup. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list.
+
+### Where they live
+
+Chats go in the `chats` folder next to the app. Git ignores it. To use another folder, set `CSOULGPT_CHATS` or pass `--chats PATH` to `chat`, `web` or `chats`. The flag wins over the variable.
+
+```powershell
+$env:CSOULGPT_CHATS = "D:\my-chats"
+python -B main.py chat --chats D:\other-chats
+```
+
+The folder is created on the first save.
+
+### Turn saving off
+
+Saving is on by default for `chat` and `web`. Add `--no-save` to leave one session unsaved.
+
+```powershell
+python -B main.py chat --no-save
+python -B main.py web --no-save
+```
+
+### List, show and delete
+
+The `chats` command does not start or check Ollama.
+
+```powershell
+python -B main.py chats list
+python -B main.py chats show 20261212-185147-791fe5
+python -B main.py chats delete 20261212-185147-791fe5
+```
+
+`list` prints the newest chat first, with the id, last update, message count and title.
+
+```text
+20261212-185154-051174  2026-12-12T18:51:54Z  2 messages  What is a haiku?
+20261212-185147-791fe5  2026-12-12T18:51:47Z  6 messages  I just started learning guitar. Any tips?
+```
+
+`show` prints the id, model, language and start time, then the messages.
+
+```text
+20261212-185147-791fe5  lfm2.5:8b  en  2026-12-12T18:51:47Z
+You> I just started learning guitar. Any tips?
+Bot> Start with a few open chords and practise a little every day.
+You> How long should I practise each day?
+Bot> Fifteen to thirty minutes is a good start.
+You> ¿Y cómo cambio las cuerdas?
+Bot> Afloja la cuerda, quítala y pon una nueva.
+```
+
+`delete` prints `Deleted <id>.` and removes the file. An unknown id prints `There is no saved chat <id>.`, and a malformed id prints `That is not a saved chat id.` Both exit with code 1. With no saved chats, `list` prints `No saved chats in <folder>.`
+
+### Replay a chat
+
+```powershell
+python -B main.py chat --replay 20261212-185147-791fe5
+```
+
+Replay needs Ollama, like any chat. It sends the saved user messages again, in order, with the saved model and the chat's starting language. `--model` and `--language` override them. `--replay` cannot be combined with `--prompt` or `--stdin`.
+
+The app prints `Replaying chat <id>: <n> messages with <model>.`, then each saved line appears after `You> ` as if it were typed. These lines are rebuilt from the file:
+
+- `/language xx` before a message that was sent in a different language.
+- `/lookup <text>` for a message that was a lookup.
+- A `/paste` block for a message with several lines or one that starts with `/`. Its lines appear after `... `.
+
+When the saved lines run out, the chat continues from the keyboard. The replay is saved as a new chat whose `replay_of` is the original id, unless `--no-save` is used. The original is not changed.
+
+### Browser
+
+Each browser chat gets one file. The server sends the chat id back with the finished reply, and the page sends it with the next message, so a chat's turns go into the same file. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. If a token-limit reply is continued, the saved reply is replaced by the longer one.
+
+The local server has three endpoints for saved chats. They are only for the local page and the same Host and Origin checks apply.
+
+| Request | Result |
+| --- | --- |
+| `GET /api/chats` | `{"saving": true, "chats": [...]}` with the same summaries as `chats list`. `saving` is `false` and the list is empty when `--no-save` is used. |
+| `GET /api/chats/<id>` | The whole chat file. 404 if there is none or saving is off. |
+| `DELETE /api/chats/<id>` | `{"deleted": true}`, or `false` if there was no such chat. 404 for a malformed id or when saving is off. |
+
+The page has no history panel yet.
+
+### Privacy
+
+Chat files stay on this computer. The app sends them nowhere. On Linux and macOS the folder is created with owner-only permissions (mode 0700). On Windows it inherits the permissions of the folder it is created in. The files are plain text and are not encrypted. Delete them with `chats delete` or by removing the folder, and use `--no-save` for a chat you do not want kept.
+
+### Limits
+
+- A terminal reply that stops at the token limit is saved only after `/continue` finishes it. Until then it is not in the file.
+- A message with a pasted line that is exactly `/end` cannot be replayed correctly, because that line ends the paste block early.
+- A browser reply that you stop before it finishes is not saved.
+- The app has no search inside chats, no renaming, no export and no encryption.
+- If a save fails, the chat goes on. The app prints one warning, `Could not save this chat: ...`, to stderr.

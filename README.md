@@ -107,6 +107,17 @@ The app uses `--pack PATH` first, then `CSOULGPT_PACK`, then the last `.sqlite` 
 
 In the browser, select **Look it up** beside Send. In the terminal, type `/lookup <question>`. The other lookup options are in [docs/usage.md](docs/usage.md#offline-knowledge-lookup).
 
+## Saved chats
+
+Terminal and browser chats are saved as small JSON files in `chats/` next to the app. Git ignores the folder, and nothing leaves the computer.
+
+- Each file holds the messages, the reply language of each message, whether it was a lookup, the model, the settings, and timestamps.
+- Use `CSOULGPT_CHATS` or `--chats PATH` to keep them elsewhere. `--no-save` turns saving off for a session.
+- One-shot `--prompt` and `--stdin` runs never save.
+- `python -B main.py chats list`, `chats show <id>` and `chats delete <id>` manage them. `python -B main.py chat --replay <id>` sends a saved chat's messages again.
+
+Details are in [docs/usage.md](docs/usage.md#saved-chats).
+
 ## Project layout
 
 | Path | What it does |
@@ -116,6 +127,7 @@ In the browser, select **Look it up** beside Send. In the terminal, type `/looku
 | `local_chat.py` | Conversation core: prompts, reply language, context budget, Ollama streaming, retries, and output cleanup |
 | `knowledge.py` | Builds the knowledge pack, searches it, and re-ranks the results |
 | `terminal_input.py` | Multi-line paste and piped input for the terminal |
+| `chat_store.py` | Saves, lists, loads, deletes and replays chats as JSON files in `chats/` |
 | `web/` | The chat page and its Markdown renderer |
 | `Start-CsoulGPT.cmd` | Windows launcher that checks the setup and opens the browser |
 | `evaluate_chat.py`, `evaluate_knowledge.py`, `input_battery.py`, `benchmark.py` | Live evaluations that run against Ollama |

@@ -5,7 +5,7 @@
 - **What it does:** every terminal or browser conversation is saved as one small JSON file. You can list, open, delete and replay saved chats. The coming UI gets a chat history from this.
 - **Where:** a `chats` folder next to the app, the same way `packs` holds knowledge packs. It is git-ignored, so chats never reach GitHub. `CSOULGPT_CHATS` or `--chats PATH` picks another folder.
 - **On by default** for the terminal chat and the browser, because the UI needs a history. `--no-save` turns it off for a session. One-shot `--prompt` / `--stdin` never saves, so scripts and evals leave no files.
-- **Privacy:** files stay on this computer. Nothing is sent anywhere. On Linux/macOS the folder is private to your user account; on Windows it inherits your user folder's permissions.
+- **Privacy:** files stay on this computer. Nothing is sent anywhere. On Linux/macOS the folder is private to your user account; on Windows it inherits the permissions of the folder around it.
 - **Replay:** `python main.py chat --replay <id>` sends a saved chat's messages again, in order, with its saved model and language, to reproduce a bug. The replay saves as a new chat that points back to the original.
 - **Not included:** search inside chats, renaming, export, encryption, a history panel in the browser (that is UI work).
 - **Cost:** no new dependencies. No change to prompts or replies, so no eval re-run is needed.
