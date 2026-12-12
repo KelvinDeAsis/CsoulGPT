@@ -65,11 +65,6 @@ def new_id():
     return f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
 
 
-def _marker(directory, chat_id):
-    """The empty file that records a deleted chat id. It holds no text from the chat."""
-    return _path(directory, chat_id).with_suffix(".deleted")
-
-
 def _path(directory, chat_id):
     """The file of a chat. The id is checked first, so no other text ever reaches the path."""
     if not is_valid_id(chat_id):
@@ -168,22 +163,51 @@ else:
         fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+_lock_depth = 0  # how many locked() blocks this program is inside; only the thread holding LOCK changes it
+
+
 @contextmanager
-def _folder_lock(directory):
+def locked(directory):
     """Hold the chats folder against every other save and delete, in this program and in others.
 
     The terminal, the browser server and the chats command can all run at once, so a lock
     inside one program is not enough: the lock is on a file in the folder, which the operating
-    system releases if the program dies.
+    system releases if the program dies. A caller that loads, changes and saves a chat holds
+    it around all three; the save inside takes it again without waiting. Creates the folder.
     """
+    global _lock_depth
     with LOCK:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with open(directory / LOCK_FILE, "a+b") as handle:
-            _lock_file(handle)
+        if _lock_depth:
+            _lock_depth += 1
             try:
                 yield
             finally:
+                _lock_depth -= 1
+            return
+        directory = Path(directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(directory / LOCK_FILE, "a+b") as handle:
+            _lock_file(handle)
+            _lock_depth = 1
+            try:
+                yield
+            finally:
+                _lock_depth = 0
                 _unlock_file(handle)
+
+
+def _tombstone(chat_id):
+    """What a deleted chat's file holds instead: no text from the chat, only that it was deleted."""
+    return {"format": FORMAT, "version": VERSION, "id": chat_id, "deleted": True}
+
+
+def _is_tombstone(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and data.get("format") == FORMAT and data.get("deleted") is True
 
 
 def _retry_locked(action):
@@ -225,18 +249,22 @@ def save_chat(directory, chat, *, new=False):
     """
     target = _path(directory, chat.get("id"))
     directory = target.parent
-    with _folder_lock(directory):
-        while new and (target.exists() or _marker(directory, target.stem).exists()):
+    with locked(directory):
+        while new and target.exists():
             chat["id"] = new_id()
             target = _path(directory, chat["id"])
-        if _marker(directory, target.stem).exists():
+        if _is_tombstone(target):
             raise ChatDeleted(f"Saved chat {target.stem} was deleted.")
-        temporary = _write_temporary(directory, target.stem, chat)
-        try:
-            _retry_locked(lambda: os.replace(temporary, target))
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
+        _replace(directory, target, chat)
+
+
+def _replace(directory, target, data):
+    temporary = _write_temporary(directory, target.stem, data)
+    try:
+        _retry_locked(lambda: os.replace(temporary, target))
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 _MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
@@ -286,6 +314,8 @@ def load_chat(directory, chat_id):
                 time.sleep(0.05)
             except (OSError, ValueError, RecursionError) as error:  # ValueError covers bad JSON and bad UTF-8
                 raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+    if isinstance(chat, dict) and chat.get("format") == FORMAT and chat.get("deleted") is True:
+        raise ChatDeleted(f"Saved chat {chat_id} was deleted.")
     _check(chat, chat_id)
     return chat
 
@@ -319,42 +349,27 @@ def list_chats(directory):
     return found
 
 
-def is_deleted(directory, chat_id):
-    return _marker(directory, chat_id).exists()
-
-
-def mark_deleted(directory, chat_id):
-    """Record that chat_id was deleted, so no save writes it again."""
-    marker = _marker(directory, chat_id)
-    with _folder_lock(marker.parent):
-        marker.touch()
-
-
-def delete_chat(directory, chat_id):
+def delete_chat(directory, chat_id, *, unsaved=False):
     """Delete one saved chat. False when there was none.
 
-    The id is marked deleted, so a chat still open in the terminal or the browser is not saved
-    again. The file and the marker change together under the folder lock: a failed delete
-    leaves both as they were. Raises ChatStoreError when the file is not a saved chat, so no
-    other file is ever removed.
+    The file is replaced, in one step, by a short note that the chat was deleted. It holds no
+    text from the chat, and no save writes that id again, so a chat still open in the terminal
+    or the browser stays deleted. A failed or interrupted delete leaves the chat as it was.
+    With unsaved, a chat that has no file yet (its turns are only in memory) is marked deleted
+    too. Raises ChatStoreError when the file is not a saved chat, so no other file is changed.
     """
     path = _path(directory, chat_id)
-    if not path.parent.is_dir():
+    if not unsaved and not path.parent.is_dir():
         return False
-    with _folder_lock(path.parent):
+    with locked(path.parent):
         try:
             load_chat(directory, chat_id)
-        except ChatStoreError:
-            if path.exists():
-                raise
+        except ChatDeleted:
             return False
-        marker = _marker(directory, chat_id)
-        marker.touch()
-        try:
-            _retry_locked(path.unlink)
-        except BaseException:
-            marker.unlink(missing_ok=True)
-            raise
+        except ChatMissing:
+            if not unsaved:
+                return False
+        _replace(path.parent, path, _tombstone(chat_id))
     return True
 
 

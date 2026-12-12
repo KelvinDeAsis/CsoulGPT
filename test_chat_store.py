@@ -22,16 +22,6 @@ LANGUAGES = ("en", "es", "zh", "pt")
 HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
 
 
-REAL_UNLINK = Path.unlink
-
-
-def unlink_except_chats(path, *args, **kwargs):
-    """Path.unlink that fails for chat files, as when another program has one open on Windows."""
-    if path.suffix == ".json":
-        raise PermissionError("in use")
-    return REAL_UNLINK(path, *args, **kwargs)
-
-
 class TempDirTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -200,8 +190,14 @@ class StoreTests(TempDirTests):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
         chat_store.delete_chat(self.dir, saved["id"])
-        self.assertEqual(self.files(), [f"{saved['id']}.deleted"])
-        self.assertEqual((self.dir / f"{saved['id']}.deleted").read_bytes(), b"")  # no text from the chat
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        left = (self.dir / f"{saved['id']}.json").read_text(encoding="utf-8")
+        self.assertNotIn("Hi", left)  # no text from the chat
+        self.assertNotIn("Hello", left)
+        self.assertIs(json.loads(left)["deleted"], True)
+        with self.assertRaises(chat_store.ChatDeleted):
+            chat_store.load_chat(self.dir, saved["id"])
+        self.assertFalse(chat_store.delete_chat(self.dir, saved["id"]))  # already deleted
         with self.assertRaises(chat_store.ChatDeleted):
             chat_store.save_chat(self.dir, saved)
         self.assertEqual(chat_store.list_chats(self.dir), [])
@@ -214,7 +210,7 @@ class StoreTests(TempDirTests):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
         chat_store.add_turn(saved, "More", "r", language="en")
-        with chat_store._folder_lock(self.dir):  # this program is in the middle of a save
+        with chat_store.locked(self.dir):  # this program is in the middle of a save
             deleting = subprocess.Popen(
                 [sys.executable, "-B", "main.py", "chats", "delete", saved["id"], "--chats", str(self.dir)],
                 cwd=Path(chat_store.__file__).parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -226,7 +222,7 @@ class StoreTests(TempDirTests):
         self.assertEqual((deleting.returncode, out.strip(), err), (0, f"Deleted {saved['id']}.", ""))
         with self.assertRaises(chat_store.ChatDeleted):
             chat_store.save_chat(self.dir, saved)
-        self.assertEqual(self.files(), [f"{saved['id']}.deleted"])
+        self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_another_program_holding_the_folder_lock_makes_a_save_wait(self):
         saved = self.make(("Hi", "Hello"))
@@ -235,7 +231,7 @@ class StoreTests(TempDirTests):
             sys.executable, "-B", "-c",
             "import sys, time, chat_store\n"
             "from pathlib import Path\n"
-            "with chat_store._folder_lock(Path(sys.argv[1])):\n"
+            "with chat_store.locked(Path(sys.argv[1])):\n"
             "    Path(sys.argv[2]).touch()\n"
             "    time.sleep(1.0)\n",
             str(self.dir), str(ready),
@@ -251,10 +247,18 @@ class StoreTests(TempDirTests):
         self.assertEqual(holder.wait(timeout=20), 0)
         self.assertEqual(self.files(), [f"{saved['id']}.json"])
 
+    def test_the_lock_can_be_held_around_a_save(self):
+        saved = self.make(("Hi", "Hello"))
+        with chat_store.locked(self.dir):
+            chat_store.save_chat(self.dir, saved)  # takes it again without waiting
+            with chat_store.locked(self.dir):
+                chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+
     def test_a_failed_delete_keeps_the_chat_savable(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
-        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_except_chats):
+        with patch("chat_store.os.replace", side_effect=PermissionError("in use")), patch("chat_store.time.sleep"):
             with self.assertRaises(PermissionError):
                 chat_store.delete_chat(self.dir, saved["id"])
         self.assertEqual(self.files(), [f"{saved['id']}.json"])
@@ -847,7 +851,7 @@ class BrowserTests(TempDirTests):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
             self.post({"prompt": "Two", "chat": chat_id})
-        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_except_chats):
+        with patch("chat_store.os.replace", side_effect=PermissionError("in use")), patch("chat_store.time.sleep"):
             self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}")[0], 500)
         self.post({"prompt": "Three", "chat": chat_id})
         self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Two", "Three"])
@@ -872,6 +876,25 @@ class BrowserTests(TempDirTests):
         self.assertNotEqual(new_id, chosen)
         self.assertEqual(chat_store.load_chat(self.dir, chosen)["title"], "Someone else's")
         self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, new_id)["messages"][::2]], ["Mine", "Next"])
+
+    def test_a_browser_save_waits_while_another_program_holds_the_folder(self):
+        ready = self.dir.parent / "locked"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store; from pathlib import Path; "
+            "lock = chat_store.locked(Path(sys.argv[1])); lock.__enter__(); Path(sys.argv[2]).touch(); "
+            "time.sleep(1.0); lock.__exit__(None, None, None)",
+            str(self.dir), str(ready),
+        ], cwd=Path(chat_store.__file__).parent)
+        self.addCleanup(holder.wait)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        started = time.monotonic()
+        self.post({"prompt": "Hi"})
+        self.assertGreater(time.monotonic() - started, 0.5)
+        self.assertEqual(holder.wait(timeout=20), 0)
 
     def test_list_endpoint(self):
         status, head, content = self.request("GET", "/api/chats")
@@ -909,7 +932,7 @@ class BrowserTests(TempDirTests):
         chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
         status, _, content = self.request("DELETE", f"/api/chats/{chat_id}")
         self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
-        self.assertEqual(self.files(), [f"{chat_id}.deleted"])
+        self.assertEqual(chat_store.list_chats(self.dir), [])
         status, _, content = self.request("DELETE", f"/api/chats/{chat_id}")
         self.assertEqual((status, json.loads(content)), (200, {"deleted": False}))
 

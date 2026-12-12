@@ -281,7 +281,7 @@ You> ¿Y cómo cambio las cuerdas?
 Bot> Afloja la cuerda, quítala y pon una nueva.
 ```
 
-`delete` prints `Deleted <id>.` and removes the file. It leaves an empty `<id>.deleted` file in its place, which holds no text from the chat and stops any window that still has the chat open from saving it again. An unknown id prints `There is no saved chat <id>.`, and a malformed id prints `That is not a saved chat id.` Both exit with code 1. With no saved chats, `list` prints `No saved chats in <folder>.`
+`delete` prints `Deleted <id>.` It replaces the file, in one step, with a short note that the chat was deleted. The note holds no text from the chat, and it stops any window that still has the chat open from saving it again. `list` and `show` skip it. An unknown id prints `There is no saved chat <id>.`, and a malformed id prints `That is not a saved chat id.` Both exit with code 1. With no saved chats, `list` prints `No saved chats in <folder>.`
 
 ### Replay a chat
 
@@ -321,7 +321,7 @@ Chat files stay on this computer. The app sends them nowhere. Your messages stil
 
 - A terminal reply that stops at the token limit is saved once `/continue` finishes it, or when a letter count asks about it (then it is marked `"truncated": true`). A cut-off reply you move on from is not saved, because it is not part of the conversation either.
 - A browser reply that you stop before it finishes is not saved. If you continue it later, the whole reply is saved then.
-- A chat deleted while it is still open is not saved again. The terminal says so once; type `/reset` to start a new saved chat. In the browser, select **New chat**. Saves and deletes take turns through a lock file, `chats/.lock`, so this also holds when the terminal, the browser and the `chats` command run at once.
+- A chat deleted while it is still open is not saved again. The terminal says so once; type `/reset` to start a new saved chat. In the browser, select **New chat**. Saves and deletes take turns through a lock file, `chats/.lock`, so this also holds when the terminal, the browser and the `chats` command run at once. A delete that fails or is interrupted leaves the chat as it was.
 - `chats delete` and `DELETE /api/chats/<id>` refuse a file that is not a saved chat, even when its name looks like one.
 - The app has no search inside chats, no renaming, no export and no encryption.
 - If a save fails, the chat goes on. The app prints one warning, `Could not save this chat: ...`, to stderr, keeps the turns in memory, and writes them with the next save that works. In the browser that memory lasts until the server stops.

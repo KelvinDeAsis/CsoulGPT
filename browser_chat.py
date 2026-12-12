@@ -147,13 +147,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         unsaved = self.server.__dict__.setdefault("unsaved_chats", {})
         try:
-            with chat_store.LOCK:
+            with chat_store.locked(self.saving_to()):
                 held = unsaved.pop(chat_id, None)  # turns kept in memory after a failed save
                 try:
-                    deleted = chat_store.delete_chat(self.saving_to(), chat_id)
-                    if held is not None and not deleted:
-                        chat_store.mark_deleted(self.saving_to(), chat_id)
-                        deleted = True
+                    deleted = chat_store.delete_chat(self.saving_to(), chat_id, unsaved=held is not None)
                 except BaseException:
                     if held is not None:
                         unsaved[chat_id] = held  # nothing was deleted, so keep them
@@ -177,40 +174,51 @@ class ChatHandler(BaseHTTPRequestHandler):
         if directory is None:
             return {}
         unsaved = self.server.__dict__.setdefault("unsaved_chats", {})  # id: (chat, whether its file was written)
-        with chat_store.LOCK:
-            saved, written = unsaved.pop(turn.chat, (None, False))
-            if saved is None and turn.chat:
-                try:
-                    saved, written = chat_store.load_chat(directory, turn.chat), True
-                    if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
-                        saved, written, turn = None, False, turn._replace(chat=None)
-                except chat_store.ChatMissing:
-                    if chat_store.is_deleted(directory, turn.chat):
-                        return {}  # deleted while the page still had it open: its turns are not saved again
-                    # otherwise the page's own new id: the chat starts with this turn
-                except chat_store.ChatStoreError:
-                    turn = turn._replace(chat=None)  # damaged or unreadable: leave that file alone
+        changed = None  # (chat, written) once this turn is in it
+
+        def with_turn(saved, written, chat_id):
             if saved is None:
                 settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
-                saved = chat_store.new_chat(
+                saved, written = chat_store.new_chat(
                     model=getattr(self.args, "model", None), language=turn.language, source="browser", settings=settings,
-                    chat_id=turn.chat,
-                )
+                    chat_id=chat_id,
+                ), False
             chat_store.add_turn(
                 saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
                 turn_id=turn.turn_id,
             )
-            try:
-                chat_store.save_chat(directory, saved, new=not written)
-                written = True
-            except chat_store.ChatDeleted:
-                return {}  # deleted while the page still had it open: its turns are not saved again
-            except (OSError, ValueError) as error:
-                unsaved[saved["id"]] = saved, written
-                if not getattr(self.args, "save_warned", False):
-                    self.args.save_warned = True
-                    print(f"Could not save this chat: {error}", file=sys.stderr)
-        return {"chat": saved["id"]}
+            return saved, written
+
+        try:
+            # Held from load to save, so another program saving or deleting this chat waits.
+            with chat_store.locked(directory):
+                saved, written = unsaved.pop(turn.chat, (None, False))
+                chat_id = turn.chat
+                if saved is None and chat_id:
+                    try:
+                        saved, written = chat_store.load_chat(directory, chat_id), True
+                        if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
+                            saved, written, chat_id = None, False, None
+                    except chat_store.ChatMissing:
+                        pass  # the page's own new id: the chat starts with this turn
+                    except chat_store.ChatDeleted:
+                        raise
+                    except chat_store.ChatStoreError:
+                        chat_id = None  # damaged or unreadable: leave that file alone
+                changed = with_turn(saved, written, chat_id)
+                chat_store.save_chat(directory, changed[0], new=not changed[1])
+                return {"chat": changed[0]["id"]}
+        except chat_store.ChatDeleted:
+            return {}  # deleted while the page still had it open: its turns are not saved again
+        except (OSError, ValueError) as error:
+            if changed is None:  # the folder could not even be locked: keep the turn in memory anyway
+                saved, written = unsaved.pop(turn.chat, (None, False))
+                changed = with_turn(saved, written, turn.chat)
+            unsaved[changed[0]["id"]] = changed
+            if not getattr(self.args, "save_warned", False):
+                self.args.save_warned = True
+                print(f"Could not save this chat: {error}", file=sys.stderr)
+            return {"chat": changed[0]["id"]}
 
     def read_request(self):
         """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts, turn).
