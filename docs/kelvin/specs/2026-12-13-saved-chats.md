@@ -35,7 +35,7 @@ File per chat: `<dir>/<id>.json`, UTF-8, `ensure_ascii=False`, indent 1. Id: `YY
 - `chats_dir(explicit=None, environ=os.environ)`: explicit path, else `CSOULGPT_CHATS`, else `<app>/chats`.
 - Writes are atomic: temp file in the same folder, then `os.replace`. Folder created on first save with mode `0o700`. A module lock serialises writes (browser server is threaded).
 - `new_chat(...)`, `add_turn(chat, prompt, reply, *, language, lookup, truncated)`, `save_chat(directory, chat)`, `load_chat(directory, chat_id)`, `list_chats(directory)` (newest `updated` first; summaries without messages; unreadable files skipped), `delete_chat(directory, chat_id)`.
-- Continuation: a turn that continues a truncated reply replaces the last assistant message's content when the last turn's prompt matches and was truncated.
+- Browser turns carry a `turn` id (from `web/chat.js`); a continued or restarted turn replaces the saved reply with that id. The terminal records finished turns directly (`Recorder.record`), and `/reset` calls `Recorder.start_over()`; it never infers turns from the trimmed model history.
 - `replay_inputs(chat)`: terminal lines that reproduce the user turns: `/language xx` when the language changes, `/lookup <text>` for lookups, `/paste` blocks for multi-line prompts.
 - `ChatStoreError` for bad ids, missing files, wrong format/version. Save failures never break a chat: the caller warns once and carries on.
 

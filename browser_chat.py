@@ -37,9 +37,14 @@ def without_lone_surrogates(text):
 
 
 class Turn(NamedTuple):
-    """What a request asked for, as far as saving it goes: partial is the cut-off reply being continued, if any."""
+    """What a request asked for, as far as saving it goes.
+
+    partial is the cut-off reply being continued, if any. turn_id names the page's turn, so a
+    continued or restarted turn replaces its saved reply instead of adding another.
+    """
 
     chat: str | None
+    turn_id: str | None
     prompt: str
     language: str
     lookup: bool
@@ -142,6 +147,9 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         try:
             deleted = chat_store.delete_chat(self.saving_to(), chat_id)
+        except chat_store.ChatStoreError:
+            self.send_error(404)  # not a saved chat, so it is not removed
+            return
         except OSError:
             self.send_error(500)
             return
@@ -151,32 +159,38 @@ class ChatHandler(BaseHTTPRequestHandler):
         """Save a finished turn in its chat and return the done event's chat field ({} when nothing was saved).
 
         reply is the whole reply; for a continuation, the text sent before it plus the new text.
-        A failure is reported once on stderr and does not stop the reply.
+        A failure is reported once on stderr and does not stop the reply. The chat is then kept
+        in memory under its id, which the page still gets, so the next save writes this turn too.
         """
         directory = self.saving_to()
         if directory is None:
             return {}
-        try:
-            with chat_store.WRITE_LOCK:
+        unsaved = self.server.__dict__.setdefault("unsaved_chats", {})
+        with chat_store.LOCK:
+            saved = unsaved.pop(turn.chat, None)
+            new = False
+            if saved is None:
                 try:
                     saved = chat_store.load_chat(directory, turn.chat) if turn.chat else None
                 except chat_store.ChatStoreError:
                     saved = None  # an unknown or unreadable chat starts a new one
-                if saved is None:
-                    settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
-                    saved = chat_store.new_chat(
-                        model=getattr(self.args, "model", None), language=turn.language, source="browser", settings=settings,
-                    )
-                chat_store.add_turn(
-                    saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
-                    continued=turn.partial is not None,
+            if saved is None:
+                new = True
+                settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
+                saved = chat_store.new_chat(
+                    model=getattr(self.args, "model", None), language=turn.language, source="browser", settings=settings,
                 )
-                chat_store.save_chat(directory, saved)
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            if not getattr(self.args, "save_warned", False):
-                self.args.save_warned = True
-                print(f"Could not save this chat: {error}", file=sys.stderr)
-            return {}
+            chat_store.add_turn(
+                saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
+                turn_id=turn.turn_id,
+            )
+            try:
+                chat_store.save_chat(directory, saved, new=new)
+            except (OSError, ValueError) as error:
+                unsaved[saved["id"]] = saved
+                if not getattr(self.args, "save_warned", False):
+                    self.args.save_warned = True
+                    print(f"Could not save this chat: {error}", file=sys.stderr)
         return {"chat": saved["id"]}
 
     def read_request(self):
@@ -202,6 +216,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         incomplete = request.get("partial")
         chat_id = request.get("chat")
         if chat_id is not None and not chat_store.is_valid_id(chat_id):
+            raise ValueError
+        turn_id = request.get("turn")
+        if turn_id is not None and not chat_store.is_valid_turn_id(turn_id):
             raise ValueError
         language = request.get("language")
         looking = request.get("lookup", False)
@@ -232,7 +249,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             incomplete = without_lone_surrogates(incomplete)
         # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
         previous = history[-1]["content"] if incomplete is None and history and not looking else None
-        turn = Turn(chat_id, prompt, language, looking, incomplete)
+        turn = Turn(chat_id, turn_id, prompt, language, looking, incomplete)
         if previous is not None and not looking:
             answer = shortcut_reply(prompt, previous, language)
             if answer is not None:

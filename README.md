@@ -109,9 +109,9 @@ In the browser, select **Look it up** beside Send. In the terminal, type `/looku
 
 ## Saved chats
 
-Terminal and browser chats are saved as small JSON files in `chats/` next to the app. Git ignores the folder, and nothing leaves the computer.
+Terminal and browser chats are saved as small JSON files in `chats/` next to the app. Git ignores the folder, and the files never leave the computer.
 
-- Each file holds the messages, the reply language of each message, whether it was a lookup, the model, the settings, and timestamps.
+- Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records its reply language and whether it was a lookup.
 - Use `CSOULGPT_CHATS` or `--chats PATH` to keep them elsewhere. `--no-save` turns saving off for a session.
 - One-shot `--prompt` and `--stdin` runs never save.
 - `python -B main.py chats list`, `chats show <id>` and `chats delete <id>` manage them. `python -B main.py chat --replay <id>` sends a saved chat's messages again.

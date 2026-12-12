@@ -6,7 +6,7 @@ This is the full guide to the browser app and the command line. For setup, see t
 
 Start the app with `./Start-CsoulGPT.cmd` or `python .\main.py web`.
 
-The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. The chat list in the sidebar belongs to the open tab and is cleared when it is refreshed or closed. The chats themselves are also saved to disk; see [Saved chats](#saved-chats).
+The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. The chat list in the sidebar belongs to the open tab and is cleared when it is refreshed or closed. Finished replies are also saved to disk unless the app was started with `--no-save`; see [Saved chats](#saved-chats).
 
 Select **Look it up** beside Send to search the optional [offline knowledge pack](../README.md#offline-knowledge) with your draft. Enter and Send still start a normal reply. The button is disabled while a reply is running, when the draft is empty, or when the pack is unavailable. Its tooltip explains pack errors. The source note appears as plain text under the reply. Retry, Continue, and “Reply in <language>” keep the lookup.
 
@@ -224,13 +224,13 @@ The file is named `<id>.json`. The id is the UTC start time plus six random hex 
  "settings": {"temperature": 0.7, "max_tokens": 2048, "think": true},
  "replay_of": null,
  "messages": [
-  {"role": "user", "content": "What is a haiku?", "time": "2026-12-12T18:51:54Z", "language": "en", "lookup": false},
+  {"role": "user", "content": "What is a haiku?", "time": "2026-12-12T18:51:54Z", "language": "en", "lookup": false, "turn": "6f1c0b9e-3d2a-4c55-9b8e-2f0e7a1d4c3b"},
   {"role": "assistant", "content": "A haiku is a short Japanese poem of three lines.", "time": "2026-12-12T18:51:54Z", "truncated": false}
  ]
 }
 ```
 
-Each user message keeps the reply language it was sent in and whether it was a lookup. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list.
+Each user message keeps the reply language it was sent in and whether it was a lookup. A user message from the browser also has a `turn` id, so a reply that is continued or restarted replaces the saved one instead of adding another. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list.
 
 ### Where they live
 
@@ -295,15 +295,15 @@ The app prints `Replaying chat <id>: <n> messages with <model>.`, then each save
 
 - `/language xx` before a message that was sent in a different language.
 - `/lookup <text>` for a message that was a lookup.
-- A `/paste` block for a message with several lines or one that starts with `/`. Its lines appear after `... `.
+- A `/paste` block for a message with several lines or one that starts with `/`. The whole message is passed in as one piece after `... `, so none of its lines can end the block or run as a command.
 
-When the saved lines run out, the chat continues from the keyboard. The replay is saved as a new chat whose `replay_of` is the original id, unless `--no-save` is used. The original is not changed.
+`--language` only sets the language the replay starts in: a saved message sent in another language still switches to it first, as it did in the original chat. When the saved lines run out, the chat continues from the keyboard. The replay is saved as a new chat whose `replay_of` is the original id, unless `--no-save` is used. The original is not changed.
 
 ### Browser
 
-Each browser chat gets one file. The server sends the chat id back with the finished reply, and the page sends it with the next message, so a chat's turns go into the same file. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. If a token-limit reply is continued, the saved reply is replaced by the longer one.
+Each browser chat gets one file. The server sends the chat id back with the finished reply, and the page sends it with the next message, so a chat's turns go into the same file. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. Each message the page sends also carries a turn id. When a cut-off reply is continued, or a reply is restarted in another language, the saved reply for that turn is replaced, so the file matches the page.
 
-The local server has three endpoints for saved chats. They are only for the local page and the same Host and Origin checks apply.
+The local server has three endpoints for saved chats. They are only for the local page. The two `GET` requests check the Host header, as the page's other `GET` requests do. `DELETE` checks both Host and Origin, as `POST /api/chat` does.
 
 | Request | Result |
 | --- | --- |
@@ -315,12 +315,13 @@ The page has no history panel yet.
 
 ### Privacy
 
-Chat files stay on this computer. The app sends them nowhere. On Linux and macOS the folder is created with owner-only permissions (mode 0700). On Windows it inherits the permissions of the folder it is created in. The files are plain text and are not encrypted. Delete them with `chats delete` or by removing the folder, and use `--no-save` for a chat you do not want kept.
+Chat files stay on this computer. The app sends them nowhere. Your messages still go to the Ollama server for each reply, as they always have, so if `OLLAMA_HOST` points to another computer the text goes there too. On Linux and macOS the folder is created with owner-only permissions (mode 0700) and each file with mode 0600. On Windows, current Python versions also limit a newly created folder to your account, plus SYSTEM and administrators (checked with Python 3.13.7). An older Python may let it inherit the permissions of the folder it is created in. A folder that already exists keeps its permissions. The files are plain text and are not encrypted. Delete them with `chats delete` or by removing the folder, and use `--no-save` for a chat you do not want kept.
 
 ### Limits
 
-- A terminal reply that stops at the token limit is saved only after `/continue` finishes it. Until then it is not in the file.
-- A message with a pasted line that is exactly `/end` cannot be replayed correctly, because that line ends the paste block early.
-- A browser reply that you stop before it finishes is not saved.
+- A terminal reply that stops at the token limit is saved once `/continue` finishes it, or when a letter count asks about it (then it is marked `"truncated": true`). A cut-off reply you move on from is not saved, because it is not part of the conversation either.
+- A browser reply that you stop before it finishes is not saved. If you continue it later, the whole reply is saved then.
+- A chat deleted while it is still open in the terminal goes on in a new file. The deleted turns are not written again.
+- `chats delete` and `DELETE /api/chats/<id>` refuse a file that is not a saved chat, even when its name looks like one.
 - The app has no search inside chats, no renaming, no export and no encryption.
-- If a save fails, the chat goes on. The app prints one warning, `Could not save this chat: ...`, to stderr.
+- If a save fails, the chat goes on. The app prints one warning, `Could not save this chat: ...`, to stderr, keeps the turns in memory, and writes them with the next save that works. In the browser that memory lasts until the server stops.

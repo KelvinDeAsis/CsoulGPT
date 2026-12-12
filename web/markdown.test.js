@@ -231,6 +231,12 @@ test('includes the saved chat id only when there is one', () => {
   assert.equal(JSON.parse(buildRequestBody({...request, chat: '20261213-101500-abc123'})).chat, '20261213-101500-abc123');
 });
 
+test('includes the turn id only when there is one', () => {
+  const request = {prompt: 'current', history: [], partial: null, language: 'en'};
+  assert.equal(JSON.parse(buildRequestBody(request)).turn, undefined);
+  assert.equal(JSON.parse(buildRequestBody({...request, turnId: 'abc-123'})).turn, 'abc-123');
+});
+
 test('drops the oldest whole exchange using serialized UTF-8 bytes', () => {
   const latest = exchange('😀'.repeat(15000));
   const older = exchange('😀'.repeat(51000));

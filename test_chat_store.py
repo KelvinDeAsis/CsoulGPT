@@ -107,10 +107,43 @@ class StoreTests(TempDirTests):
 
     def test_a_failure_while_writing_the_first_file_leaves_nothing(self):
         saved = self.make(("Hi", "Hello"))
-        with patch("chat_store.os.replace", side_effect=PermissionError("no")):
+        with patch("chat_store.os.replace", side_effect=PermissionError("no")) as replace, patch("chat_store.time.sleep"):
             with self.assertRaises(OSError):
                 chat_store.save_chat(self.dir, saved)
+        self.assertEqual(replace.call_count, chat_store.REPLACE_TRIES)
         self.assertEqual(self.files(), [])
+
+    def test_a_briefly_locked_file_is_replaced_on_a_later_try(self):
+        saved = self.make(("Hi", "Hello"))
+        real = os.replace
+        calls = iter([PermissionError("in use"), PermissionError("in use")])
+
+        def replace(*paths):
+            error = next(calls, None)
+            if error:
+                raise error
+            real(*paths)
+
+        with patch("chat_store.os.replace", side_effect=replace), patch("chat_store.time.sleep"):
+            chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+
+    def test_a_new_chat_never_replaces_another_file_with_its_id(self):
+        first = self.make(("First", "r"))
+        chat_store.save_chat(self.dir, first)
+        second = self.make(("Second", "r"))
+        second["id"] = first["id"]
+        chat_store.save_chat(self.dir, second, new=True)
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(chat_store.load_chat(self.dir, first["id"])["title"], "First")
+        self.assertEqual(len(self.files()), 2)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_files_are_private_on_posix(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.dir / f"{saved['id']}.json").stat().st_mode & 0o777, 0o600)
 
     def test_text_that_cannot_be_encoded_is_a_value_error_and_leaves_no_file(self):
         saved = self.make(("Hi \ud800", "Hello"))
@@ -128,6 +161,9 @@ class StoreTests(TempDirTests):
         (self.dir / "20260101-000000-cccccc.json").write_text(json.dumps({"format": "other", "version": 1}), encoding="utf-8")
         (self.dir / "notes.json").write_text("{}", encoding="utf-8")
         (self.dir / "readme.txt").write_text("hi", encoding="utf-8")
+        (self.dir / "20260101-000000-dddddd.json").write_text(
+            json.dumps({**new, "id": "20260101-000000-dddddd", "updated": 5}), encoding="utf-8",
+        )
         found = chat_store.list_chats(self.dir)
         self.assertEqual([item["id"] for item in found], [new["id"], old["id"]])
         self.assertEqual(found[0], {
@@ -146,6 +182,16 @@ class StoreTests(TempDirTests):
         self.assertFalse(chat_store.delete_chat(self.dir.parent / "nowhere", saved["id"]))
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
+    def test_delete_never_removes_a_file_that_is_not_a_saved_chat(self):
+        self.dir.mkdir()
+        other = self.dir / "20260101-000000-aaaaaa.json"
+        for content in ('{"some": "other data"}', "{broken"):
+            with self.subTest(content=content):
+                other.write_text(content, encoding="utf-8")
+                with self.assertRaises(ChatStoreError):
+                    chat_store.delete_chat(self.dir, "20260101-000000-aaaaaa")
+                self.assertTrue(other.exists())
+
     def test_load_errors(self):
         saved = self.make(("Hi", "Hello"))
         with self.assertRaises(ChatStoreError):  # missing
@@ -158,6 +204,16 @@ class StoreTests(TempDirTests):
             (json.dumps({**saved, "format": "other"}), "other format"),
             (json.dumps({**saved, "id": "20260101-000000-aaaaaa"}), "id does not match the file"),
             (json.dumps({**saved, "messages": "x"}), "messages not a list"),
+            (json.dumps({**saved, "updated": 5}), "number for a time"),
+            (json.dumps({**saved, "model": 5}), "number for the model"),
+            (json.dumps({**saved, "title": None}), "no title"),
+            (json.dumps({**saved, "replay_of": 5}), "number for replay_of"),
+            (json.dumps({**saved, "settings": []}), "settings not an object"),
+            (json.dumps({**saved, "messages": saved["messages"][:1]}), "odd number of messages"),
+            (json.dumps({**saved, "messages": saved["messages"][::-1]}), "roles out of order"),
+            (json.dumps({**saved, "messages": [saved["messages"][0], {"role": "assistant", "content": 5}]}), "content not text"),
+            (json.dumps({**saved, "messages": [1, 2]}), "messages not objects"),
+            ("[" * 100000 + "]" * 100000, "nested too deep"),
         ]:
             with self.subTest(why=why):
                 path.write_text(content, encoding="utf-8")
@@ -191,25 +247,27 @@ class TurnTests(TempDirTests):
     def test_the_title_comes_from_the_first_turn_only(self):
         self.assertEqual(self.make(("First", "r"), ("Second", "r"))["title"], "First")
 
-    def test_continuation_replaces_a_truncated_reply(self):
+    def test_a_turn_id_seen_before_replaces_its_reply(self):
         saved = self.make()
-        chat_store.add_turn(saved, "Tell a story", "Once upon", language="en", truncated=True)
-        self.assertTrue(saved["messages"][1]["truncated"])
-        # Cut off again: still one reply, still marked.
-        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far", language="en", truncated=True, continued=True)
+        chat_store.add_turn(saved, "Tell a story", "Once upon", language="en", truncated=True, turn_id="t1")
+        self.assertEqual((saved["messages"][0]["turn"], saved["messages"][1]["truncated"]), ("t1", True))
+        # Continued and cut off again: still one reply, still marked.
+        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far", language="en", truncated=True, turn_id="t1")
         self.assertEqual(len(saved["messages"]), 2)
         self.assertTrue(saved["messages"][1]["truncated"])
-        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far away.", language="en", continued=True)
+        # Restarted in Spanish: the reply and the message's language change.
+        chat_store.add_turn(saved, "Tell a story", "Había una vez.", language="es", turn_id="t1")
         self.assertEqual(len(saved["messages"]), 2)
-        self.assertEqual(saved["messages"][1]["content"], "Once upon\na time, far away.")
+        self.assertEqual((saved["messages"][0]["language"], saved["messages"][1]["content"]), ("es", "Había una vez."))
         self.assertFalse(saved["messages"][1]["truncated"])
 
-    def test_continuation_without_a_matching_truncated_reply_appends(self):
-        saved = self.make(("Hi", "Hello"))
-        chat_store.add_turn(saved, "Hi", "Again", language="en", continued=True)  # the reply was not cut off
-        chat_store.add_turn(saved, "Other", "Cut", language="en", truncated=True)
-        chat_store.add_turn(saved, "Different", "More", language="en", continued=True)  # another prompt
-        self.assertEqual([m["content"] for m in saved["messages"]], ["Hi", "Hello", "Hi", "Again", "Other", "Cut", "Different", "More"])
+    def test_the_same_prompt_in_another_turn_is_a_new_exchange(self):
+        saved = self.make()
+        chat_store.add_turn(saved, "Story", "Cut", language="en", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "Story", "Whole", language="en", turn_id="t2")
+        chat_store.add_turn(saved, "Story", "Again", language="en")  # the terminal has no turn ids
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "Cut", "Story", "Whole", "Story", "Again"])
+        self.assertNotIn("turn", saved["messages"][4])
 
     def test_updated_moves_forward(self):
         saved = self.make(("Hi", "Hello"))
@@ -241,16 +299,16 @@ class ReplayInputsTests(TempDirTests):
         self.assertEqual(chat_store.replay_inputs(saved), ["Hola"])
 
     def test_lookups(self):
-        self.assertEqual(self.inputs(("What is a\nbike?", "en", True)), ["/lookup What is a bike?"])
+        self.assertEqual(self.inputs(("What is a\n  bike?", "en", True)), ["/lookup What is a\n  bike?"])
         self.assertEqual(self.inputs(("Hola", "es", True)), ["/language es", "/lookup Hola"])
 
-    def test_multi_line_and_slash_prompts_are_paste_blocks(self):
-        self.assertEqual(
-            self.inputs(("line one\n  line two\n\nline four", "en", False)),
-            [PASTE_COMMAND, "line one", "  line two", "", "line four", PASTE_END],
-        )
+    def test_multi_line_and_slash_prompts_are_one_paste_item(self):
+        text = "line one\n  line two\n\n/end\nline five"
+        self.assertEqual(self.inputs((text, "en", False)), [PASTE_COMMAND, text, PASTE_END])
         self.assertEqual(self.inputs(("/exit", "en", False)), [PASTE_COMMAND, "/exit", PASTE_END])
         self.assertEqual(self.inputs(("/lookup tricky", "en", False)), [PASTE_COMMAND, "/lookup tricky", PASTE_END])
+        self.assertEqual(self.inputs(("  /reset", "en", False)), [PASTE_COMMAND, "  /reset", PASTE_END])
+        self.assertEqual(self.inputs((PASTE_END, "en", False)), [PASTE_END])  # the chat sends /end as text
 
     def test_assistant_messages_are_not_replayed(self):
         saved = self.make(("A", "answer one"), ("B", "answer two"))
@@ -264,70 +322,59 @@ class RecorderTests(TempDirTests):
             "model": "m", "language": "en", "settings": {"temperature": 0.7, "max_tokens": 256, "think": True}, **kwargs,
         })
 
-    def test_nothing_is_written_before_the_first_pair(self):
+    def test_nothing_is_written_before_the_first_turn(self):
         recorder = self.recorder()
-        recorder.sync([], language="en")
+        recorder.start_over()
         self.assertIsNone(recorder.chat)
         self.assertFalse(self.dir.exists())
 
-    def test_pairs_are_appended_to_one_file(self):
+    def test_turns_go_to_one_file(self):
         recorder = self.recorder(replay_of="20260101-000000-aaaaaa")
-        history = [*HISTORY]
-        recorder.sync(history, language="en")
+        recorder.record("Say hi.", "Hi there!", language="en")
         first_id = recorder.chat["id"]
-        history = [*history, {"role": "user", "content": "Next"}, {"role": "assistant", "content": "Sure"}]
-        recorder.sync(history, language="es", lookup=True)
+        recorder.record("Next", "Sure", language="es", lookup=True)
+        recorder.record("Cut", "Par", language="es", truncated=True)
         self.assertEqual(recorder.chat["id"], first_id)
         self.assertEqual(self.files(), [f"{first_id}.json"])
         saved = chat_store.load_chat(self.dir, first_id)
-        self.assertEqual([m["content"] for m in saved["messages"]], ["Say hi.", "Hi there!", "Next", "Sure"])
-        self.assertEqual((saved["messages"][0]["language"], saved["messages"][0]["lookup"]), ("en", False))
-        self.assertEqual((saved["messages"][2]["language"], saved["messages"][2]["lookup"]), ("es", True))
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Say hi.", "Hi there!", "Next", "Sure", "Cut", "Par"])
+        self.assertEqual([(m["language"], m["lookup"]) for m in saved["messages"][::2]], [("en", False), ("es", True), ("es", False)])
+        self.assertEqual([m["truncated"] for m in saved["messages"][1::2]], [False, False, True])
         self.assertEqual((saved["source"], saved["model"], saved["replay_of"]), ("terminal", "m", "20260101-000000-aaaaaa"))
         self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
-        recorder.sync(history, language="en")  # nothing new: nothing changes
-        self.assertEqual(chat_store.load_chat(self.dir, first_id), saved)
 
-    def test_two_pairs_at_once_are_both_saved(self):
+    def test_start_over_begins_a_new_file(self):
         recorder = self.recorder()
-        recorder.sync([*HISTORY, *HISTORY], language="en")
-        self.assertEqual(len(recorder.chat["messages"]), 4)
-
-    def test_a_shorter_history_starts_a_new_chat(self):
-        recorder = self.recorder()
-        recorder.sync([*HISTORY, *HISTORY], language="en")
+        recorder.record("A", "a", language="en")
         first_id = recorder.chat["id"]
-        recorder.sync([*HISTORY], language="en")  # /reset, then one new exchange
+        recorder.start_over()
+        recorder.record("A", "a", language="en")  # the same exchange again still gets its own file
         self.assertNotEqual(recorder.chat["id"], first_id)
         self.assertEqual(len(self.files()), 2)
-        self.assertEqual(len(chat_store.load_chat(self.dir, first_id)["messages"]), 4)
 
-    def test_a_reset_followed_by_an_equal_length_history_starts_a_new_chat(self):
+    def test_a_chat_deleted_while_open_goes_on_in_a_new_file(self):
         recorder = self.recorder()
-        history = [*HISTORY]
-        recorder.sync(history, language="en")
+        recorder.record("Private", "ok", language="en")
         first_id = recorder.chat["id"]
-        history.clear()  # what /reset does
-        history = [*HISTORY]  # the same exchange again, as a deterministic shortcut reply could be
-        recorder.sync(history, language="en")
+        self.assertTrue(chat_store.delete_chat(self.dir, first_id))
+        recorder.record("Later", "ok", language="en")
         self.assertNotEqual(recorder.chat["id"], first_id)
-        history2 = [{"role": "user", "content": "Different"}, {"role": "assistant", "content": "Pair"}]
-        recorder.sync(history2, language="en")  # same length, other text
-        self.assertEqual(len(self.files()), 3)
+        (saved,) = [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)]
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Later", "ok"])
 
-    def test_a_save_failure_warns_once_and_never_raises(self):
-        self.dir.parent.joinpath("chats").write_text("a file, not a folder")
+    def test_a_save_failure_warns_once_keeps_the_turns_and_never_raises(self):
+        self.dir.write_text("a file, not a folder")
         recorder = self.recorder()
         errors = io.StringIO()
         with redirect_stderr(errors):
-            recorder.sync([*HISTORY], language="en")
-            recorder.sync([*HISTORY, *HISTORY], language="en")
+            recorder.record("One", "1", language="en")
+            recorder.record("Two", "2", language="en")
         self.assertEqual(errors.getvalue().count("Could not save this chat:"), 1)
         self.assertEqual(len(recorder.chat["messages"]), 4)  # kept in memory
-        # Once the folder works, the next sync writes everything.
+        # Once the folder works, the next turn writes everything.
         self.dir.unlink()
-        recorder.sync([*HISTORY, *HISTORY], language="en")
-        self.assertEqual(len(chat_store.load_chat(self.dir, recorder.chat["id"])["messages"]), 4)
+        recorder.record("Three", "3", language="en")
+        self.assertEqual(len(chat_store.load_chat(self.dir, recorder.chat["id"])["messages"]), 6)
 
     def test_recorder_for(self):
         self.assertIsNone(chat_store.recorder_for(SimpleNamespace()))
@@ -410,6 +457,40 @@ class TerminalChatTests(TempDirTests):
         (saved,) = self.saved()
         self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "Part\nend"])
 
+    def test_a_long_chat_stays_in_one_file_when_old_turns_no_longer_fit(self):
+        long_reply = "word " * 600
+        prompts = [f"Question {n}" for n in range(6)]
+        args = SimpleNamespace(**{**vars(terminal_args(chats=self.dir)), "max_tokens": 4096})  # leaves room for only a few turns of context
+        sent, _, _ = self.run_chat([*prompts, "/exit"], args, [long_reply] * 6)
+        self.assertEqual(sent, prompts)
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"][::2]], prompts)
+
+    def test_a_cut_off_lookup_counted_in_another_language_keeps_its_own_details(self):
+        with patch("local_chat.knowledge.lookup", return_value=[]):
+            self.run_chat(
+                ["/lookup bicycles", "/language es", "¿Cuántas letras tiene tu última respuesta?", "/exit"], terminal_args(chats=self.dir, language="en"),
+                [None],
+            )
+        (saved,) = self.saved()
+        first, cut, second, counted = saved["messages"]
+        self.assertEqual((first["content"], first["language"], first["lookup"]), ("bicycles", "en", True))
+        self.assertEqual((cut["content"], cut["truncated"]), ("Part", True))
+        self.assertEqual((second["language"], second["lookup"], counted["truncated"]), ("es", False, False))
+
+    def test_awkward_prompts_replay_unchanged(self):
+        saved = chat_store.new_chat(model="m", language="en", source="browser")
+        prompts = [
+            ("line one\n/end\nline three", False), ("  /reset", False), ("/end", False),
+            ("what is a\n  bicycle?", True), ("/language es", False),
+        ]
+        for prompt, lookup in prompts:
+            chat_store.add_turn(saved, prompt, "r", language="en", lookup=lookup)
+        with patch("local_chat.knowledge.lookup", return_value=[]) as lookup:
+            sent, _, _ = self.run_chat(["/exit"], terminal_args(language="en", replay_lines=chat_store.replay_inputs(saved)))
+        self.assertEqual(sent, ["line one\n/end\nline three", "  /reset", "/end", "what is a\n  bicycle?", "/language es"])
+        self.assertEqual(lookup.call_args.args[1], "what is a\n  bicycle?")
+
     def test_a_lookup_is_marked(self):
         passages = []
         with patch("local_chat.knowledge.lookup", return_value=passages):
@@ -475,8 +556,10 @@ class BrowserTests(TempDirTests):
         client.makefile.return_value = io.BytesIO(text.encode() + body)
         output = io.BytesIO()
         client.sendall.side_effect = output.write
+        if not hasattr(self, "server"):
+            self.server = SimpleNamespace(server_port=8000)
         with patch.object(ChatHandler, "client_gone", Mock(return_value=False)):
-            ChatHandler(client, ("127.0.0.1", 1234), SimpleNamespace(server_port=8000), args=args or self.args())
+            ChatHandler(client, ("127.0.0.1", 1234), self.server, args=args or self.args())
         head, _, content = output.getvalue().partition(b"\r\n\r\n")
         status = int(re.match(rb"HTTP/1\.\d (\d+)", head).group(1))
         return status, head.decode("latin-1"), content
@@ -538,15 +621,36 @@ class BrowserTests(TempDirTests):
         self.assertEqual(self.post({"prompt": "Hi", "chat": None})[-1].keys(), {"done", "chat"})
 
     def test_a_truncated_reply_is_saved_and_its_continuation_replaces_it(self):
-        cut = self.post({"prompt": "Story"}, chunks=("Once upon",), error=ReplyTruncated("limit"))
+        cut = self.post({"prompt": "Story", "turn": "t1"}, chunks=("Once upon",), error=ReplyTruncated("limit"))
         chat_id = cut[-1]["chat"]
         self.assertEqual(cut[-1], {"done": True, "truncated": True, "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
         self.assertEqual([(m["content"], m.get("truncated")) for m in saved["messages"]], [("Story", None), ("Once upon", True)])
-        done = self.post({"prompt": "Story", "partial": "Once upon", "chat": chat_id}, chunks=(" a time", ".\n"))
+        done = self.post({"prompt": "Story", "partial": "Once upon", "chat": chat_id, "turn": "t1"}, chunks=(" a time", ".\n"))
         self.assertEqual(done[-1], {"done": True, "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
         self.assertEqual([(m["content"], m.get("truncated")) for m in saved["messages"]], [("Story", None), ("Once upon\na time.", False)])
+
+    def test_continuing_a_repeated_question_never_overwrites_the_first_reply(self):
+        chat_id = self.post({"prompt": "Story", "turn": "t1"}, chunks=("First",), error=ReplyTruncated("limit"))[-1]["chat"]
+        # The same question again in a new turn, stopped (so not saved), then continued.
+        self.post({"prompt": "Story", "partial": "Sec", "chat": chat_id, "turn": "t2"}, chunks=("ond",))
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "First", "Story", "Sec\nond"])
+
+    def test_a_reply_restarted_in_another_language_replaces_the_saved_one(self):
+        chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",))[-1]["chat"]
+        self.post({"prompt": "Hello", "language": "es", "chat": chat_id, "turn": "t1"}, chunks=("Hola",))
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hola"])
+        self.assertEqual(saved["messages"][0]["language"], "es")
+
+    def test_a_malformed_turn_field_is_a_bad_request(self):
+        for bad in ["", "a b", "../x", "x" * 65, 5, ["t"]]:
+            with self.subTest(bad=bad):
+                events = self.post({"prompt": "Hi", "turn": bad})
+                self.assertEqual(len(events), 1)
+                self.assertIn("error", events[0])
 
     def test_a_reply_with_no_text_saves_nothing(self):
         events = self.post({"prompt": "Hi"}, chunks=(), error=ReplyTruncated("limit"))
@@ -566,16 +670,21 @@ class BrowserTests(TempDirTests):
             self.assertEqual(self.post({"prompt": "Hi"}, args=args), [{"text": "ok"}, {"done": True}])
         self.assertFalse(self.dir.exists())
 
-    def test_a_save_failure_warns_once_and_the_reply_still_completes(self):
+    def test_a_save_failure_warns_once_and_the_next_save_keeps_the_turn(self):
         self.dir.write_text("a file, not a folder")
         args = self.args()
         errors = io.StringIO()
         with redirect_stderr(errors):
             first = self.post({"prompt": "Hi"}, args=args)
-            second = self.post({"prompt": "Hi again"}, args=args)
-        self.assertEqual(first, [{"text": "ok"}, {"done": True}])
-        self.assertEqual(second, [{"text": "ok"}, {"done": True}])
+            chat_id = first[-1]["chat"]
+            second = self.post({"prompt": "Hi again", "chat": chat_id}, args=args)
+        self.assertEqual(first, [{"text": "ok"}, {"done": True, "chat": chat_id}])
+        self.assertEqual(second, [{"text": "ok"}, {"done": True, "chat": chat_id}])
         self.assertEqual(errors.getvalue().count("Could not save this chat:"), 1)
+        self.dir.unlink()  # the folder works again
+        self.post({"prompt": "Third", "chat": chat_id}, args=args)
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Hi", "Hi again", "Third"])
 
     def test_list_endpoint(self):
         status, head, content = self.request("GET", "/api/chats")
@@ -627,6 +736,9 @@ class BrowserTests(TempDirTests):
                 self.assertEqual(self.request("DELETE", path)[0], 404)
         self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}", args=self.args(chats=None))[0], 404)
         self.assertEqual(self.files(), [f"{chat_id}.json"])
+        (self.dir / "20260101-000000-aaaaaa.json").write_text('{"not": "a chat"}', encoding="utf-8")
+        self.assertEqual(self.request("DELETE", "/api/chats/20260101-000000-aaaaaa")[0], 404)
+        self.assertTrue((self.dir / "20260101-000000-aaaaaa.json").exists())
 
 
 class CommandLineTests(TempDirTests):
