@@ -305,15 +305,22 @@ def _replace(directory, target, data):
 
 
 def _sync_folder(directory):
-    """Make the replace itself survive a power cut. Linux and macOS need the folder synced too;
-    Windows cannot open a folder this way, and NTFS commits the rename in its journal."""
+    """Help the replace survive a power cut. Linux and macOS need the folder synced too; Windows
+    cannot open a folder this way, and NTFS commits the rename in its journal.
+
+    Best effort: the replace has already happened, so a failure here must not report the save
+    or delete as failed, which would make a caller write the chat again under another id.
+    """
     if os.name == "nt":
         return
-    descriptor = os.open(directory, os.O_RDONLY)
     try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        pass
 
 
 _MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}

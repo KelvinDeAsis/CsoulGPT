@@ -133,6 +133,29 @@ class StoreTests(TempDirTests):
             chat_store.save_chat(self.dir, self.make(("Hi", "Hello")))
         self.assertEqual(calls[:2], ["fsync", "replace"])
 
+    @unittest.skipIf(os.name == "nt", "folder sync is Linux and macOS only")
+    def test_a_folder_sync_error_after_the_replace_still_counts_as_saved(self):
+        recorder = chat_store.Recorder(self.dir, model="m", language="en", settings={})
+        real_open = os.open
+
+        def open_failing_on_folders(path, flags, *rest):
+            if os.path.isdir(path):
+                raise OSError(5, "Input/output error")
+            return real_open(path, flags, *rest)
+
+        with patch("chat_store.os.open", side_effect=open_failing_on_folders), redirect_stderr(io.StringIO()) as errors:
+            recorder.record("Private", "ok", language="en")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertTrue(recorder.written)
+        self.assertTrue(chat_store.delete_chat(self.dir, recorder.chat["id"]))
+        with redirect_stderr(io.StringIO()):
+            recorder.record("Later", "ok", language="en")
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_folder_sync_error_is_ignored(self):
+        with patch("chat_store.os.name", "posix"), patch("chat_store.os.open", side_effect=OSError(5, "EIO")):
+            chat_store._sync_folder(self.dir)  # does not raise
+
     def test_a_briefly_locked_file_is_replaced_on_a_later_try(self):
         saved = self.make(("Hi", "Hello"))
         real = os.replace
