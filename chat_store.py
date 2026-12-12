@@ -268,7 +268,10 @@ def _remove_temporaries(directory):
     """
     for leftover in Path(directory).glob("*.tmp"):
         if TEMPORARY.fullmatch(leftover.name):
-            leftover.unlink(missing_ok=True)
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass  # another program has it open: it goes with a later save or delete
 
 
 def _replace(directory, target, data):
@@ -363,17 +366,16 @@ def list_chats(directory):
     return found
 
 
-def delete_chat(directory, chat_id, *, unsaved=False):
+def delete_chat(directory, chat_id):
     """Delete one saved chat. False when there was none.
 
     The file is replaced, in one step, by a short note that the chat was deleted. It holds no
     text from the chat, and no save writes that id again, so a chat still open in the terminal
     or the browser stays deleted. A failed or interrupted delete leaves the chat as it was.
-    With unsaved, a chat that has no file yet (its turns are only in memory) is marked deleted
-    too. Raises ChatStoreError when the file is not a saved chat, so no other file is changed.
+    Raises ChatStoreError when the file is not a saved chat, so no other file is changed.
     """
     path = _path(directory, chat_id)
-    if not unsaved and not path.parent.is_dir():
+    if not path.parent.is_dir():
         return False
     with locked(path.parent):
         _remove_temporaries(path.parent)  # a killed first save may have left the chat's text there
@@ -382,8 +384,7 @@ def delete_chat(directory, chat_id, *, unsaved=False):
         except ChatDeleted:
             return False
         except ChatMissing:
-            if not unsaved:
-                return False
+            return False
         _replace(path.parent, path, _tombstone(chat_id))
     return True
 

@@ -145,16 +145,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         if chat_id is None:
             self.send_error(404)
             return
-        unsaved = self.server.__dict__.setdefault("unsaved_turns", {})
         try:
-            with chat_store.locked(self.saving_to()):
-                held = unsaved.pop(chat_id, None)  # turns kept in memory after a failed save
-                try:
-                    deleted = chat_store.delete_chat(self.saving_to(), chat_id, unsaved=held is not None)
-                except BaseException:
-                    if held is not None:
-                        unsaved[chat_id] = held  # nothing was deleted, so keep them
-                    raise
+            deleted = chat_store.delete_chat(self.saving_to(), chat_id)
         except chat_store.ChatStoreError:
             self.send_error(404)  # not a saved chat, so it is not removed
             return
@@ -167,57 +159,48 @@ class ChatHandler(BaseHTTPRequestHandler):
         """Save a finished turn in its chat and return the done event's chat field ({} when nothing was saved).
 
         reply is the whole reply; for a continuation, the text sent before it plus the new text.
-        A failure is reported once on stderr and does not stop the reply. Only the turns that were
-        not saved are then kept in memory, and the next save adds them to the chat as it is on
-        disk at that time, so a turn another program saved meanwhile is kept and a chat deleted
-        meanwhile stays deleted.
+        A failure is reported once on stderr and does not stop the reply. That turn is then not
+        in the file: keeping it in memory to write later could put an older reply back over a
+        newer one, or a deleted chat back on disk.
         """
         directory = self.saving_to()
         if directory is None:
             return {}
-        unsaved = self.server.__dict__.setdefault("unsaved_turns", {})  # chat id: turns not yet on disk
-        this_turn = {
-            "prompt": turn.prompt, "reply": reply, "language": turn.language, "lookup": turn.lookup,
-            "truncated": truncated, "turn_id": turn.turn_id,
-        }
-        chat_id = turn.chat or chat_store.new_id()
-        pending = None
         try:
             # Held from load to save, so another program saving or deleting this chat waits.
             with chat_store.locked(directory):
-                pending = [*unsaved.pop(chat_id, []), this_turn]
                 saved = None
-                try:
-                    saved = chat_store.load_chat(directory, chat_id)
-                    if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
-                        saved = None
-                except chat_store.ChatMissing:
-                    pass  # the page's own new id: the chat starts with these turns
-                except chat_store.ChatDeleted:
-                    return {}  # deleted while the page still had it open: its turns are not saved again
-                except chat_store.ChatStoreError:
-                    pass  # damaged or unreadable: leave that file alone and start another
+                if turn.chat:
+                    try:
+                        saved = chat_store.load_chat(directory, turn.chat)
+                        if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
+                            saved = None
+                    except chat_store.ChatMissing:
+                        pass  # the page's own new id: the chat starts with this turn
+                    except chat_store.ChatDeleted:
+                        return {}  # deleted while the page still had it open: its turns are not saved again
+                    except chat_store.ChatStoreError:
+                        pass  # damaged or unreadable: leave that file alone and start another
                 new = saved is None
                 if new:
                     settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
                     saved = chat_store.new_chat(
-                        model=getattr(self.args, "model", None), language=pending[0]["language"], source="browser",
-                        settings=settings, chat_id=chat_id,
+                        model=getattr(self.args, "model", None), language=turn.language, source="browser",
+                        settings=settings, chat_id=turn.chat,
                     )
-                for each in pending:
-                    chat_store.add_turn(saved, **each)
+                chat_store.add_turn(
+                    saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
+                    turn_id=turn.turn_id,
+                )
                 chat_store.save_chat(directory, saved, new=new)
                 return {"chat": saved["id"]}
         except chat_store.ChatDeleted:
             return {}
         except (OSError, ValueError) as error:
-            with chat_store.LOCK:  # another request for this chat may have held turns meanwhile: keep them too
-                waiting = unsaved.pop(chat_id, [])
-                unsaved[chat_id] = [*pending, *waiting] if pending is not None else [*waiting, this_turn]
             if not getattr(self.args, "save_warned", False):
                 self.args.save_warned = True
                 print(f"Could not save this chat: {error}", file=sys.stderr)
-            return {"chat": chat_id}
+            return {"chat": turn.chat} if turn.chat else {}
 
     def read_request(self):
         """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts, turn).

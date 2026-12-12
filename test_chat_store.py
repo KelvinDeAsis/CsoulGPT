@@ -280,6 +280,25 @@ class StoreTests(TempDirTests):
         chat_store.save_chat(self.dir, self.make(("Other", "r")))
         self.assertTrue((self.dir / "notes.tmp").exists())  # only files named like the app's own are removed
 
+    def test_a_leftover_another_program_has_open_never_blocks_a_save_or_delete(self):
+        self.dir.mkdir()
+        leftover = self.dir / "20260101-000000-aaaaaa.0badf00d.tmp"
+        leftover.write_text("{}", encoding="utf-8")
+        real_unlink = Path.unlink
+
+        def unlink_unless_open(path, *args, **kwargs):
+            if path == leftover:
+                raise PermissionError("in use")
+            return real_unlink(path, *args, **kwargs)
+
+        saved = self.make(("Hi", "Hello"))
+        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_unless_open):
+            chat_store.save_chat(self.dir, saved)
+            self.assertTrue(chat_store.delete_chat(self.dir, saved["id"]))
+        self.assertTrue(leftover.exists())
+        chat_store.save_chat(self.dir, self.make(("Later", "r")))
+        self.assertFalse(leftover.exists())  # removed once it is free
+
     def test_a_failed_delete_keeps_the_chat_savable(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
@@ -840,21 +859,30 @@ class BrowserTests(TempDirTests):
             self.assertEqual(self.post({"prompt": "Hi"}, args=args), [{"text": "ok"}, {"done": True}])
         self.assertFalse(self.dir.exists())
 
-    def test_a_save_failure_warns_once_and_the_next_save_keeps_the_turn(self):
+    def test_a_save_failure_warns_once_and_the_reply_still_completes(self):
         self.dir.write_text("a file, not a folder")
+        chat_id = "20260101-000000-aaaaaa"
         args = self.args()
         errors = io.StringIO()
         with redirect_stderr(errors):
-            first = self.post({"prompt": "Hi"}, args=args)
-            chat_id = first[-1]["chat"]
+            first = self.post({"prompt": "Hi", "chat": chat_id}, args=args)
             second = self.post({"prompt": "Hi again", "chat": chat_id}, args=args)
         self.assertEqual(first, [{"text": "ok"}, {"done": True, "chat": chat_id}])
         self.assertEqual(second, [{"text": "ok"}, {"done": True, "chat": chat_id}])
         self.assertEqual(errors.getvalue().count("Could not save this chat:"), 1)
         self.dir.unlink()  # the folder works again
-        self.post({"prompt": "Third", "chat": chat_id}, args=args)
+        self.post({"prompt": "Third", "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
-        self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Hi", "Hi again", "Third"])
+        self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Third"])  # the failed turns are not in it
+
+    def test_a_failed_save_never_rolls_back_a_newer_reply(self):
+        chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",))[-1]["chat"]
+        with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"}, chunks=("Hi again",))
+        self.post({"prompt": "Hello", "language": "es", "chat": chat_id, "turn": "t1"}, chunks=("Hola",))
+        self.post({"prompt": "Next", "chat": chat_id, "turn": "t2"})
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hola", "Next", "ok"])
 
     def test_a_chat_deleted_after_a_failed_save_stays_deleted(self):
         for how in ("browser", "command line"):
@@ -878,14 +906,14 @@ class BrowserTests(TempDirTests):
         self.post({"prompt": "Story", "partial": "ok", "chat": chat_id, "turn": "t1"})
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
-    def test_a_failed_delete_keeps_turns_held_in_memory(self):
+    def test_a_failed_delete_leaves_the_chat_saving(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
             self.post({"prompt": "Two", "chat": chat_id})
         with patch("chat_store.os.replace", side_effect=PermissionError("in use")), patch("chat_store.time.sleep"):
             self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}")[0], 500)
         self.post({"prompt": "Three", "chat": chat_id})
-        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Two", "Three"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Three"])
 
     def test_a_page_id_that_names_a_terminal_chat_starts_a_new_chat(self):
         terminal = chat_store.new_chat(model="m", language="en", source="terminal")
@@ -906,7 +934,7 @@ class BrowserTests(TempDirTests):
         new_id = self.post({"prompt": "Next", "chat": chosen}, args=args)[-1]["chat"]
         self.assertNotEqual(new_id, chosen)
         self.assertEqual(chat_store.load_chat(self.dir, chosen)["title"], "Someone else's")
-        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, new_id)["messages"][::2]], ["Mine", "Next"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, new_id)["messages"][::2]], ["Next"])
 
     def test_a_browser_save_waits_while_another_program_holds_the_folder(self):
         ready = self.dir.parent / "locked"
@@ -927,13 +955,13 @@ class BrowserTests(TempDirTests):
         self.assertGreater(time.monotonic() - started, 0.5)
         self.assertEqual(holder.wait(timeout=20), 0)
 
-    def test_a_chat_that_could_not_be_locked_stays_one_chat(self):
+    def test_a_turn_that_could_not_be_locked_leaves_the_chat_one_file(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
         with patch("chat_store.locked", side_effect=OSError("folder busy")), redirect_stderr(io.StringIO()):
             self.assertEqual(self.post({"prompt": "Two", "chat": chat_id})[-1]["chat"], chat_id)
         self.post({"prompt": "Three", "chat": chat_id})
         self.assertEqual(self.files(), [f"{chat_id}.json"])
-        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Two", "Three"])
+        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Three"])
 
     def test_turns_held_after_a_lock_failure_are_dropped_when_the_chat_is_deleted(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
@@ -944,7 +972,7 @@ class BrowserTests(TempDirTests):
         self.assertEqual(chat_store.list_chats(self.dir), [])
         self.assertEqual(self.files(), [f"{chat_id}.json"])  # only the deleted note
 
-    def test_a_held_turn_never_drops_a_turn_another_server_saved(self):
+    def test_a_failed_save_never_drops_a_turn_another_server_saved(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
         first_server = self.server
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
@@ -954,9 +982,9 @@ class BrowserTests(TempDirTests):
         self.server = first_server
         self.post({"prompt": "Four", "chat": chat_id})
         saved = [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]]
-        self.assertEqual(sorted(saved), ["Four", "One", "Three", "Two"])
+        self.assertEqual(sorted(saved), ["Four", "One", "Three"])
 
-    def test_two_failed_saves_at_once_keep_both_turns(self):
+    def test_two_failed_saves_at_once_leave_the_saved_turns_alone(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
         real_save = chat_store.save_chat
 
@@ -972,7 +1000,7 @@ class BrowserTests(TempDirTests):
             self.post({"prompt": "Two", "chat": chat_id})
         self.post({"prompt": "Four", "chat": chat_id})
         saved = [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]]
-        self.assertEqual(sorted(saved), ["Four", "One", "Three", "Two"])
+        self.assertEqual(sorted(saved), ["Four", "One"])
 
     def test_a_stopped_lookup_continued_without_excerpts_is_saved_as_a_lookup(self):
         chat_id = self.post({"prompt": "bikes", "partial": "Bikes have", "was_lookup": True, "turn": "t1"})[-1]["chat"]
