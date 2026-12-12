@@ -18,7 +18,7 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Three reply languages.** English, Spanish, and Simplified Chinese, with translation requests, an offer to switch languages, and name recall across long chats.
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 8,192-token context. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 543 Python unit tests and 32 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** 549 Python unit tests and 32 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 
@@ -113,7 +113,8 @@ In the browser, select **Look it up** beside Send. In the terminal, type `/looku
 | --- | --- |
 | `main.py` | Command-line entry point for `chat` and `web` |
 | `browser_chat.py` | Local web server for the chat page, reachable only from `127.0.0.1` |
-| `local_chat.py` | Conversation core: prompts, reply language, context budget, Ollama streaming, retries, and output cleanup |
+| `csoulgpt/` | Conversation core: reply language (`language.py`), prompts and context budget (`prompts.py`), the Ollama connection (`ollama.py`), and streaming with retries and output cleanup (`replies.py`). It needs no terminal or web server. `terminal.py` holds the terminal chat |
+| `local_chat.py` | Compatibility module: re-exports every name the conversation code had before it moved into `csoulgpt/` |
 | `knowledge.py` | Builds the knowledge pack, searches it, and re-ranks the results |
 | `terminal_input.py` | Multi-line paste and piped input for the terminal |
 | `web/` | The chat page and its Markdown renderer |
