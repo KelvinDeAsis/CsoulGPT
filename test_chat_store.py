@@ -117,6 +117,22 @@ class StoreTests(TempDirTests):
         self.assertEqual(replace.call_count, chat_store.REPLACE_TRIES)
         self.assertEqual(self.files(), [])
 
+    def test_a_save_reaches_the_disk_before_it_replaces_the_file(self):
+        calls = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(descriptor):
+            calls.append("fsync")
+            real_fsync(descriptor)
+
+        def replace(*paths):
+            calls.append("replace")
+            real_replace(*paths)
+
+        with patch("chat_store.os.fsync", side_effect=fsync), patch("chat_store.os.replace", side_effect=replace):
+            chat_store.save_chat(self.dir, self.make(("Hi", "Hello")))
+        self.assertEqual(calls[:2], ["fsync", "replace"])
+
     def test_a_briefly_locked_file_is_replaced_on_a_later_try(self):
         saved = self.make(("Hi", "Hello"))
         real = os.replace

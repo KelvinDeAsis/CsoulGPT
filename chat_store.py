@@ -241,6 +241,8 @@ def _write_temporary(directory, stem, chat):
         try:
             with open(descriptor, "w", encoding="utf-8", newline="\n") as file:
                 json.dump(chat, file, ensure_ascii=False, indent=1)
+                file.flush()
+                os.fsync(file.fileno())  # on disk before it replaces the old file, so a power cut keeps one whole version
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
@@ -299,6 +301,19 @@ def _replace(directory, target, data):
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+    _sync_folder(directory)
+
+
+def _sync_folder(directory):
+    """Make the replace itself survive a power cut. Linux and macOS need the folder synced too;
+    Windows cannot open a folder this way, and NTFS commits the rename in its journal."""
+    if os.name == "nt":
+        return
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 _MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
