@@ -38,6 +38,10 @@ class ChatMissing(ChatStoreError):
     """There is no file for this chat id."""
 
 
+class ChatUnreadable(ChatStoreError, OSError):
+    """The chat's file exists but cannot be read now, for example while another program holds it."""
+
+
 class ChatDeleted(ChatStoreError):
     """The chat was deleted, so its id is never written again."""
 
@@ -112,17 +116,12 @@ def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, tu
     """Add one user message and the reply to it.
 
     turn_id names a browser turn. When a user message with that id is already saved, the turn
-    was continued or restarted in another language, so its reply is replaced instead, unless
-    the new reply is only the start of the saved one: that is an older request finishing late,
-    for example one the user stopped and then continued.
+    was continued or restarted in another language, so its reply is replaced instead.
     """
     stamp = now()
     messages = chat["messages"]
     for i in range(len(messages) - 2, -1, -2):
         if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
-            saved_reply = messages[i + 1]["content"]
-            if len(reply) < len(saved_reply) and saved_reply.startswith(reply):
-                return chat  # stale: the saved reply already holds this text and more
             # A lookup reply continued without its excerpts was still a lookup.
             messages[i].update(language=language, lookup=bool(messages[i].get("lookup")) or lookup)
             messages[i + 1].update(content=reply, time=stamp, truncated=truncated)
@@ -345,9 +344,11 @@ def load_chat(directory, chat_id):
                 raise ChatMissing(f"There is no saved chat {chat_id}.") from None
             except PermissionError as error:  # on Windows, briefly, while another program has it open
                 if attempt == REPLACE_TRIES - 1:
-                    raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+                    raise ChatUnreadable(f"Saved chat {chat_id} could not be read: {error}") from error
                 time.sleep(0.05)
-            except (OSError, ValueError, RecursionError) as error:  # ValueError covers bad JSON and bad UTF-8
+            except OSError as error:
+                raise ChatUnreadable(f"Saved chat {chat_id} could not be read: {error}") from error
+            except (ValueError, RecursionError) as error:  # bad JSON or bad UTF-8: the file is damaged
                 raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
     if isinstance(chat, dict) and chat.get("format") == FORMAT and chat.get("deleted") is True:
         raise ChatDeleted(f"Saved chat {chat_id} was deleted.")

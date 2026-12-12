@@ -169,6 +169,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             # Held from load to save, so another program saving or deleting this chat waits.
             with chat_store.locked(directory):
+                if self.client_gone():  # the page stopped it while this waited for the folder
+                    return {}
                 saved = None
                 if turn.chat:
                     try:
@@ -179,8 +181,10 @@ class ChatHandler(BaseHTTPRequestHandler):
                         pass  # the page's own new id: the chat starts with this turn
                     except chat_store.ChatDeleted:
                         return {}  # deleted while the page still had it open: its turns are not saved again
+                    except chat_store.ChatUnreadable:
+                        raise  # it may be deleted: fail this save rather than start another chat
                     except chat_store.ChatStoreError:
-                        pass  # damaged or unreadable: leave that file alone and start another
+                        pass  # damaged: leave that file alone and start another
                 new = saved is None
                 if new:
                     settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}

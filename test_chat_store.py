@@ -419,11 +419,13 @@ class TurnTests(TempDirTests):
         self.assertEqual((saved["messages"][0]["language"], saved["messages"][1]["content"]), ("es", "Había una vez."))
         self.assertFalse(saved["messages"][1]["truncated"])
 
-    def test_an_older_request_finishing_late_never_shortens_a_reply(self):
+    def test_a_shorter_restart_replaces_the_reply(self):
         saved = self.make()
-        chat_store.add_turn(saved, "Story", "Opening\nEnding", language="en", turn_id="t1")
-        chat_store.add_turn(saved, "Story", "Opening", language="en", truncated=True, turn_id="t1")  # stopped, then finished late
-        self.assertEqual((saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("Opening\nEnding", False))
+        chat_store.add_turn(saved, "6 times 7?", "42. Here is why:", language="en", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "6 times 7?", "42", language="es", turn_id="t1")
+        self.assertEqual(
+            (saved["messages"][0]["language"], saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("es", "42", False),
+        )
 
     def test_a_restart_with_the_same_text_still_updates_its_language(self):
         saved = self.make()
@@ -1071,14 +1073,33 @@ class BrowserTests(TempDirTests):
         events = self.post({"prompt": "Hi", "was_lookup": "yes"})
         self.assertEqual(list(events[0]), ["error"])
 
-    def test_a_reply_the_page_stopped_is_not_saved(self):
-        from browser_chat import ChatHandler, Turn
+    def handler(self, gone):
+        from browser_chat import ChatHandler
 
-        handler = SimpleNamespace(
-            saving_to=lambda: self.dir, client_gone=lambda: True, args=self.args(), server=SimpleNamespace(),
-        )
+        answers = iter(gone)
+        return SimpleNamespace(
+            saving_to=lambda: self.dir, client_gone=lambda: next(answers), args=self.args(), server=SimpleNamespace(),
+        ), ChatHandler
+
+    def test_a_reply_the_page_stopped_is_not_saved(self):
+        from browser_chat import Turn
+
         turn = Turn("20260101-000000-aaaaaa", "t1", "Story", "en", False, None)
-        self.assertEqual(ChatHandler.save_turn(handler, turn, "Opening more", True), {})
+        for gone in ([True], [False, True]):  # stopped before saving, or while waiting for the folder
+            with self.subTest(gone=gone):
+                handler, ChatHandler = self.handler(gone)
+                self.assertEqual(ChatHandler.save_turn(handler, turn, "Opening more", True), {})
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_chat_that_cannot_be_read_is_not_copied_into_a_new_one(self):
+        from browser_chat import Turn
+
+        handler, ChatHandler = self.handler([False, False])
+        turn = Turn("20260101-000000-aaaaaa", "t1", "Story", "en", False, "Opening")
+        unreadable = chat_store.ChatUnreadable("held by another program")
+        with patch("chat_store.load_chat", side_effect=unreadable), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(ChatHandler.save_turn(handler, turn, "Opening\nEnding", False), {"chat": turn.chat})
+        self.assertIn("Could not save this chat", errors.getvalue())
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_list_endpoint(self):
