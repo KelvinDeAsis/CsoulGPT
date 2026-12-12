@@ -120,7 +120,8 @@ def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, tu
     messages = chat["messages"]
     for i in range(len(messages) - 2, -1, -2):
         if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
-            if messages[i + 1]["content"].startswith(reply):
+            saved_reply = messages[i + 1]["content"]
+            if len(reply) < len(saved_reply) and saved_reply.startswith(reply):
                 return chat  # stale: the saved reply already holds this text and more
             # A lookup reply continued without its excerpts was still a lookup.
             messages[i].update(language=language, lookup=bool(messages[i].get("lookup")) or lookup)
@@ -206,10 +207,15 @@ def _tombstone(chat_id):
 
 
 def _is_tombstone(path):
+    """Whether path holds a deleted chat's note. A file that exists but cannot be read raises
+    OSError, so a save fails and is tried again rather than guessing it was not deleted."""
     try:
-        with open(path, encoding="utf-8") as file:
-            data = json.load(file)
-    except (OSError, ValueError, RecursionError):
+        text = _retry_locked(lambda: path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
         return False
     return isinstance(data, dict) and data.get("format") == FORMAT and data.get("deleted") is True
 

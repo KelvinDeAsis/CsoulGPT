@@ -315,7 +315,7 @@ The page has no history panel yet.
 
 ### Privacy
 
-Chat files stay on this computer. The app sends them nowhere. Your messages still go to the Ollama server for each reply, as they always have, so if `OLLAMA_HOST` points to another computer the text goes there too. On Linux and macOS the folder is created with owner-only permissions (mode 0700) and each file with mode 0600. On Windows, current Python versions also limit a newly created folder to your account, plus SYSTEM and administrators (checked with Python 3.13.7). An older Python may let it inherit the permissions of the folder it is created in. A folder that already exists keeps its permissions. The files are plain text and are not encrypted. Delete them with `chats delete` or by removing the folder, and use `--no-save` for a chat you do not want kept.
+Chat files stay on this computer. The app sends them nowhere. Your messages still go to the Ollama server for each reply, as they always have, so if `OLLAMA_HOST` points to another computer the text goes there too. On Linux and macOS the folder is created with owner-only permissions (mode 0700) and each file with mode 0600. On Windows, current Python versions also limit a newly created folder to your account, plus SYSTEM and administrators (checked with Python 3.13.7). An older Python may let it inherit the permissions of the folder it is created in. A folder that already exists keeps its permissions. The files are plain text and are not encrypted. Delete them with `chats delete`, or by removing the folder while CsoulGPT is closed (a chat still open would be saved again when it goes on), and use `--no-save` for a chat you do not want kept.
 
 ### Limits
 

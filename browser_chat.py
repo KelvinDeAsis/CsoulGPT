@@ -164,8 +164,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         newer one, or a deleted chat back on disk.
         """
         directory = self.saving_to()
-        if directory is None:
-            return {}
+        if directory is None or self.client_gone():
+            return {}  # saving is off, or the page stopped this request and never got the reply
         try:
             # Held from load to save, so another program saving or deleting this chat waits.
             with chat_store.locked(directory):

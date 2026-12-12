@@ -318,6 +318,16 @@ class StoreTests(TempDirTests):
         self.assertTrue(chat_store.delete_chat(self.dir, saved["id"]))  # once it is free
         self.assertFalse(leftover.exists())
 
+    def test_a_save_that_cannot_read_the_file_fails_instead_of_guessing(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        chat_store.delete_chat(self.dir, saved["id"])
+        with patch.object(Path, "read_text", side_effect=PermissionError("locked by another program")),                 patch("chat_store.time.sleep"):
+            with self.assertRaises(PermissionError):
+                chat_store.save_chat(self.dir, saved)
+        with self.assertRaises(chat_store.ChatDeleted):
+            chat_store.load_chat(self.dir, saved["id"])  # still deleted
+
     def test_a_failed_delete_keeps_the_chat_savable(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
@@ -414,6 +424,12 @@ class TurnTests(TempDirTests):
         chat_store.add_turn(saved, "Story", "Opening\nEnding", language="en", turn_id="t1")
         chat_store.add_turn(saved, "Story", "Opening", language="en", truncated=True, turn_id="t1")  # stopped, then finished late
         self.assertEqual((saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("Opening\nEnding", False))
+
+    def test_a_restart_with_the_same_text_still_updates_its_language(self):
+        saved = self.make()
+        chat_store.add_turn(saved, "6 times 7?", "42", language="en", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "6 times 7?", "42", language="es", turn_id="t1")
+        self.assertEqual((saved["messages"][0]["language"], saved["messages"][1]["truncated"]), ("es", False))
 
     def test_the_same_prompt_in_another_turn_is_a_new_exchange(self):
         saved = self.make()
@@ -1054,6 +1070,16 @@ class BrowserTests(TempDirTests):
         self.assertTrue(chat_store.load_chat(self.dir, chat_id)["messages"][0]["lookup"])
         events = self.post({"prompt": "Hi", "was_lookup": "yes"})
         self.assertEqual(list(events[0]), ["error"])
+
+    def test_a_reply_the_page_stopped_is_not_saved(self):
+        from browser_chat import ChatHandler, Turn
+
+        handler = SimpleNamespace(
+            saving_to=lambda: self.dir, client_gone=lambda: True, args=self.args(), server=SimpleNamespace(),
+        )
+        turn = Turn("20260101-000000-aaaaaa", "t1", "Story", "en", False, None)
+        self.assertEqual(ChatHandler.save_turn(handler, turn, "Opening more", True), {})
+        self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_list_endpoint(self):
         status, head, content = self.request("GET", "/api/chats")
