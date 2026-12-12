@@ -9,8 +9,10 @@ import re
 import select
 import socket
 import sys
+from typing import NamedTuple
 import webbrowser
 
+import chat_store
 from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
     APPROVED_LANGUAGES, EMPTY_REPLY, EXCERPTS_LACKING, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated,
@@ -26,11 +28,22 @@ ASSETS = {
     "/markdown.js": ("markdown.js", "text/javascript; charset=utf-8"),
 }
 LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+CHATS_PATH = "/api/chats"
 
 
 def without_lone_surrogates(text):
     """Replace halves of surrogate pairs, which JSON allows but UTF-8 cannot encode, with U+FFFD."""
     return LONE_SURROGATE.sub("\ufffd", text)
+
+
+class Turn(NamedTuple):
+    """What a request asked for, as far as saving it goes: partial is the cut-off reply being continued, if any."""
+
+    chat: str | None
+    prompt: str
+    language: str
+    lookup: bool
+    partial: str | None
 
 
 class ChatHandler(BaseHTTPRequestHandler):
@@ -78,6 +91,9 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.begin_response("application/json; charset=utf-8", len(body))
             self.wfile.write(body)
             return
+        if self.path == CHATS_PATH or self.path.startswith(f"{CHATS_PATH}/"):
+            self.get_chats()
+            return
         if self.path not in ASSETS:
             self.send_error(404)
             return
@@ -86,8 +102,87 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.begin_response(content_type, len(body))
         self.wfile.write(body)
 
+    def saving_to(self):
+        """The folder saved chats go to, or None when saving is off."""
+        return getattr(self.args, "chats", None)
+
+    def send_json(self, data):
+        body = json.dumps(data).encode("utf-8")
+        self.begin_response("application/json; charset=utf-8", len(body))
+        self.wfile.write(body)
+
+    def chat_id_in_path(self):
+        """The saved chat id a /api/chats/<id> path names, or None when it names none or saving is off."""
+        chat_id = self.path[len(CHATS_PATH) + 1:]
+        return chat_id if self.saving_to() is not None and chat_store.is_valid_id(chat_id) else None
+
+    def get_chats(self):
+        directory = self.saving_to()
+        if self.path == CHATS_PATH:
+            self.send_json({"saving": directory is not None, "chats": chat_store.list_chats(directory) if directory else []})
+            return
+        chat_id = self.chat_id_in_path()
+        try:
+            if chat_id is None:
+                raise chat_store.ChatStoreError
+            saved = chat_store.load_chat(directory, chat_id)
+        except chat_store.ChatStoreError:
+            self.send_error(404)
+            return
+        self.send_json(saved)
+
+    def do_DELETE(self):
+        host = self.local_host()
+        if self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}":
+            self.send_error(403)
+            return
+        chat_id = self.chat_id_in_path() if self.path.startswith(f"{CHATS_PATH}/") else None
+        if chat_id is None:
+            self.send_error(404)
+            return
+        try:
+            deleted = chat_store.delete_chat(self.saving_to(), chat_id)
+        except OSError:
+            self.send_error(500)
+            return
+        self.send_json({"deleted": deleted})
+
+    def save_turn(self, turn, reply, truncated):
+        """Save a finished turn in its chat and return the done event's chat field ({} when nothing was saved).
+
+        reply is the whole reply; for a continuation, the text sent before it plus the new text.
+        A failure is reported once on stderr and does not stop the reply.
+        """
+        directory = self.saving_to()
+        if directory is None:
+            return {}
+        try:
+            with chat_store.WRITE_LOCK:
+                try:
+                    saved = chat_store.load_chat(directory, turn.chat) if turn.chat else None
+                except chat_store.ChatStoreError:
+                    saved = None  # an unknown or unreadable chat starts a new one
+                if saved is None:
+                    settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
+                    saved = chat_store.new_chat(
+                        model=getattr(self.args, "model", None), language=turn.language, source="browser", settings=settings,
+                    )
+                chat_store.add_turn(
+                    saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
+                    continued=turn.partial is not None,
+                )
+                chat_store.save_chat(directory, saved)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            if not getattr(self.args, "save_warned", False):
+                self.args.save_warned = True
+                print(f"Could not save this chat: {error}", file=sys.stderr)
+            return {}
+        return {"chat": saved["id"]}
+
     def read_request(self):
-        """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts).
+        """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts, turn).
+
+        turn is the Turn the request asks for, for saving it.
 
         answer is set when the request is answered without the model. Otherwise messages are
         what to send; for a new prompt, previous is the last reply in the history and
@@ -105,6 +200,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         prompt = request["prompt"]
         history = request["history"]
         incomplete = request.get("partial")
+        chat_id = request.get("chat")
+        if chat_id is not None and not chat_store.is_valid_id(chat_id):
+            raise ValueError
         language = request.get("language")
         looking = request.get("lookup", False)
         if not isinstance(looking, bool):
@@ -134,10 +232,11 @@ class ChatHandler(BaseHTTPRequestHandler):
             incomplete = without_lone_surrogates(incomplete)
         # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
         previous = history[-1]["content"] if incomplete is None and history and not looking else None
+        turn = Turn(chat_id, prompt, language, looking, incomplete)
         if previous is not None and not looking:
             answer = shortcut_reply(prompt, previous, language)
             if answer is not None:
-                return answer, None, None, None, None, None, None
+                return answer, None, None, None, None, None, None, turn
         sources = None
         without_excerpts = None  # the same request without excerpts, for a reply that finds they do not answer
         if looking:
@@ -158,7 +257,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             )
         suggestion = suggested_language(prompt, language) if incomplete is None else None
         translation = translation_task(history, prompt) if incomplete is None and not looking else None
-        return None, messages, previous, suggestion, sources, translation, without_excerpts
+        return None, messages, previous, suggestion, sources, translation, without_excerpts, turn
 
     def do_POST(self):
         host = self.local_host()
@@ -175,15 +274,20 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                answer, messages, previous, suggestion, sources, translation, without_excerpts = self.read_request()
+                answer, messages, previous, suggestion, sources, translation, without_excerpts, turn = self.read_request()
                 if answer is not None:
                     event(text=answer)
-                    event(done=True)
+                    event(done=True, **self.save_turn(turn, answer, False))
                     return
                 if sources is not None:
                     event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 offer = {"suggest": suggestion} if suggestion else {}
                 has_text = False
+                chunks = []
+
+                def whole_reply():  # the browser joins a continuation to the text it had with a newline
+                    text = "".join(chunks).strip()
+                    return f"{turn.partial}\n{text}" if turn.partial is not None else text
 
                 def on_retry(outcome):
                     if outcome == EXCERPTS_LACKING:  # nothing was shown yet, so the reply's note changes
@@ -196,15 +300,16 @@ class ChatHandler(BaseHTTPRequestHandler):
                 with closing(reply):
                     for chunk in reply:
                         has_text = has_text or bool(chunk.strip())
+                        chunks.append(chunk)
                         event(text=chunk)
                 if not has_text:
                     raise ChatError(EMPTY_REPLY)
-                event(done=True, **offer)
+                event(done=True, **self.save_turn(turn, whole_reply(), False), **offer)
             except ReplyCancelled:
                 pass  # the browser stopped the reply, so there is nothing to tell it
             except ReplyTruncated:
                 if has_text:
-                    event(done=True, truncated=True, **offer)
+                    event(done=True, truncated=True, **self.save_turn(turn, whole_reply(), True), **offer)
                 else:
                     event(error=NO_TEXT_LIMIT)
             except ChatError as error:
