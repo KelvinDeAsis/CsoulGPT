@@ -37,6 +37,10 @@ class ChatMissing(ChatStoreError):
     """There is no file for this chat id."""
 
 
+class ChatDeleted(ChatStoreError):
+    """The chat was deleted, so its id is never written again."""
+
+
 def chats_dir(explicit=None, environ=os.environ):
     """The folder for saved chats: the explicit path, else CSOULGPT_CHATS, else the chats folder next to the app."""
     if explicit:
@@ -58,6 +62,11 @@ def is_valid_id(chat_id):
 
 def new_id():
     return f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+
+
+def _marker(directory, chat_id):
+    """The empty file that records a deleted chat id. It holds no text from the chat."""
+    return _path(directory, chat_id).with_suffix(".deleted")
 
 
 def _path(directory, chat_id):
@@ -153,17 +162,20 @@ def save_chat(directory, chat, *, new=False):
     """Write the chat as <id>.json: to a temporary file in the same folder, then into place.
 
     With new, the chat has never been saved: if another file already has its id, it gets a new
-    id rather than replacing that file. Raises ChatStoreError for a bad id and OSError (or
-    ValueError for text that cannot be encoded) when the file cannot be written; the old file,
-    if any, is left as it was.
+    id rather than replacing that file. Raises ChatDeleted when the id was deleted, even by
+    another program while this one was writing; ChatStoreError for a bad id; and OSError (or
+    ValueError for text that cannot be encoded) when the file cannot be written. On an error
+    the old file, if any, is left as it was.
     """
     with LOCK:
         target = _path(directory, chat.get("id"))
         directory = target.parent
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        while new and target.exists():
+        while new and (target.exists() or _marker(directory, target.stem).exists()):
             chat["id"] = new_id()
             target = _path(directory, chat["id"])
+        if _marker(directory, target.stem).exists():
+            raise ChatDeleted(f"Saved chat {target.stem} was deleted.")
         temporary = _write_temporary(directory, target.stem, chat)
         try:
             for attempt in range(REPLACE_TRIES):
@@ -177,6 +189,11 @@ def save_chat(directory, chat, *, new=False):
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
+        # delete_chat writes the marker before it removes the file, so a delete that raced
+        # this save is seen here, and the file just written goes too.
+        if _marker(directory, target.stem).exists():
+            target.unlink(missing_ok=True)
+            raise ChatDeleted(f"Saved chat {target.stem} was deleted.")
 
 
 _MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
@@ -259,10 +276,23 @@ def list_chats(directory):
     return found
 
 
+def is_deleted(directory, chat_id):
+    return _marker(directory, chat_id).exists()
+
+
+def mark_deleted(directory, chat_id):
+    """Record that chat_id was deleted, so no save writes it again."""
+    marker = _marker(directory, chat_id)
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker.touch()
+
+
 def delete_chat(directory, chat_id):
     """Delete one saved chat. False when there was none.
 
-    Raises ChatStoreError when the file is not a saved chat, so no other file is ever removed.
+    The id is marked deleted first, so a chat still open in the terminal or the browser is not
+    saved again. Raises ChatStoreError when the file is not a saved chat, so no other file is
+    ever removed.
     """
     with LOCK:
         try:
@@ -271,7 +301,12 @@ def delete_chat(directory, chat_id):
             if _path(directory, chat_id).exists():
                 raise
             return False
-        _path(directory, chat_id).unlink()
+        mark_deleted(directory, chat_id)
+        try:
+            _path(directory, chat_id).unlink()
+        except BaseException:
+            _marker(directory, chat_id).unlink(missing_ok=True)
+            raise
     return True
 
 
@@ -314,21 +349,24 @@ class Recorder:
         self.model, self.language, self.settings, self.replay_of = model, language, settings, replay_of
         self.chat = None
         self.written = False  # whether the chat's file has been written
+        self.deleted = False  # the chat was deleted while open, so it is not saved again
         self.warned = False
 
     def start_over(self):
         """Begin a new chat with the next turn (the user typed /reset)."""
-        self.chat, self.written = None, False
+        self.chat, self.written, self.deleted = None, False, False
 
     def record(self, prompt, reply, *, language, lookup=False, truncated=False):
         """Add a finished turn and save the chat. Never raises.
 
-        A failed save keeps the turn in memory, so the next save writes it too. A chat whose
-        file was deleted while it was open goes on in a new file, without the deleted turns.
+        A failed save keeps the turn in memory, so the next save writes it too. A chat that was
+        deleted while it was open is not saved again until /reset starts a new one.
         """
+        if self.deleted:
+            return
         try:
             if self.written and not (self.directory / f"{self.chat['id']}.json").exists():
-                self.start_over()
+                raise ChatDeleted("its file is gone")
             new = self.chat is None
             if new:
                 self.chat = new_chat(
@@ -338,6 +376,9 @@ class Recorder:
             add_turn(self.chat, prompt, reply, language=language, lookup=lookup, truncated=truncated)
             save_chat(self.directory, self.chat, new=new or not self.written)
             self.written = True
+        except ChatDeleted:
+            self.deleted, self.chat = True, None
+            print("This chat was deleted, so it is no longer saved. Type /reset to start a new saved chat.", file=sys.stderr)
         except (OSError, ValueError, TypeError, KeyError) as error:
             if not self.warned:
                 self.warned = True

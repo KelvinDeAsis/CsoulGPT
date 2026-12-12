@@ -145,11 +145,19 @@ class ChatHandler(BaseHTTPRequestHandler):
         if chat_id is None:
             self.send_error(404)
             return
+        unsaved = self.server.__dict__.setdefault("unsaved_chats", {})
         try:
             with chat_store.LOCK:
-                # A turn kept in memory after a failed save must not bring the chat back.
-                held = self.server.__dict__.setdefault("unsaved_chats", {}).pop(chat_id, None)
-                deleted = chat_store.delete_chat(self.saving_to(), chat_id) or held is not None
+                held = unsaved.pop(chat_id, None)  # turns kept in memory after a failed save
+                try:
+                    deleted = chat_store.delete_chat(self.saving_to(), chat_id)
+                    if held is not None and not deleted:
+                        chat_store.mark_deleted(self.saving_to(), chat_id)
+                        deleted = True
+                except BaseException:
+                    if held is not None:
+                        unsaved[chat_id] = held  # nothing was deleted, so keep them
+                    raise
         except chat_store.ChatStoreError:
             self.send_error(404)  # not a saved chat, so it is not removed
             return
@@ -174,8 +182,12 @@ class ChatHandler(BaseHTTPRequestHandler):
             if saved is None and turn.chat:
                 try:
                     saved, written = chat_store.load_chat(directory, turn.chat), True
+                    if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
+                        saved, written, turn = None, False, turn._replace(chat=None)
                 except chat_store.ChatMissing:
-                    pass  # the page's own new id: the chat starts with this turn
+                    if chat_store.is_deleted(directory, turn.chat):
+                        return {}  # deleted while the page still had it open: its turns are not saved again
+                    # otherwise the page's own new id: the chat starts with this turn
                 except chat_store.ChatStoreError:
                     turn = turn._replace(chat=None)  # damaged or unreadable: leave that file alone
             if saved is None:
@@ -191,6 +203,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             try:
                 chat_store.save_chat(directory, saved, new=not written)
                 written = True
+            except chat_store.ChatDeleted:
+                return {}  # deleted while the page still had it open: its turns are not saved again
             except (OSError, ValueError) as error:
                 unsaved[saved["id"]] = saved, written
                 if not getattr(self.args, "save_warned", False):
