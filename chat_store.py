@@ -258,17 +258,21 @@ def save_chat(directory, chat, *, new=False):
         _replace(directory, target, chat)
 
 
-def _remove_temporaries(directory, chat_id):
-    """Remove what a save that was killed before it finished left behind for this chat.
+TEMPORARY = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}\.[0-9a-f]{8}\.tmp")
 
-    Only called while holding the folder lock, when no save of it can be running.
+
+def _remove_temporaries(directory):
+    """Remove what saves that were killed before they finished left behind, for any chat.
+
+    Only called while holding the folder lock, when no save can be running in any program.
     """
-    for leftover in Path(directory).glob(f"{chat_id}.*.tmp"):
-        leftover.unlink(missing_ok=True)
+    for leftover in Path(directory).glob("*.tmp"):
+        if TEMPORARY.fullmatch(leftover.name):
+            leftover.unlink(missing_ok=True)
 
 
 def _replace(directory, target, data):
-    _remove_temporaries(directory, target.stem)
+    _remove_temporaries(directory)
     temporary = _write_temporary(directory, target.stem, data)
     try:
         _retry_locked(lambda: os.replace(temporary, target))
@@ -372,6 +376,7 @@ def delete_chat(directory, chat_id, *, unsaved=False):
     if not unsaved and not path.parent.is_dir():
         return False
     with locked(path.parent):
+        _remove_temporaries(path.parent)  # a killed first save may have left the chat's text there
         try:
             load_chat(directory, chat_id)
         except ChatDeleted:

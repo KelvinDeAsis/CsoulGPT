@@ -264,6 +264,22 @@ class StoreTests(TempDirTests):
         self.assertFalse(leftover.exists())
         self.assertNotIn("Private words", "".join(p.read_text(encoding="utf-8") for p in self.dir.iterdir()))
 
+    def test_a_killed_first_save_leaves_no_text_after_the_next_save_or_delete(self):
+        self.dir.mkdir()
+        never_saved = "20260101-000000-aaaaaa"
+        leftover = self.dir / f"{never_saved}.0badf00d.tmp"
+        for clean_up in ("delete", "save"):
+            with self.subTest(clean_up=clean_up):
+                leftover.write_text('{"messages": "Private words"}', encoding="utf-8")
+                if clean_up == "delete":
+                    self.assertFalse(chat_store.delete_chat(self.dir, never_saved))  # there is no chat to delete
+                else:
+                    chat_store.save_chat(self.dir, self.make(("Other", "r")))
+                self.assertFalse(leftover.exists())
+        (self.dir / "notes.tmp").write_text("not ours", encoding="utf-8")
+        chat_store.save_chat(self.dir, self.make(("Other", "r")))
+        self.assertTrue((self.dir / "notes.tmp").exists())  # only files named like the app's own are removed
+
     def test_a_failed_delete_keeps_the_chat_savable(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
@@ -939,6 +955,30 @@ class BrowserTests(TempDirTests):
         self.post({"prompt": "Four", "chat": chat_id})
         saved = [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]]
         self.assertEqual(sorted(saved), ["Four", "One", "Three", "Two"])
+
+    def test_two_failed_saves_at_once_keep_both_turns(self):
+        chat_id = self.post({"prompt": "One"})[-1]["chat"]
+        real_save = chat_store.save_chat
+
+        def save_while_another_request_fails(directory, chat, **options):
+            if chat["messages"][-2]["content"] == "Two":
+                # Another request for this chat finishes now, and cannot even lock the folder.
+                with patch("chat_store.locked", side_effect=OSError("folder busy")):
+                    self.post({"prompt": "Three", "chat": chat_id})
+                raise OSError("disk full")
+            return real_save(directory, chat, **options)
+
+        with patch("chat_store.save_chat", side_effect=save_while_another_request_fails), redirect_stderr(io.StringIO()):
+            self.post({"prompt": "Two", "chat": chat_id})
+        self.post({"prompt": "Four", "chat": chat_id})
+        saved = [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]]
+        self.assertEqual(sorted(saved), ["Four", "One", "Three", "Two"])
+
+    def test_a_stopped_lookup_continued_without_excerpts_is_saved_as_a_lookup(self):
+        chat_id = self.post({"prompt": "bikes", "partial": "Bikes have", "was_lookup": True, "turn": "t1"})[-1]["chat"]
+        self.assertTrue(chat_store.load_chat(self.dir, chat_id)["messages"][0]["lookup"])
+        events = self.post({"prompt": "Hi", "was_lookup": "yes"})
+        self.assertEqual(list(events[0]), ["error"])
 
     def test_list_endpoint(self):
         status, head, content = self.request("GET", "/api/chats")

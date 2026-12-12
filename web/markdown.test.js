@@ -236,6 +236,13 @@ test('makes saved chat ids in the server\'s format', () => {
   assert.notEqual(newChatId(), newChatId());
 });
 
+test('marks a lookup continued without excerpts so it is saved as a lookup', () => {
+  const request = {prompt: 'current', history: [], partial: 'start', language: 'en'};
+  assert.equal(JSON.parse(buildRequestBody({...request, lookup: false, wasLookup: true})).was_lookup, true);
+  assert.equal(JSON.parse(buildRequestBody({...request, lookup: true, wasLookup: true})).was_lookup, undefined);
+  assert.equal(JSON.parse(buildRequestBody({...request, wasLookup: false})).was_lookup, undefined);
+});
+
 test('includes the turn id only when there is one', () => {
   const request = {prompt: 'current', history: [], partial: null, language: 'en'};
   assert.equal(JSON.parse(buildRequestBody(request)).turn, undefined);

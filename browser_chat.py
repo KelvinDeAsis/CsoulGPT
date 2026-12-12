@@ -211,7 +211,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         except chat_store.ChatDeleted:
             return {}
         except (OSError, ValueError) as error:
-            unsaved[chat_id] = pending if pending is not None else [*unsaved.pop(chat_id, []), this_turn]
+            with chat_store.LOCK:  # another request for this chat may have held turns meanwhile: keep them too
+                waiting = unsaved.pop(chat_id, [])
+                unsaved[chat_id] = [*pending, *waiting] if pending is not None else [*waiting, this_turn]
             if not getattr(self.args, "save_warned", False):
                 self.args.save_warned = True
                 print(f"Could not save this chat: {error}", file=sys.stderr)
@@ -248,6 +250,10 @@ class ChatHandler(BaseHTTPRequestHandler):
         looking = request.get("lookup", False)
         if not isinstance(looking, bool):
             raise ValueError
+        # A lookup continued without its excerpts is sent without lookup, but it is saved as one.
+        was_lookup = request.get("was_lookup", False)
+        if not isinstance(was_lookup, bool):
+            raise ValueError
         if language is None:
             language = "en"
         if not isinstance(language, str) or language not in APPROVED_LANGUAGES:
@@ -273,7 +279,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             incomplete = without_lone_surrogates(incomplete)
         # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
         previous = history[-1]["content"] if incomplete is None and history and not looking else None
-        turn = Turn(chat_id, turn_id, prompt, language, looking, incomplete)
+        turn = Turn(chat_id, turn_id, prompt, language, looking or was_lookup, incomplete)
         if previous is not None and not looking:
             answer = shortcut_reply(prompt, previous, language)
             if answer is not None:

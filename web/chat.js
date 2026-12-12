@@ -15,9 +15,10 @@ function clipTitle(prompt, segmenter = titleSegmenter) {
 
 const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
 
-function buildRequestBody({prompt, history, partial, language, lookup, chat, turnId}) {
+function buildRequestBody({prompt, history, partial, language, lookup, chat, turnId, wasLookup}) {
   const request = {prompt, history: [], partial, language};
   if (lookup === true) request.lookup = true;
+  else if (wasLookup === true) request.was_lookup = true;  // saved as a lookup, though sent without excerpts
   if (typeof chat === 'string') request.chat = chat;  // the saved chat this turn belongs to
   if (typeof turnId === 'string') request.turn = turnId;  // a continued or restarted turn replaces its saved reply
   const emptyBody = JSON.stringify(request);
@@ -433,7 +434,7 @@ function startChat() {
       // A reply that was retried without excerpts continues without them too.
       const lookup = turn.lookup && !(turn.answer && turn.withoutExcerpts);
       const body = buildRequestBody({
-        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup, chat: chat.savedId, turnId: turn.id,
+        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup, chat: chat.savedId, turnId: turn.id, wasLookup: Boolean(turn.lookup),
       });
       const response = await fetch('/api/chat', {
         method: 'POST',
