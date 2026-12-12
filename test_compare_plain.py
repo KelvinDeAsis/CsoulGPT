@@ -190,7 +190,7 @@ class PlainClientTests(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/api/chat"))
         self.assertEqual(
             json.loads(body),
-            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True, "think": True},
         )
         self.assertTrue(connection.closed)
 
@@ -537,7 +537,7 @@ def review_rows():
         make_row("language", "en-native", "plain", "pass", reply, language="en"),  # fine
         make_row("language", "es-native", "csoulgpt", "review", "ok", language="es"),
         make_row("language", "zh-native", "plain", "fail", "Hello.", language="zh"),
-        make_row("name", "name-gap", "plain", "pass", "Your name is Riley.", prompt=list(NAME_GAP_CHAT)),
+        make_row("name", "name-gap", "plain", "pass", "Your name is Riley.", prompt=list(NAME_GAP_CHAT), key="name-pass"),  # every name reply is reviewed
         make_row("name", "name-gap", "csoulgpt", "review", "I do not know.", prompt=list(NAME_GAP_CHAT), key="name-review"),
         make_row("name", "name-gap", "csoulgpt", "fail", "", prompt=list(NAME_GAP_CHAT), key="name-failed", error="x"),
     ]
@@ -545,14 +545,14 @@ def review_rows():
 
 class ReviewTests(TempDirectory):
     def test_needs_review(self):
-        wanted = {"b", "c", "d", "f", "es-native", "zh-native", "name-review"}
+        wanted = {"b", "c", "d", "f", "es-native", "zh-native", "name-pass", "name-review"}
         got = {row["case"] if row["part"] != "name" else row["key"] for row in review_rows() if needs_review(row)}
         self.assertEqual(got, wanted)
 
     def test_blind_rows_have_only_the_reviewer_fields(self):
         review = blind_rows(review_rows())
         by_key = {entry["key"]: entry for entry in review}
-        self.assertEqual(len(review), 7)
+        self.assertEqual(len(review), 8)
         knowledge = by_key["plain-knowledge-c"]
         self.assertEqual(
             knowledge,
@@ -596,7 +596,7 @@ class ReviewTests(TempDirectory):
             self.assertEqual(compare_plain.main(["--grade-file", str(run), "--blind-out", str(out), "--seed", "4"]), 0)
         written = read_rows(out)
         self.assertEqual([entry["key"] for entry in written], [entry["key"] for entry in blind_rows(review_rows(), 4)])
-        self.assertIn("Wrote 7 replies to review", stdout.getvalue())
+        self.assertIn("Wrote 8 replies to review", stdout.getvalue())
         with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             compare_plain.main(["--grade-file", str(run), "--blind-out", str(out)])
 
@@ -645,8 +645,8 @@ class GradeTests(TempDirectory):
 
     def test_counts_of_review_rows_and_ungraded_rows(self):
         rows = review_rows()
-        self.assertEqual(review_counts(rows, {}), (7, 7))
-        self.assertEqual(review_counts(rows, {"name-review": "pass", "plain-knowledge-c": "wrong"}), (7, 5))
+        self.assertEqual(review_counts(rows, {}), (8, 8))
+        self.assertEqual(review_counts(rows, {"name-review": "pass", "plain-knowledge-c": "wrong"}), (8, 6))
 
     def test_command_line_reports_a_bad_grade_file(self):
         run = self.directory / "run.jsonl"
@@ -722,14 +722,14 @@ class SummaryTests(TempDirectory):
         self.assertIn("Replies with no visible answer: plain 1 of 8 (reasoning_only 1); CsoulGPT 0 of 8 after 2 retries (reasoning_only 2)", text)
         self.assertIn("CsoulGPT retries for other reasons: repeat 1", text)
         self.assertIn("CsoulGPT retries by reason, all requests: reasoning_only 2, repeat 1", text)
-        # The wrong answer and the name review; the empty language reply has nothing to read.
-        self.assertIn("Rows needing review: 2; left ungraded: 2", text)
+        # The wrong answer and both name replies; the empty language reply has nothing to read.
+        self.assertIn("Rows needing review: 3; left ungraded: 3", text)
         self.assertIn("count as failures", text)
 
     def test_ungraded_note_goes_away_when_everything_is_graded(self):
-        grades = {"p2": "wrong", "np": "fail"}
+        grades = {"p2": "wrong", "np": "fail", "nc": "pass"}
         text = "\n".join(summary_lines(summary_rows(), grades))
-        self.assertIn("Rows needing review: 2; left ungraded: 0", text)
+        self.assertIn("Rows needing review: 3; left ungraded: 0", text)
         self.assertNotIn("count as failures", text)
 
     def test_markdown_table(self):

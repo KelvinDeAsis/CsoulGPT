@@ -5,7 +5,10 @@
     python -B compare_plain.py --grade-file run.jsonl --grades grades.jsonl --markdown
 
 Two arms answer every input back to back. "plain" is the model as Ollama ships it: one chat request with only the
-messages, no system prompt, no thinking setting, no options, no retries and no lookup. "csoulgpt" is the app's own path:
+messages and thinking on (as Ollama's own app shows it, with the reasoning kept apart from the answer), no system prompt,
+no options (so Ollama's defaults, such as the model's temperature), no retries and no lookup. Without the thinking
+setting this model writes its reasoning into the answer text, which would grade that reasoning as the reply.
+"csoulgpt" is the app's own path:
 the app's system prompt and checks (chat_messages and stream_reply, with their retries) and, for knowledge questions,
 the re-ranked lookup with its retry without excerpts. Which arm goes first alternates, so neither always runs first.
 Numbers swing between batches, so only compare arms from one run.
@@ -128,10 +131,11 @@ class PlainReply(NamedTuple):
 def plain_reply(model, messages, endpoint=None, connect=ollama_connection):
     """Ask Ollama for one reply with nothing but the model and the messages, as it would answer by default.
 
-    The body is exactly {"model", "messages", "stream"}: no system prompt, no thinking setting, no options. The text
-    is the raw message content; thinking is only counted. Raise ChatError when the request fails.
+    The body is exactly {"model", "messages", "stream", "think": true}: no system prompt and no options. Thinking is
+    on so Ollama returns the reasoning apart from the answer, as its own app shows it. The text is the raw message
+    content; thinking is only counted. Raise ChatError when the request fails.
     """
-    body = json.dumps({"model": model, "messages": messages, "stream": True}).encode("utf-8")
+    body = json.dumps({"model": model, "messages": messages, "stream": True, "think": True}).encode("utf-8")
     endpoint = endpoint or ollama_endpoint()
     where = ollama_location(endpoint)
     connection = connect(CHAT_TIMEOUT, endpoint)
@@ -473,13 +477,14 @@ def _abstains(reply):
 def needs_review(row):
     """Report whether a row's automatic grade needs a human look.
 
-    A reply that never came (an error with no text) has nothing to read, so it is not reviewed.
+    Every name reply is reviewed, since a hedged "could you confirm your name is Riley?" still names the user. A reply
+    that never came (an error with no text) has nothing to read, so it is not reviewed.
     """
     if row.get("error") and not row.get("reply", "").strip():
         return False
     if row["part"] == "knowledge":
         return row["auto"] != "correct" or _abstains(row["reply"])
-    return row["auto"] in ("review", "fail")
+    return row["part"] == "name" or row["auto"] in ("review", "fail")
 
 
 def blind_rows(rows, seed=0):
@@ -739,7 +744,7 @@ def header_lines(args, options, parts, items, rerank, version, revision, today=N
         f"Model: {args.model}",
         f"Ollama: {version}",
         f"Git: {revision}",
-        "Plain LFM: Ollama defaults (no system prompt, thinking, options or retries; one request per reply)",
+        "Plain LFM: Ollama defaults with thinking on (no system prompt, options or retries; one request per reply)",
         f"CsoulGPT: app settings (thinking {'on' if args.think else 'off'}, temperature {args.temperature}, "
         f"reply limit {args.max_tokens}, auto limit on, retries on, re-ranked lookup for knowledge)",
         f"Parts: {', '.join(parts)}; runs {options.runs}; knowledge repeats {options.knowledge_repeats}",
