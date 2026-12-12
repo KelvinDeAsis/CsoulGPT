@@ -15,9 +15,10 @@ function clipTitle(prompt, segmenter = titleSegmenter) {
 
 const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
 
-function buildRequestBody({prompt, history, partial, language, lookup}) {
+function buildRequestBody({prompt, history, partial, language, lookup, chat}) {
   const request = {prompt, history: [], partial, language};
   if (lookup === true) request.lookup = true;
+  if (typeof chat === 'string') request.chat = chat;  // the saved chat this turn belongs to
   const emptyBody = JSON.stringify(request);
   const encoder = new TextEncoder();
   let size = encoder.encode(emptyBody).length;
@@ -61,7 +62,7 @@ function startChat() {
   let lookupAvailable = false;
 
   function newChat() {
-    return {turns: [], draft: '', busy: false, controller: null, language: 'en'};
+    return {turns: [], draft: '', busy: false, controller: null, language: 'en', savedId: null};
   }
 
   function languageTag(code) {
@@ -424,7 +425,7 @@ function startChat() {
       // A reply that was retried without excerpts continues without them too.
       const lookup = turn.lookup && !(turn.answer && turn.withoutExcerpts);
       const body = buildRequestBody({
-        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup,
+        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup, chat: chat.savedId,
       });
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -453,6 +454,7 @@ function startChat() {
               if (!segment) throw new Error('The model returned no answer. Try again.');
               appendSegment(turn, segment);
               turn.truncated = Boolean(event.truncated);
+              if (typeof event.chat === 'string') chat.savedId = event.chat;
               const {suggest} = event;
               if (allowSuggestion && chat.language === turn.language && typeof suggest === 'string' &&
                   Object.hasOwn(LANGUAGES, suggest) && suggest !== turn.language) {
