@@ -38,6 +38,16 @@ class CompatibilityModuleTests(unittest.TestCase):
         self.assertEqual(csoulgpt.language.APPROVED_LANGUAGES, ("en", "es", "zh"))
         self.assertIsNone(csoulgpt.language.suggested_language("Olá, você está bem? Eu estou muito bem.", "en"))
 
+    def test_deleting_a_name_from_local_chat_leaves_the_package_intact(self):
+        original = local_chat.stream_reply
+        del local_chat.stream_reply
+        try:
+            self.assertIs(csoulgpt.replies.stream_reply, original)
+            self.assertIs(csoulgpt.terminal.stream_reply, original)
+        finally:
+            local_chat.stream_reply = original
+        self.assertIs(csoulgpt.terminal.stream_reply, original)
+
     def test_a_new_name_set_on_local_chat_stays_there(self):
         local_chat.ONLY_HERE = 1
         try:

@@ -18,7 +18,7 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Three reply languages.** English, Spanish, and Simplified Chinese, with translation requests, an offer to switch languages, and name recall across long chats.
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 8,192-token context. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 549 Python unit tests and 32 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** 550 Python unit tests and 32 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 

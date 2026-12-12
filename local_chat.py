@@ -53,10 +53,7 @@ class _SharedModule(types.ModuleType):
             setattr(module, name, value)
         super().__setattr__(name, value)
 
-    def __delattr__(self, name):
-        for module in self._owners(name):
-            delattr(module, name)
-        super().__delattr__(name)
+    # Deleting a name removes it here only, so the package keeps working and a later assignment stays local.
 
 
 sys.modules[__name__].__class__ = _SharedModule
