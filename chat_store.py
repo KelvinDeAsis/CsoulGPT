@@ -112,12 +112,16 @@ def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, tu
     """Add one user message and the reply to it.
 
     turn_id names a browser turn. When a user message with that id is already saved, the turn
-    was continued or restarted in another language, so its reply is replaced instead.
+    was continued or restarted in another language, so its reply is replaced instead, unless
+    the new reply is only the start of the saved one: that is an older request finishing late,
+    for example one the user stopped and then continued.
     """
     stamp = now()
     messages = chat["messages"]
     for i in range(len(messages) - 2, -1, -2):
         if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
+            if messages[i + 1]["content"].startswith(reply):
+                return chat  # stale: the saved reply already holds this text and more
             # A lookup reply continued without its excerpts was still a lookup.
             messages[i].update(language=language, lookup=bool(messages[i].get("lookup")) or lookup)
             messages[i + 1].update(content=reply, time=stamp, truncated=truncated)
@@ -238,11 +242,13 @@ def _write_temporary(directory, stem, chat):
         return temporary
 
 
-def save_chat(directory, chat, *, new=False):
+def save_chat(directory, chat, *, new=False, written=False):
     """Write the chat as <id>.json: to a temporary file in the same folder, then into place.
 
     With new, the chat has never been saved: if another file already has its id, it gets a new
-    id rather than replacing that file. Raises ChatDeleted when the id was deleted;
+    id rather than replacing that file. With written, this program wrote the file before, so a
+    file that is gone was deleted (also by hand) and is not written again. Raises ChatDeleted
+    when the id was deleted;
     ChatStoreError for a bad id; and OSError (or ValueError for text that cannot be encoded)
     when the file cannot be written. On an error the old file, if any, is left as it was. The
     whole save holds the folder lock, so no delete or other save can come in between.
@@ -253,7 +259,7 @@ def save_chat(directory, chat, *, new=False):
         while new and target.exists():
             chat["id"] = new_id()
             target = _path(directory, chat["id"])
-        if _is_tombstone(target):
+        if _is_tombstone(target) or written and not target.exists():
             raise ChatDeleted(f"Saved chat {target.stem} was deleted.")
         _replace(directory, target, chat)
 
@@ -261,17 +267,23 @@ def save_chat(directory, chat, *, new=False):
 TEMPORARY = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}\.[0-9a-f]{8}\.tmp")
 
 
-def _remove_temporaries(directory):
+def _remove_temporaries(directory, required=None):
     """Remove what saves that were killed before they finished left behind, for any chat.
 
     Only called while holding the folder lock, when no save can be running in any program.
+    A leftover another program has open is skipped and goes with a later save, except one of
+    the chat named by required: that raises, so a delete never reports success while its text
+    is still on disk.
     """
     for leftover in Path(directory).glob("*.tmp"):
         if TEMPORARY.fullmatch(leftover.name):
+            if leftover.name.startswith(f"{required}."):
+                _retry_locked(lambda: leftover.unlink(missing_ok=True))
+                continue
             try:
                 leftover.unlink(missing_ok=True)
             except OSError:
-                pass  # another program has it open: it goes with a later save or delete
+                pass
 
 
 def _replace(directory, target, data):
@@ -378,7 +390,7 @@ def delete_chat(directory, chat_id):
     if not path.parent.is_dir():
         return False
     with locked(path.parent):
-        _remove_temporaries(path.parent)  # a killed first save may have left the chat's text there
+        _remove_temporaries(path.parent, required=chat_id)  # a killed save may have left the chat's text there
         try:
             load_chat(directory, chat_id)
         except ChatDeleted:
@@ -444,8 +456,6 @@ class Recorder:
         if self.deleted:
             return
         try:
-            if self.written and not (self.directory / f"{self.chat['id']}.json").exists():
-                raise ChatDeleted("its file is gone")
             new = self.chat is None
             if new:
                 self.chat = new_chat(  # it starts in the language of its first turn, also after /reset
@@ -453,7 +463,7 @@ class Recorder:
                     settings=self.settings, replay_of=self.replay_of,
                 )
             add_turn(self.chat, prompt, reply, language=language, lookup=lookup, truncated=truncated)
-            save_chat(self.directory, self.chat, new=new or not self.written)
+            save_chat(self.directory, self.chat, new=new or not self.written, written=self.written)
             self.written = True
         except ChatDeleted:
             self.deleted, self.chat = True, None

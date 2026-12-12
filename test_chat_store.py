@@ -299,6 +299,25 @@ class StoreTests(TempDirTests):
         chat_store.save_chat(self.dir, self.make(("Later", "r")))
         self.assertFalse(leftover.exists())  # removed once it is free
 
+    def test_a_delete_fails_while_its_own_leftover_is_open(self):
+        saved = self.make(("Private words", "r"))
+        chat_store.save_chat(self.dir, saved)
+        leftover = self.dir / f"{saved['id']}.0badf00d.tmp"
+        leftover.write_text("Private words", encoding="utf-8")
+        real_unlink = Path.unlink
+
+        def unlink_unless_open(path, *args, **kwargs):
+            if path == leftover:
+                raise PermissionError("in use")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=unlink_unless_open), patch("chat_store.time.sleep"):
+            with self.assertRaises(PermissionError):
+                chat_store.delete_chat(self.dir, saved["id"])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["title"], "Private words")  # not reported deleted
+        self.assertTrue(chat_store.delete_chat(self.dir, saved["id"]))  # once it is free
+        self.assertFalse(leftover.exists())
+
     def test_a_failed_delete_keeps_the_chat_savable(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
@@ -389,6 +408,12 @@ class TurnTests(TempDirTests):
         self.assertEqual(len(saved["messages"]), 2)
         self.assertEqual((saved["messages"][0]["language"], saved["messages"][1]["content"]), ("es", "Había una vez."))
         self.assertFalse(saved["messages"][1]["truncated"])
+
+    def test_an_older_request_finishing_late_never_shortens_a_reply(self):
+        saved = self.make()
+        chat_store.add_turn(saved, "Story", "Opening\nEnding", language="en", turn_id="t1")
+        chat_store.add_turn(saved, "Story", "Opening", language="en", truncated=True, turn_id="t1")  # stopped, then finished late
+        self.assertEqual((saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("Opening\nEnding", False))
 
     def test_the_same_prompt_in_another_turn_is_a_new_exchange(self):
         saved = self.make()
@@ -499,6 +524,28 @@ class RecorderTests(TempDirTests):
         (saved,) = [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)]
         self.assertEqual([m["content"] for m in saved["messages"]], ["Fresh", "ok"])
         self.assertNotEqual(saved["id"], first_id)
+
+    def test_a_file_removed_by_hand_while_a_save_waits_for_the_lock_is_not_written_again(self):
+        recorder = self.recorder()
+        recorder.record("Private", "ok", language="en")
+        path = self.dir / f"{recorder.chat['id']}.json"
+        ready = self.dir.parent / "locked"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store; from pathlib import Path; "
+            "lock = chat_store.locked(Path(sys.argv[1])); lock.__enter__(); Path(sys.argv[2]).touch(); "
+            "time.sleep(1.0); Path(sys.argv[3]).unlink(); lock.__exit__(None, None, None)",
+            str(self.dir), str(ready), str(path),
+        ], cwd=Path(chat_store.__file__).parent)
+        self.addCleanup(holder.wait)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        with redirect_stderr(io.StringIO()):
+            recorder.record("Later", "ok", language="en")  # waits, then finds the file gone
+        self.assertEqual(holder.wait(timeout=20), 0)
+        self.assertFalse(path.exists())
 
     def test_a_file_removed_by_hand_while_open_is_not_written_again(self):
         recorder = self.recorder()
