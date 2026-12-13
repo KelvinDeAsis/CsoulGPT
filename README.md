@@ -18,11 +18,31 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Three reply languages.** English, Spanish, and Simplified Chinese, with translation requests, an offer to switch languages, and name recall across long chats.
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 8,192-token context. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 664 Python unit tests and 36 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** 731 Python unit tests and 36 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 
 Measured on Windows 11 with an RTX 4060 Ti (8 GB), Ollama 0.40.19, and `lfm2.5:8b`.
+
+### CsoulGPT vs. plain LFM
+
+The same inputs went to the bare model in Ollama (no system prompt, no retries, no lookup, Ollama's default settings with thinking on) and to CsoulGPT, back to back in one batch on December 13, 2026. Replies the automatic checks could not settle, and every name-recall reply, were graded blind with the arm hidden. Cells show the count, the rate, and its 95% interval. Each fact question was asked twice, so the fact differences use a bootstrap that resamples whole questions. The review hid which arm wrote each reply, but not its style: plain LFM's replies are much longer.
+
+| Area | Plain LFM | CsoulGPT | Difference (95% CI) |
+| --- | --- | --- | --- |
+| Facts, 77 test questions (154 replies) | 109 (71%, 63–77%) | **140** (91%, 85–95%) | +20 points (+11 to +30) |
+| Facts, 52 fresh questions (104 replies) | 57 (55%, 45–64%) | **98** (94%, 88–97%) | +39 points (+26 to +53) |
+| Recent and obscure facts (100 replies) | 11 (11%) | **85** (85%) | |
+| Facts the model already knows (158 replies) | 155 (98%) | 153 (97%) | about the same |
+| Chinese small talk answered in Chinese (50) | 25 (50%, 37–63%) | **50** (100%, 93–100%) | +50 points (+35 to +63) |
+| English question after a Portuguese greeting, answered in English (50) | 10 (20%, 11–33%) | **50** (100%, 93–100%) | +80 points (+65 to +89) |
+| English and Spanish small talk in the same language (100) | 100 | 100 | tie |
+| Name recall after an essay and a translation (50 chats) | 8 (16%, 8–29%) | **44** (88%, 76–94%) | +72 points (+55 to +82) |
+| Replies with no visible answer (about 650 requests per arm; lower is better) | **0** | 2 | about the same |
+
+Over all 129 questions, CsoulGPT answered 28 points more replies correctly (bootstrap 95% interval over questions +20 to +36) and gave 3 wrong answers to recent or obscure questions against 24 from plain LFM. It did not win everywhere. Plain LFM had no reply limit in Ollama and never returned an empty reply, while CsoulGPT's 2,048-token limit cut off the 400-word essay in 5 of 50 name chats (counted as failures above) and needed 29 retries to show any text. See [docs/measurements.md](docs/measurements.md#csoulgpt-vs-plain-lfm-december-13-2026).
+
+### Earlier measurements
 
 | What was measured | Result |
 | --- | --- |
@@ -142,7 +162,7 @@ python -B -m unittest discover -v
 node --test web/markdown.test.js
 ```
 
-GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The live evaluations need Ollama. They cover a 45-case input battery, a 24-case conversation rubric, reply-language drift, name recall, translations, repeated replies, and knowledge lookup. See [docs/evaluation.md](docs/evaluation.md) for how to run them and [docs/measurements.md](docs/measurements.md) for the results.
+GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The live evaluations need Ollama. They cover a same-batch comparison with plain LFM, a 45-case input battery, a 24-case conversation rubric, reply-language drift, name recall, translations, repeated replies, and knowledge lookup. See [docs/evaluation.md](docs/evaluation.md) for how to run them and [docs/measurements.md](docs/measurements.md) for the results.
 
 ## Documentation
 
