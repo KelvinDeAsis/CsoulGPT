@@ -133,6 +133,36 @@ A live run asks Ollama each question in a fresh chat, rotating the order of the 
 
 The automatic grade matches answer words after case and accent folding. A reply that names an accepted answer is `correct`, or `contradictory` when it also names a known wrong answer. Without an answer, wordings such as “I don't know” or “the excerpts do not state” are `abstain` and anything else is `wrong`. Review the replies, add a `grade` field to override a line's `auto` grade, and recompute the tables with `--grade-file`. The summary lists counts per condition and category, questions that improved or worsened against `baseline`, keyword fallbacks, lookup replies that got no excerpt, and replies that were retried without excerpts.
 
+## Compare with plain LFM
+
+`compare_plain.py` asks the bare model in Ollama and CsoulGPT the same things, back to back in one batch, and reports counts with 95% intervals. Run both arms in the same batch, because live LFM numbers swing between batches.
+
+| Arm | What it sends |
+| --- | --- |
+| `plain` | One `/api/chat` request with only the model, the messages, streaming, and thinking on. There is no system prompt, no options (so Ollama's defaults, such as the model's temperature of 0.2 and no reply limit), no retry, and no lookup. Without the thinking setting, this model writes its reasoning into the answer text. |
+| `csoulgpt` | The app's own path: `chat_messages()` and `stream_reply()` with their retries, temperature 0.7 and the 2,048-token limit, and for facts the re-ranked lookup with the retry without excerpts. |
+
+| Part | Inputs | Pass |
+| --- | --- | --- |
+| `language` | Small talk in English, Spanish, and Chinese, and “what did you just say?” after a Portuguese greeting, each `--runs` times | The reply is in the expected language. CsoulGPT's reply language is set to match. |
+| `name` | “hi im riley”, a 400-word essay, “translate it to english”, “What is my name?”, `--runs` times | The final reply names Riley as the user. A turn that fails ends the chat as a failure. |
+| `knowledge` | The `test` and `fresh` questions, `--knowledge-repeats` times | The answer is correct. |
+
+Every request also counts toward “no visible answer”: a reply with no text after the model's reasoning. The arm that goes first alternates.
+
+```powershell
+$env:CSOULGPT_PACK = "packs\simplewiki-20261201.sqlite"
+python -B .\compare_plain.py --out run.jsonl --runs 50 --knowledge-repeats 2
+python -B .\compare_plain.py --grade-file run.jsonl --blind-out review.jsonl
+python -B .\compare_plain.py --grade-file run.jsonl --grades grades.jsonl --markdown
+```
+
+- `--parts` picks and orders the parts (default `language,name,knowledge`). `--splits` picks the question sets (default `test,fresh`).
+- `--blind-out` writes a shuffled file of the replies that need a human look, without the arm, model, timing, or automatic grade: knowledge replies not graded correct or that read like an abstention, language replies the detector could not settle or failed, and every name reply.
+- `--grades` reads one `{"key": ..., "grade": ...}` line per reviewed reply. Knowledge grades are `correct`, `contradictory`, `wrong`, `abstain`, or `failed`; the others are `pass` or `fail`.
+- The difference uses Newcombe's hybrid score interval. For facts, a paired bootstrap over questions is printed too, since repeats of a question are not independent.
+- The command exits with 1 when any request failed with an error, such as a reply cut off at the reply limit.
+
 ## All 24 cases
 
 Read the prompts in order from left to right. Each prompt requests one assistant reply. The expected behavior applies to the final reply in the case. [Evaluation script](../evaluate_chat.py)

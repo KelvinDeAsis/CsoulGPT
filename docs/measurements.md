@@ -18,6 +18,7 @@ Dated results from unit-test runs, live model runs, and benchmarks, oldest first
 - [Offline knowledge search (PR #18, December 8, 2026)](#offline-knowledge-search-pr-18-december-8-2026)
 - [Lookup re-ranking (December 10, 2026)](#lookup-re-ranking-december-10-2026)
 - [Skipping bad excerpts (December 11, 2026)](#skipping-bad-excerpts-december-11-2026)
+- [CsoulGPT vs plain LFM (December 13, 2026)](#csoulgpt-vs-plain-lfm-december-13-2026)
 - [Benchmark (November 30, 2026)](#benchmark-november-30-2026)
 
 ## Recorded LFM result
@@ -499,6 +500,54 @@ python -B evaluate_knowledge.py --split fresh --repeats 2 --conditions baseline,
 ```
 
 Normal chats are unchanged: the retry runs only for a new lookup reply with excerpts, and `chat_messages()` and `lookup_messages()` were not changed. All 543 Python unit tests and 32 Node tests passed.
+
+## CsoulGPT vs plain LFM (December 13, 2026)
+
+Every earlier result compared CsoulGPT with itself before and after a change, and even “no lookup” used CsoulGPT's system prompt. This run compared it with the bare model. `compare_plain.py` sent the same inputs to plain LFM and to CsoulGPT, back to back, in one batch. The arm that went first alternated.
+
+- **Plain LFM:** one `/api/chat` request with the messages and thinking on, and nothing else. There was no system prompt, no retry, no lookup, and Ollama's defaults for everything else (the model's temperature of 0.2, no reply limit). Without the thinking setting, this model writes its English reasoning into the answer text. A trial run graded that reasoning as the reply and failed Spanish and Chinese replies that were fine, so the setting was turned on.
+- **CsoulGPT:** the app's own path, thinking on, temperature 0.7, a 2,048-token reply limit, the retries, and for facts the re-ranked lookup (`all-minilm:22m`, pool 20) with the retry without excerpts.
+
+The batch ran on commit `297784b` (based on `814c920`) with `simplewiki-20261201`: 50 runs of each language case and of the name chat, and the 77 test and 52 fresh questions twice each, 1,016 rows in all. After the rebase onto the `csoulgpt` package split (PR #26), the messages CsoulGPT sends for these inputs were compared byte for byte with the measured commit and are identical. During the batch, one short one-off request from another session reached Ollama, which could only have slowed a reply or two.
+
+**Blind grading.** 330 replies were graded with the arm, model, timing, and automatic grade hidden: every name reply, the language replies the detector could not settle or failed, and the knowledge replies not graded correct or that read like an abstention. The language and name grades were made by a separate grader and 15 were spot-checked against the replies, all agreeing. The 132 knowledge grades were made by the lead from the same blind file, after the separate grader hit a usage limit. “The Labor Party won” for the 2026 South Australian election was counted correct, as with the Green Party reply on December 11. Replies listing Spanish or French beside Catalan as Andorra's official languages were counted contradictory.
+
+| Area | Plain LFM | CsoulGPT | Difference (95% CI) |
+| --- | --- | --- | --- |
+| Facts, test (154 replies) | 109 (71%, 63–77%) | **140** (91%, 85–95%) | +20 points (+11 to +29) |
+| Facts, fresh (104 replies) | 57 (55%, 45–64%) | **98** (94%, 88–97%) | +39 points (+28 to +49) |
+| Facts, all (258 replies) | 166 (64%, 58–70%) | **238** (92%, 88–95%) | +28 points (+21 to +34) |
+| Language, English small talk (50) | 50 | 50 | +0 (−7 to +7) |
+| Language, Spanish small talk (50) | 50 | 50 | +0 (−7 to +7) |
+| Language, Chinese small talk (50) | 25 (50%, 37–63%) | **50** (100%, 93–100%) | +50 points (+35 to +63) |
+| Language, “what did you just say?” after a Portuguese greeting (50) | 10 (20%, 11–33%) | **50** (100%, 93–100%) | +80 points (+65 to +89) |
+| Language, all (200) | 135 (68%, 61–74%) | **200** (100%, 98–100%) | +32 points (+26 to +39) |
+| Name recall after an essay and a translation (50 chats) | 8 (16%, 8–29%) | **44** (88%, 76–94%) | +72 points (+55 to +82) |
+| Replies with no visible answer (lower is better) | **0 of 658** | 2 of 645 | +0.3 points (−0.3 to +1.1) |
+
+The paired bootstrap over questions puts the fact gain at +20 points for test (+11 to +30), +39 for fresh (+26 to +53), and +28 overall (+20 to +36).
+
+| Facts by category | Plain LFM | CsoulGPT |
+| --- | ---: | ---: |
+| Common (66 replies) | 66 | 65 |
+| Harder (92) | 89 | 88 |
+| Recent (70) | 4 | **57** |
+| Obscure (30) | 7 | **28** |
+
+- **Facts.** The gain is all in recent and obscure facts: 11 → 85 of 100. Plain LFM also gave 24 wrong answers there (for example a 2026 Eurovision in Jerusalem and Pierre de Coubertin as the first IOC president), against 3 from CsoulGPT. On facts the model already knows, CsoulGPT was 2 replies behind (153 vs. 155 of 158: three abstentions, one wrong, one contradictory), within the noise. The retry without excerpts fired 33 times.
+- **Language.** Plain LFM answered the Chinese message in English half the time. After a Portuguese greeting, it answered the English question in Portuguese 40 of 50 times. Both stayed in English and Spanish when the user wrote in them.
+- **Name recall.** Plain LFM usually said it did not know the name, and twice called Riley its own name. CsoulGPT named the user in 44 of 50 chats. Five of its 6 failures were not about the name. The 2,048-token limit cut the essay turn short (3 cut off after text, 2 with no text even after the retry), and the chat ended there. That limit also needed a retry to show any text in 29 of the 50 essay turns.
+- **No visible answer.** Plain LFM never returned an empty or reasoning-only reply, because Ollama sets no reply limit. CsoulGPT's 2 come from its own limit. So in this batch the retry for empty replies made up for CsoulGPT's limit rather than fixing a habit of the bare model.
+- **Speed.** Median seconds per reply, plain vs. CsoulGPT: language 5.0 vs. 5.1, facts 3.5 vs. 4.1 (lookup searches first), name chats 11.7 vs. 22.1 for all four turns.
+
+```powershell
+$env:CSOULGPT_PACK = "packs\simplewiki-20261201.sqlite"
+python -B .\compare_plain.py --out run.jsonl --runs 50 --knowledge-repeats 2
+python -B .\compare_plain.py --grade-file run.jsonl --blind-out review.jsonl
+python -B .\compare_plain.py --grade-file run.jsonl --grades grades.jsonl --markdown
+```
+
+No chat behaviour changed: `compare_plain.py` and its tests are new, and no other code file changed.
 
 ## Benchmark (November 30, 2026)
 
