@@ -1078,7 +1078,9 @@ def main():
     if options.long_recall is not None:
         depths = options.recall_depth or DEFAULT_RECALL_DEPTHS
         print(f"Chat: facts, filler up to {', '.join(map(str, depths))} estimated tokens, question")
-        save = (lambda result: options.output.write_text(json.dumps(long_recall_json(result), indent=1), "utf-8"))             if options.output else (lambda result: None)
+        save = (lambda result: None)
+        if options.output:
+            save = lambda result: options.output.write_text(json.dumps(long_recall_json(result), indent=1), "utf-8")
         result = run_long_recall(args, stream_reply, options.long_recall, depths, save=save)
         for line in long_recall_lines(result):
             print(line)
