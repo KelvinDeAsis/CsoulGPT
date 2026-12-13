@@ -1,6 +1,7 @@
 from contextlib import redirect_stderr
 import io
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,11 @@ from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_re
 from local_chat import name_note, user_name
 from evaluate_chat import RECALL_CHAT, recall_kind, recall_lines, run_recall
 from evaluate_chat import NAME_CHAT, NAME_GAP_CHAT, name_kind, name_recall_lines, run_name_recall
+from evaluate_chat import FACT_MESSAGE, FACT_QUESTIONS, FILLER, filler_exchange, history_cost, long_history
+from evaluate_chat import fact_recalled, long_recall_json, long_recall_lines, run_long_recall
+from local_chat import CONTEXT_LENGTH, chat_messages, message_cost
+import json
+import tempfile
 
 
 def predicate(case, label):
@@ -892,6 +898,161 @@ class NameRecallTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as caught:
                     run_main(argv, always("unused"))
                 self.assertEqual(caught.exception.code, 2)
+
+
+class LongRecallTests(unittest.TestCase):
+    args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True)
+
+    def test_the_filler_reaches_the_depth_and_is_the_same_every_time(self):
+        for depth in (1, 3000, 12000):
+            with self.subTest(depth=depth):
+                history = long_history(depth)
+                self.assertGreaterEqual(history_cost(history), depth)
+                self.assertLess(history_cost(history[:-2]), depth)  # stops at the first exchange that reaches it
+                self.assertEqual(history, long_history(depth))
+                self.assertEqual([message["role"] for message in history], ["user", "assistant"] * (len(history) // 2))
+                self.assertEqual(history[0]["content"], FACT_MESSAGE)
+        self.assertEqual(history_cost(long_history(24000)[:len(long_history(12000))]), history_cost(long_history(12000)))
+
+    def test_the_filler_varies_and_never_mentions_the_facts(self):
+        self.assertGreaterEqual(len(FILLER), 20)
+        self.assertEqual(len({question for question, _ in FILLER}), len(FILLER))
+        exchanges = [filler_exchange(index) for index in range(3 * len(FILLER))]
+        self.assertEqual(len({exchange[0]["content"] for exchange in exchanges}), len(exchanges))
+        for question, answer in FILLER:
+            self.assertIsNone(re.search(r"biscuit|lisbon|\b47\b|peanut|\bnuts?\b|\bdog|sister|allerg", question + answer, re.I))
+        for _, _, pattern in FACT_QUESTIONS:
+            self.assertFalse(any(re.search(pattern, text, re.I) for text in map(" ".join, FILLER)))
+        self.assertIsNone(user_name([FACT_MESSAGE]))
+
+    def test_the_facts_are_asked_in_turn_and_scored_by_keyword(self):
+        self.assertEqual([fact for fact, _, _ in FACT_QUESTIONS], ["dog", "sister", "number", "allergy"])
+        for (_, question, pattern), good, bad in zip(FACT_QUESTIONS, ("Your dog is called BISCUIT.", "Lisbon.", "It's 47!", "Peanuts."),
+                                                      ("I don't know.", "Lisboa? Not sure.", "Maybe 7 or 40.", "Shellfish.")):
+            with self.subTest(question=question):
+                self.assertTrue(fact_recalled(good, pattern))
+                self.assertFalse(fact_recalled(bad, pattern))
+        asked, answers = [], iter(["Biscuit", "nope", "Lisbon", "peanut allergy", "47", "Lisbon"])
+
+        def stream(args, messages, previous=None):
+            asked.append(conversation(messages)[-1]["content"])
+            return [next(answers)]
+
+        result = run_long_recall(self.args, stream, 3, (500, 900), emit=lambda line: None)
+        self.assertEqual(len(asked), 6)
+        self.assertEqual(asked, [question for _, question, _ in FACT_QUESTIONS[:3] for _ in range(2)])
+        self.assertEqual([(record.run, record.depth) for record in result.records],
+                         [(1, 500), (1, 900), (2, 500), (2, 900), (3, 500), (3, 900)])  # depths take turns
+        self.assertEqual([record.fact for record in result.records], ["dog"] * 2 + ["sister"] * 2 + ["number"] * 2)
+        self.assertEqual([record.correct for record in result.records], [True, False, True, False, True, False])
+        self.assertEqual((len(result.at(500)), sum(record.correct for record in result.at(500))), (3, 3))
+
+    def test_it_counts_what_was_sent_with_the_app_defaults(self):
+        calls = []
+
+        def stream(args, messages, previous=None):
+            calls.append((args, messages, previous))
+            return ["Biscuit"]
+
+        result = run_long_recall(self.args, stream, 1, (3000,), emit=lambda line: None)
+        record = result.records[0]
+        args, messages, previous = calls[0]
+        self.assertEqual(previous, long_history(3000)[-1]["content"])
+        self.assertEqual(conversation(messages)[:-1], long_history(3000))  # all of it fits at 32K
+        self.assertEqual((record.sent, record.history_messages, record.fact_kept), (len(long_history(3000)),) * 2 + (True,))
+        self.assertEqual(record.history_cost, history_cost(long_history(3000)))
+
+    def test_it_sees_when_the_facts_were_trimmed(self):
+        with unittest.mock.patch("local_chat.CONTEXT_LENGTH", 4096):
+            result = run_long_recall(self.args, lambda *a, **k: ["I don't know."], 1, (500, 6000), emit=lambda line: None)
+        short, long = result.records
+        self.assertEqual((short.fact_kept, short.sent), (True, short.history_messages))
+        self.assertFalse(long.fact_kept)
+        self.assertGreater(long.sent, 0)
+        self.assertLess(long.sent, long.history_messages)
+
+    def test_a_failed_reply_is_counted_and_the_runs_go_on(self):
+        replies = iter([ChatError("down"), "", "Biscuit"])
+
+        def stream(args, messages, previous=None):
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return [reply]
+
+        result = run_long_recall(self.args, stream, 3, (300,), emit=lambda line: None)
+        self.assertEqual([record.error for record in result.records], ["down", EMPTY_REPLY, None])
+        self.assertEqual(result.failures, 2)
+
+    def test_the_summary_and_json(self):
+        replies = iter(["Biscuit", "I forgot.", "Lisbon", "Lisbon"])
+        clock = iter(range(0, 100, 3))
+        result = run_long_recall(self.args, lambda *a, **k: [next(replies)], 2, (300, 600), emit=lambda line: None,
+                                 clock=lambda: next(clock))
+        lines = long_recall_lines(result)
+        self.assertEqual(lines[1].split(), ["Depth", "History", "Runs", "Correct", "Facts", "kept", "Median", "s", "Failures"])
+        self.assertEqual([line.split() for line in lines[2:4]], [
+            ["300", str(history_cost(long_history(300))), "2", "2", "2", "3.0", "0"],
+            ["600", str(history_cost(long_history(600))), "2", "1", "2", "3.0", "0"],
+        ])
+        self.assertEqual(lines[4:], ["Replies to review:", "- depth 600, run 1 (dog): I forgot."])
+        data = json.loads(json.dumps(long_recall_json(result)))
+        self.assertEqual((data["depths"], data["runs_per_depth"], len(data["records"])), ([300, 600], 2, 4))
+        self.assertEqual(data["records"][1]["reply"], "I forgot.")
+        self.assertEqual(set(data["records"][0]), {
+            "run", "depth", "history_cost", "history_messages", "history_messages_sent", "fact_message_kept", "fact",
+            "question", "reply", "correct", "seconds", "error",
+        })
+
+    def test_main_uses_app_defaults_and_writes_the_json(self):
+        calls = []
+
+        def stream(args, messages, previous=None):
+            calls.append((args, messages))
+            return ["Biscuit, Lisbon, 47, peanuts."]
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "runs.json"
+            code, output = run_main(
+                ["--long-recall", "2", "--recall-depth", "400,800", "--output", str(path), "--model", "other-model"], stream,
+            )
+            data = json.loads(path.read_text("utf-8"))
+        self.assertEqual(code, 0)
+        self.assertIn("Language: English", output)
+        self.assertIn("Model: other-model", output)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(data["records"]), 4)
+        for args, messages in calls:
+            self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens, args.think, args.model),
+                             (0.7, DEFAULT_MAX_TOKENS, True, False, "other-model"))
+            self.assertEqual(messages[0]["content"], expected_system(messages, "other-model"))
+        calls.clear()
+        self.assertEqual(run_main(["--long-recall", "1"], stream)[0], 0)
+        self.assertEqual(len(calls), 2)  # the default depths are 12000 and 24000
+        self.assertEqual([len(conversation(messages)) for _, messages in calls],
+                         [len(long_history(depth)) + 1 for depth in (12000, 24000)])
+
+    def test_a_failure_fails_main(self):
+        def failing(args, messages, **_):
+            raise ChatError("down")
+
+        code, output = run_main(["--long-recall", "1", "--recall-depth", "300"], failing)
+        self.assertEqual(code, 1)
+        self.assertIn("generation failed", output)
+
+    def test_invalid_options(self):
+        for argv in (["--long-recall", "0"], ["--long-recall", "1", "--recall", "1"], ["--long-recall", "1", "--drift", "1"],
+                     ["--long-recall", "1", "--repeats", "1"], ["--long-recall", "1", "--name-recall", "1"],
+                     ["--long-recall", "1", "--translation", "1"], ["--long-recall", "1", "--no-repeat-retry"],
+                     ["--long-recall", "1", "--name-gap"], ["--long-recall", "1", "--language", "es"],
+                     ["--long-recall", "1", "--recall-depth", "0"], ["--long-recall", "1", "--recall-depth", "1000,x"],
+                     ["--long-recall", "1", "--recall-depth", "1000,1000"], ["--long-recall", "1", "--recall-depth", ""],
+                     ["--recall-depth", "1000"], ["--output", "runs.json"], ["--recall", "1", "--recall-depth", "1000"]):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as caught:
+                    run_main(argv, always("unused"))
+                self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(run_main(["--long-recall", "1", "--language", "en", "--recall-depth", "300"], always("Biscuit"))[0], 0)
 
 
 if __name__ == "__main__":

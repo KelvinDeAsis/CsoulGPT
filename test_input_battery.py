@@ -3,7 +3,8 @@ import unittest
 from input_battery import (
     REJECTED_OR_CLOSED, TOO_LONG, UNREADABLE, Turn, build_cases, check_turn, history_turns, read_events,
 )
-from local_chat import DEFAULT_MODEL, ChatError, DEFAULT_MAX_TOKENS, chat_messages, letter_count_reply, suggested_language
+from browser_chat import MAX_REQUEST_BYTES
+from local_chat import CONTEXT_LENGTH, DEFAULT_MODEL, ChatError, message_cost, DEFAULT_MAX_TOKENS, chat_messages, letter_count_reply, suggested_language
 
 
 def result(text="", done=True, truncated=False, error=None, connection=None):
@@ -129,7 +130,7 @@ class CaseTests(unittest.TestCase):
     def test_name_cases_ask_for_the_name_in_the_chosen_language(self):
         cases = build_cases()
         names = list(cases)
-        self.assertEqual(len(names), 45)
+        self.assertEqual(len(names), 46)
         start = names.index("name-count")
         self.assertEqual(names[start + 1:start + 3], ["name-es", "name-zh"])
         for language in ("es", "zh"):
@@ -150,9 +151,9 @@ class CaseTests(unittest.TestCase):
 
     def test_paste_cases_sit_on_the_expected_side_of_the_context_limit(self):
         cases = build_cases()
-        for name, length in [("paste-12k", 12000), ("paste-29k", 29000)]:
+        for name, length in [("paste-12k", 12000), ("paste-29k", 29000), ("paste-zh-16k", 16000)]:
             self.assertEqual(len(cases[name][0].prompt), length)
-        for name in ("paste-12k", "paste-zh-2k", "paste-29k"):
+        for name in ("paste-12k", "paste-zh-2k", "paste-29k", "paste-zh-16k"):
             turn = cases[name][0]
             with self.subTest(name=name):
                 try:
@@ -161,6 +162,13 @@ class CaseTests(unittest.TestCase):
                 except ChatError as raised:
                     error = str(raised)
                 self.assertEqual(error, TOO_LONG if turn.expect == TOO_LONG else None)
+
+    def test_the_too_long_paste_stays_inside_the_browser_and_server_limits(self):
+        turn = build_cases()["paste-zh-16k"][0]
+        self.assertLessEqual(len(turn.prompt), 30000)  # the browser box's maxlength
+        self.assertLess(len(turn.prompt.encode("utf-8")), MAX_REQUEST_BYTES)
+        self.assertGreater(message_cost({"content": turn.prompt}), CONTEXT_LENGTH)
+        self.assertEqual(build_cases()["paste-29k"][0].patterns, build_cases()["paste-12k"][0].patterns)
 
 
 if __name__ == "__main__":

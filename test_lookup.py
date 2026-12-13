@@ -116,7 +116,7 @@ class LookupMessagesTests(unittest.TestCase):
         self.assertNotIn("Three", messages[-1]["content"])
 
     def test_excerpts_are_charged_before_history(self):
-        history = exchanges(150)
+        history = exchanges(150 * CONTEXT_LENGTH // 8192)  # more than fits, so excerpts must displace some
         without = plain(history, QUESTION, 4000)
         messages, used = looked_up(history, QUESTION, LONG, 4000)
         self.assertEqual(used, LONG)
@@ -139,7 +139,7 @@ class LookupMessagesTests(unittest.TestCase):
 
     def test_too_long_only_for_the_question_itself(self):
         with self.assertRaisesRegex(ChatError, MESSAGE_TOO_LONG):
-            looked_up([], "word " * 9000, LONG)
+            looked_up([], "word " * CONTEXT_LENGTH, LONG)
         with self.assertRaisesRegex(ChatError, MESSAGE_TOO_LONG):
             looked_up([], QUESTION, LONG, CONTEXT_LENGTH)
 
