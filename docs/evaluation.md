@@ -39,7 +39,7 @@ python -B .\evaluate_chat.py --model lfm2.5:8b | Tee-Object -FilePath $transcrip
 $evaluationExitCode = $LASTEXITCODE
 ```
 
-The runner uses LFM2.5-8B-A1B by default, temperature 0, an 8,192-token context, and a fixed 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. A reasoning-only stop or a completed repeat can use the single retry, which counts as part of the same requested reply.
+The runner uses LFM2.5-8B-A1B by default, temperature 0, the app's 32,768-token context, and a fixed 512-token generation cap per attempt. For LFM, the cap includes reasoning tokens. The live runner calls the same streaming client as the browser and CLI. A reasoning-only stop or a completed repeat can use the single retry, which counts as part of the same requested reply.
 
 Each case starts with empty conversation history. Within a case, the runner includes earlier user messages and actual assistant replies when sending the next prompt. It prints the case title, expected behavior, each user message, and the corresponding assistant reply. If generation fails or returns an empty reply after the shared client finishes, the runner reports the failure, skips the rest of that case, and continues with the next case. Check both the final summary and the exit code. The default evaluation exits with code 0 when there are no generation failures and code 1 otherwise.
 
@@ -74,11 +74,14 @@ Use `--language en|es|zh|pt` to run the 24 cases in the selected reply language 
 ```powershell
 python -B .\evaluate_chat.py --recall 20 --language es
 python -B .\evaluate_chat.py --name-recall 60 --language zh
+python -B .\evaluate_chat.py --long-recall 50 --recall-depth 12000,24000 --output long-recall.json
 ```
 
 `--recall N` runs the same three-turn chat N times in the selected language at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
 
 `--name-recall N` runs a two-turn chat N times in the selected language at the app defaults. The user says “My name is Riley.” and asks “What is my name?” The summary columns are `Name`, `My name`, `Both`, `Bot name`, `No answer`, `Failures`, and `Runs`. They count replies that mention only Riley, give Riley as the bot's own name, mention both names, mention only CsoulGPT, or mention neither name, then report generation failures and total runs. Replies outside the `Name` column are listed for review when a final reply was generated. A denied name, as in “Tu nombre no es Riley.”, does not count as naming the user. The check uses keywords, so other wordings can still be misread. This mode cannot be combined with `--recall`, `--drift`, `--repeats`, or `--no-repeat-retry`. After it runs, the exit code is 1 if any generation failed and 0 otherwise.
+
+`--long-recall N` plants four facts in the first message of a long scripted chat (a dog's name, the city where a sister lives, a favorite number, and an allergy), then asks about one of them at the end. It runs N times at each `--recall-depth`, a comma-separated list of estimated tokens of history (default `12000,24000`). The filler exchanges are fixed text, so every run at a depth sends the same history, and only the last reply is generated live. The runner uses the app defaults and English only. The summary counts correct replies, how often the fact message was still sent after trimming, the median reply time, and generation failures. Wrong replies are listed for review. `--output PATH` saves every run as JSON. It cannot be combined with other modes.
 
 Add `--name-gap` to ask “What is my name?” after “hi im riley”, a request for a 400-word essay about culture, and “translate it to english”, with every reply generated live. It needs `--name-recall`.
 
@@ -218,6 +221,6 @@ ollama pull qwen3.5:4b-q4_K_M
 python -B benchmark.py
 ```
 
-The benchmark warms each model once, then sends the 33 prompts from the 24 evaluation cases directly to Ollama. It uses an 8,192-token context, a 512-token generation cap, and temperature 0. Thinking is enabled for LFM and disabled for Qwen. The benchmark records empty and truncated responses without applying the app's retry.
+The benchmark warms each model once, then sends the 33 prompts from the 24 evaluation cases directly to Ollama. It uses the app's 32,768-token context, a 512-token generation cap, and temperature 0. Thinking is enabled for LFM and disabled for Qwen. The benchmark records empty and truncated responses without applying the app's retry.
 
 Results are in [measurements.md](measurements.md#benchmark-november-30-2026).

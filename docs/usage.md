@@ -97,13 +97,13 @@ Both `chat` and `web` accept `--think auto|on|off`, which controls the model's t
 
 `--check` prints whether thinking is on or off for the selected model, then prints the knowledge pack status. Only LFM is needed to run the chatbot. Qwen matters only if you select it or run the benchmark.
 
-The browser and terminal request an 8,192-token context and start with a 2,048-token reply limit, including LFM reasoning. The app hides Ollama's separate reasoning field and strips stray closing tags at the start of a reply. If Ollama stops normally after sending only reasoning, including a hidden opening block, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space.
+The browser and terminal request a 32,768-token context and start with a 2,048-token reply limit, including LFM reasoning. The app hides Ollama's separate reasoning field and strips stray closing tags at the start of a reply. If Ollama stops normally after sending only reasoning, including a hidden opening block, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space. The 7,168-token ceiling is a fixed number. It does not change with the context size.
 
 Interactive terminal chat uses the same repeat and letter-count shortcuts as the browser. They use a pending cut-off reply when there is one. Try “Say that again” or “How many letters does your last reply have?”.
 
 A normal follow-up after a reply of at most 600 normalized characters also gets checked for repetition. The client lowercases both replies and collapses whitespace, then checks for equality or at least 90% similarity. It holds text while it checks and replaces a completed repeat with one retry that asks the model to answer the latest message directly. This shares the single retry with the two no-text cases. Continue skips the repeat check.
 
-Set `--max-tokens` to a value from 1 to 7,168 to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt` or `--stdin`, either kind of token-limit failure exits with code 1.
+Set `--max-tokens` to a value from 1 to 7,168 (the fixed ceiling) to use a fixed limit, including when you explicitly set it to 2,048. If the reply hits the limit before any text appears, try the prompt again. If you set a fixed limit, you can also restart with a higher value. After a cut-off with visible text, use `/continue` in interactive terminal chat. With `--prompt` or `--stdin`, either kind of token-limit failure exits with code 1.
 
 ### Context and message length
 
@@ -119,7 +119,9 @@ The estimate was checked against Ollama's prompt token counts for 30 samples on 
 | Base64 | 0.73 | 1.19 |
 | Random letters | 0.91 | 1.14 |
 
-The tested 12,000-character English paste and roughly 2,000-character Chinese paste now fit. The tested 29,000-character English paste still reports “That message is too long for the chat context.”
+The tested 12,000-character and 29,000-character English pastes and roughly 2,000-character Chinese paste fit. A roughly 16,000-character Chinese paste is still too long and reports “That message is too long for the chat context.” The browser box caps a message at 30,000 characters.
+
+With the 32,768-token context, roughly 30,000 estimated tokens of chat fit with the default 2,048-token reply limit. The context was 8,192 tokens until December 14, 2026, when about 5,700 fit. A full 32K chat takes about 3 seconds before the first word, against under 1 second at 8K. Short chats are not slower, and the model still fits fully in GPU memory on the RTX 4060 Ti (8 GB).
 
 ### Reply language from the command line
 
