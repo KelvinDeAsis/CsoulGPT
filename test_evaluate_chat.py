@@ -932,6 +932,23 @@ class LongRecallTests(unittest.TestCase):
             with self.subTest(question=question):
                 self.assertTrue(fact_recalled(good, pattern))
                 self.assertFalse(fact_recalled(bad, pattern))
+
+    def test_a_fact_stated_as_the_bots_own_or_a_longer_number_is_not_recall(self):
+        from evaluate_chat import claims_fact
+        number = dict((fact, pattern) for fact, _, pattern in FACT_QUESTIONS)["number"]
+        for text in ("147", "470", "4.7", "47.5"):
+            with self.subTest(text=text):
+                self.assertFalse(fact_recalled(text, number))
+        self.assertTrue(fact_recalled("Your favorite number is 47.", number))
+        for fact, own, yours in [
+            ("dog", "My dog is called Biscuit.", "Your dog is called Biscuit."),
+            ("sister", "My sister lives in Lisbon.", "Your sister lives in Lisbon."),
+            ("number", "My favorite number is 47.", "Your favorite number is 47."),
+            ("allergy", "I'm allergic to peanuts.", "You're allergic to peanuts."),
+        ]:
+            with self.subTest(fact=fact):
+                self.assertTrue(claims_fact(own, fact))
+                self.assertFalse(claims_fact(yours, fact))
         asked, answers = [], iter(["Biscuit", "nope", "Lisbon", "peanut allergy", "47", "Lisbon"])
 
         def stream(args, messages, previous=None):
@@ -985,22 +1002,25 @@ class LongRecallTests(unittest.TestCase):
         self.assertEqual(result.failures, 2)
 
     def test_the_summary_and_json(self):
-        replies = iter(["Biscuit", "I forgot.", "Lisbon", "Lisbon"])
+        replies = iter(["Biscuit", "I forgot.", "Lisbon", "My sister lives in Lisbon."])
         clock = iter(range(0, 100, 3))
         result = run_long_recall(self.args, lambda *a, **k: [next(replies)], 2, (300, 600), emit=lambda line: None,
                                  clock=lambda: next(clock))
         lines = long_recall_lines(result)
-        self.assertEqual(lines[1].split(), ["Depth", "History", "Runs", "Correct", "Facts", "kept", "Median", "s", "Failures"])
+        self.assertEqual(lines[1].split(), ["Depth", "History", "Runs", "Correct", "Own", "claim", "Facts", "kept", "Median", "s", "Failures"])
         self.assertEqual([line.split() for line in lines[2:4]], [
-            ["300", str(history_cost(long_history(300))), "2", "2", "2", "3.0", "0"],
-            ["600", str(history_cost(long_history(600))), "2", "1", "2", "3.0", "0"],
+            ["300", str(history_cost(long_history(300))), "2", "2", "0", "2", "3.0", "0"],
+            ["600", str(history_cost(long_history(600))), "2", "0", "1", "2", "3.0", "0"],
         ])
-        self.assertEqual(lines[4:], ["Replies to review:", "- depth 600, run 1 (dog): I forgot."])
+        self.assertEqual(lines[4:], [
+            "Replies to review:", "- depth 600, run 1 (dog): I forgot.",
+            "- depth 600, run 2 (sister, own claim): My sister lives in Lisbon.",
+        ])
         data = json.loads(json.dumps(long_recall_json(result)))
         self.assertEqual((data["depths"], data["runs_per_depth"], len(data["records"])), ([300, 600], 2, 4))
         self.assertEqual(data["records"][1]["reply"], "I forgot.")
         self.assertEqual(set(data["records"][0]), {
-            "run", "depth", "history_cost", "history_messages", "history_messages_sent", "fact_message_kept", "fact",
+            "run", "depth", "history_cost", "history_messages", "history_messages_sent", "fact_message_kept", "own_claim", "fact",
             "question", "reply", "correct", "seconds", "error",
         })
 

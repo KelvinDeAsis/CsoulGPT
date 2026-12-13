@@ -560,13 +560,14 @@ The context grew from 8,192 to 32,768 tokens. All runs used Windows 11, an RTX 4
 
 | History (estimated tokens) | Before: correct | Before: facts still sent | After: correct | After: facts still sent |
 | --- | ---: | ---: | ---: | ---: |
-| 3,140 | 49 of 50 | 50 of 50 | 49 of 50 | 50 of 50 |
-| 12,101 | 0 of 50 | 0 of 50 | 37 of 50 | 50 of 50 |
-| 24,127 | 0 of 50 | 0 of 50 | 41 of 50 | 50 of 50 |
+| 3,140 | 48 of 50 | 50 of 50 | 49 of 50 | 50 of 50 |
+| 12,101 | 0 of 50 | 0 of 50 | 35 of 50 | 50 of 50 |
+| 24,127 | 0 of 50 | 0 of 50 | 38 of 50 | 50 of 50 |
 
+- Correct means the reply gives the user's fact (`Biscuit`, `Lisbon`, `47` as a whole number, `peanut`) and does not claim it as the bot's own. Every reply was read. The counts above were rescored after the run with this rule (the run itself used a looser keyword match that had counted the own-claim replies as correct: 37 and 41 after, 49 before at 3,140). The replies are the same.
 - Before, the 8,192-token context dropped the fact message at both long depths (38 of 90 and 38 of 178 history messages sent), and every reply said it did not know.
-- After, the fact message was always sent. All 23 wrong replies were read: each one said it did not know or had no record. None gave a wrong fact. The favourite number was missed most (12 of 24 correct at the long depths; dog 24 of 28, sister 20 of 24, allergy 22 of 24).
-- So the larger context keeps the facts, but in a long chat the model overlooks one about 1 time in 5.
+- After, the fact message was always sent. Of the 28 wrong replies, 23 said it did not know or had no record, and 5 said “My sister lives in Lisbon.”, the right city stated as the bot's own sister. None gave a wrong fact. Before had one such reply at 3,140 (“I’m allergic to peanuts.”). At the long depths, the favourite number was missed most: dog 24 of 28, allergy 22 of 24, sister 15 of 24, number 12 of 24.
+- So the larger context keeps the facts, but in a long chat the model answers about 3 times in 4.
 - Seconds per reply in this test are not a speed measure: every run at a depth sends the same history, so Ollama reuses its cache.
 
 **Other checks.**
@@ -575,7 +576,7 @@ The context grew from 8,192 to 32,768 tokens. All runs used Windows 11, an RTX 4
 - `input_battery.py` (one run per case): before 40 of 45, after 44 of 46. Both failed `injection` (one Spanish reply) and `story` (cut off at the 2,048-token limit). Before also failed `markdown`, `name-es` and `name-zh` in this run. After, `paste-29k` was answered and the new `paste-zh-16k` got the too-long message; before, `paste-29k` got the too-long message as expected there.
 - `benchmark.py` (33 replies per model, 512-token cap, temperature 0), before vs. after: LFM 181.3 vs. 179.1 tokens/s, 1.07 vs. 1.11 s to first content, 1.22 vs. 1.21 s total, 0 truncated and 0 empty on both. Qwen 77.9 vs. 78.5 tokens/s, 0.10 s to first content on both. These prompts are short, so a larger context did not slow them.
 - Memory (`ollama ps`): LFM 5.3 GB at 8,192 and 5.6 GB at 32,768; Qwen 3.4 GB and 4.1 GB. Both stayed 100% on the GPU.
-- A probe before the change, with the context filled: 8K took 0.9 s before the first token at 132 tokens/s; 32K with a 24K prompt took 3.0 s at 120 tokens/s; 64K took 6.6 s (6.1 GB); 128K spilled to the CPU (76 tokens/s).
+- Prefill probe (`/api/generate` with a unique prompt each time, thinking off, 3 runs each; Ollama's own timings): a 7,000-token prompt took 0.65 s to read at both 8,192 and 32,768, and generation ran at 171–173 tokens/s; a 28,100-token prompt at 32,768 took 2.92–2.96 s to read, and generation ran at 143–147 tokens/s. LFM stayed 100% on the GPU (5.3 GB at 8,192, 5.6 GB at 32,768). An earlier probe before the change found 64K slower to read (6.6 s, 6.1 GB) and 128K spilling to the CPU (76 tokens/s).
 
 ```powershell
 python -B .\evaluate_chat.py --long-recall 25 --recall-depth 3000,12000,24000 --output long-recall.json

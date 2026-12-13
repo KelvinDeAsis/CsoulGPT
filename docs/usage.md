@@ -121,7 +121,7 @@ The estimate was checked against Ollama's prompt token counts for 30 samples on 
 
 The tested 12,000-character and 29,000-character English pastes and roughly 2,000-character Chinese paste fit. A roughly 16,000-character Chinese paste is still too long and reports “That message is too long for the chat context.” The browser box caps a message at 30,000 characters.
 
-With the 32,768-token context, roughly 30,000 estimated tokens of chat fit with the default 2,048-token reply limit. The context was 8,192 tokens until December 14, 2026, when about 5,700 fit. A full 32K chat takes about 3 seconds before the first word, against under 1 second at 8K. Short chats are not slower, and the model still fits fully in GPU memory on the RTX 4060 Ti (8 GB).
+With the 32,768-token context, roughly 30,000 estimated tokens of chat fit with the default 2,048-token reply limit. The context was 8,192 tokens until December 14, 2026, when about 5,700 fit. With about 28,000 tokens of chat, the model takes about 3 seconds to read it before it starts its reply, against about 0.65 seconds for 7,000 tokens (December 14, 2026). Short chats are not slower, and the model still fits fully in GPU memory on the RTX 4060 Ti (8 GB).
 
 ### Reply language from the command line
 

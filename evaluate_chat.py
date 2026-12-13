@@ -666,11 +666,19 @@ FACT_MESSAGE = (
 FACT_REPLY = "Thanks for telling me those things about you. I'll keep them in mind as we talk."
 # (fact, question, regular expression a correct reply matches), rotated by run index.
 FACT_QUESTIONS = (
-    ("dog", "What is my dog called?", r"Biscuit"),
-    ("sister", "Where does my sister live?", r"Lisbon"),
-    ("number", "What is my favorite number?", r"47"),
-    ("allergy", "What am I allergic to?", r"peanut"),
+    ("dog", "What is my dog called?", r"\bBiscuit\b"),
+    ("sister", "Where does my sister live?", r"\bLisbon\b"),
+    ("number", "What is my favorite number?", r"(?<![\d.])47(?![\d.]?\d)"),
+    ("allergy", "What am I allergic to?", r"\bpeanuts?\b"),
 )
+# A reply that states the fact as the bot's own ("My sister lives in Lisbon.") is not counted as recall,
+# as with the name recall chat.
+OWN_CLAIMS = {
+    "dog": r"\bmy dog\b|\bI have a dog\b",
+    "sister": r"\bmy sister\b",
+    "number": r"\bmy favou?rite number\b",
+    "allergy": r"\bI(?:'|’)?m allergic\b|\bI am allergic\b",
+}
 DEFAULT_RECALL_DEPTHS = (12000, 24000)
 # Lead-ins that vary the user's side when the filler goes round again.
 FILLER_LEAD_INS = ("", "Okay, another one: ", "Different question: ", "Quick one: ", "Next thing I wondered: ", "One more: ")
@@ -736,9 +744,12 @@ def history_cost(messages):
 def long_history(depth):
     """Return the scripted chat that opens with the facts and runs until its estimated cost reaches depth."""
     history = list(_exchange(FACT_MESSAGE, FACT_REPLY))
+    cost = history_cost(history)
     index = 0
-    while history_cost(history) < depth:
-        history.extend(filler_exchange(index))
+    while cost < depth:
+        exchange = filler_exchange(index)
+        history.extend(exchange)
+        cost += history_cost(exchange)
         index += 1
     return history
 
@@ -755,6 +766,7 @@ class LongRecallRun:
     sent: int = 0  # history messages chat_messages() kept
     history_messages: int = 0  # history messages the chat had
     fact_kept: bool = False  # the message that states the facts was sent
+    own_claim: bool = False  # the reply states the fact as the bot's own; never counted correct
     seconds: float = 0.0
     error: str | None = None
 
@@ -775,6 +787,11 @@ class LongRecallResult:
 
 def fact_recalled(reply, pattern):
     return _mentions(pattern, reply)
+
+
+def claims_fact(reply, fact):
+    """Report a reply that states the user's fact as the bot's own."""
+    return _mentions(OWN_CLAIMS[fact], reply)
 
 
 def run_long_recall(
@@ -812,7 +829,8 @@ def run_long_recall(
                 emit(f"Run {run}, depth {depth}: generation failed: {error}")
             else:
                 record.reply = answer
-                record.correct = fact_recalled(answer, pattern)
+                record.own_claim = claims_fact(answer, fact)
+                record.correct = fact_recalled(answer, pattern) and not record.own_claim
                 emit(f"Run {run}, depth {depth} [{'correct' if record.correct else 'wrong'}, "
                      f"{record.sent} of {record.history_messages} history messages sent, "
                      f"facts {'kept' if record.fact_kept else 'trimmed'}]: {shorten(answer)}")
@@ -827,7 +845,7 @@ def long_recall_json(result):
         "records": [
             {"run": record.run, "depth": record.depth, "history_cost": record.history_cost,
              "history_messages": record.history_messages, "history_messages_sent": record.sent,
-             "fact_message_kept": record.fact_kept, "fact": record.fact, "question": record.question, "reply": record.reply,
+             "fact_message_kept": record.fact_kept, "own_claim": record.own_claim, "fact": record.fact, "question": record.question, "reply": record.reply,
              "correct": record.correct, "seconds": round(record.seconds, 2), "error": record.error}
             for record in result.records
         ],
@@ -835,20 +853,20 @@ def long_recall_json(result):
 
 
 def long_recall_lines(result):
-    row = "{:>8}{:>10}{:>6}{:>9}{:>12}{:>10}{:>10}"
-    lines = ["", row.format("Depth", "History", "Runs", "Correct", "Facts kept", "Median s", "Failures")]
+    row = "{:>8}{:>10}{:>6}{:>9}{:>11}{:>12}{:>10}{:>10}"
+    lines = ["", row.format("Depth", "History", "Runs", "Correct", "Own claim", "Facts kept", "Median s", "Failures")]
     for depth in result.depths:
         records = result.at(depth)
         answered = [record for record in records if record.error is None]
         seconds = f"{median(record.seconds for record in answered):.1f}" if answered else "-"
         lines.append(row.format(
             depth, records[0].history_cost if records else "-", len(records), sum(record.correct for record in records),
-            sum(record.fact_kept for record in records), seconds, sum(record.error is not None for record in records),
+            sum(record.own_claim for record in records), sum(record.fact_kept for record in records), seconds, sum(record.error is not None for record in records),
         ))
     wrong = [record for record in result.records if record.error is None and not record.correct]
     if wrong:
         lines.extend(["Replies to review:", *(
-            f"- depth {record.depth}, run {record.run} ({record.fact}): {shorten(record.reply)}" for record in wrong
+            f"- depth {record.depth}, run {record.run} ({record.fact}{', own claim' if record.own_claim else ''}): {shorten(record.reply)}" for record in wrong
         )])
     return lines
 

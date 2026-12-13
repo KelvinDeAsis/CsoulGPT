@@ -4,7 +4,7 @@ How to run the unit tests and every live evaluation. The dated results are in [m
 
 ## Run the unit tests
 
-From the repository root, run the 731 Python unit tests and 36 Node tests. All passed on December 13, 2026.
+From the repository root, run the 743 Python unit tests and 36 Node tests. All passed on December 14, 2026.
 
 ```powershell
 python -B -m unittest discover -v
@@ -15,7 +15,7 @@ GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Nod
 
 ## Run the input battery
 
-Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 45 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address. The `name-es` and `name-zh` cases require Riley or a recognized Chinese transliteration and fail if the bot claims Riley as its own name or denies it.
+Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 46 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address. The `name-es` and `name-zh` cases require Riley or a recognized Chinese transliteration and fail if the bot claims Riley as its own name or denies it.
 
 ```powershell
 python -B .\input_battery.py
