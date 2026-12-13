@@ -20,6 +20,8 @@ from evaluate_chat import RECALL_CHAT, recall_kind, recall_lines, run_recall
 from evaluate_chat import NAME_CHAT, NAME_GAP_CHAT, name_kind, name_recall_lines, run_name_recall
 from evaluate_chat import FACT_MESSAGE, FACT_QUESTIONS, FILLER, filler_exchange, history_cost, long_history
 from evaluate_chat import fact_recalled, long_recall_json, long_recall_lines, run_long_recall
+from evaluate_chat import COMPACT_FACTS, compact_history, compact_recall_blind, compact_recall_json, compact_recall_lines
+from evaluate_chat import paired_differences, paired_interval, run_compact_recall
 from local_chat import CONTEXT_LENGTH, chat_messages, message_cost
 import json
 import tempfile
@@ -1073,6 +1075,309 @@ class LongRecallTests(unittest.TestCase):
                     run_main(argv, always("unused"))
                 self.assertEqual(caught.exception.code, 2)
         self.assertEqual(run_main(["--long-recall", "1", "--language", "en", "--recall-depth", "300"], always("Biscuit"))[0], 0)
+
+
+class CompactRecallTests(unittest.TestCase):
+    args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True)
+    DEPTH = 24000  # just past the point where compaction starts
+
+    @staticmethod
+    def summarizer(args, messages, *, unsupported=(), cancelled=None):
+        return "They discussed alpha and beta."
+
+    def run_it(self, runs=1, depths=(24000,), stream=None, summarizer=None, **keywords):
+        asked = []
+
+        def default_stream(args, messages, previous=None):
+            asked.append((args, messages))
+            return ["Reply"]
+
+        clock = iter(x / 2 for x in range(10000))
+        result = run_compact_recall(
+            self.args, stream or default_stream, runs, depths, emit=lambda line: None, clock=lambda: next(clock),
+            summarizer=summarizer or self.summarizer, **keywords,
+        )
+        return result, asked
+
+    def test_the_history_reaches_the_depth_and_is_the_same_for_the_same_seed(self):
+        for depth in (3000, 24000):
+            with self.subTest(depth=depth):
+                history = compact_history(depth, 1)
+                self.assertGreaterEqual(history_cost(history), depth)
+                self.assertEqual(history, compact_history(depth, 1))
+                self.assertEqual([m["role"] for m in history], ["user", "assistant"] * (len(history) // 2))
+
+    def test_the_filler_changes_with_the_seed_but_the_facts_do_not(self):
+        first, second, other_depth = compact_history(6000, 1), compact_history(6000, 2), compact_history(8000, 1)
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first[10:20], other_depth[10:20])
+        facts = [message["content"] for message in first[:6:2]]
+        self.assertEqual(facts, [message["content"] for message in second[:6:2]])
+        self.assertEqual(facts[0], "My favorite number is 47.")
+        self.assertEqual(facts[1], "I've decided to name my sailboat Comet.")
+        self.assertIn("Biscuit", facts[2])
+        self.assertIn("Lisbon", facts[2])
+
+    def test_the_recent_fact_is_planted_near_the_end(self):
+        history = compact_history(8000, 3)
+        (index,) = [i for i, message in enumerate(history) if "Mochi" in message["content"]]
+        self.assertEqual(history[index]["role"], "user")
+        after = history_cost(history[index:])
+        self.assertLessEqual(after, evaluate_chat.RECENT_TAIL_TOKENS + 2000)
+        self.assertGreater(len(history) - index, 2)  # filler follows it
+        self.assertFalse(any("Mochi" in message["content"] for message in history[:index]))
+
+    def test_only_the_number_and_the_decision_are_pinned_and_filler_pins_nothing(self):
+        from csoulgpt.compaction import pinned_sentences
+
+        for seed in (1, 2, 3):
+            history = compact_history(30000, seed)
+            users = [message["content"] for message in history if message["role"] == "user"]
+            self.assertEqual(pinned_sentences(users), ["My favorite number is 47.", "I've decided to name my sailboat Comet."])
+        self.assertIsNone(user_name(users))
+
+    def test_filler_never_mentions_the_facts(self):
+        for _, _, _, _, _, pattern, _ in COMPACT_FACTS:
+            self.assertFalse(any(re.search(pattern, text, re.I) for text in map(" ".join, FILLER)), pattern)
+
+    def test_facts_take_turns_and_are_graded_like_the_long_recall(self):
+        self.assertEqual([fact[0] for fact in COMPACT_FACTS], ["number", "decision", "dog", "sister", "recent"])
+        self.assertEqual([fact[1] for fact in COMPACT_FACTS], ["pinned", "pinned", "summary-only", "summary-only", "recent"])
+        for fact, good, bad, own in (
+            ("number", "It is 47.", "147", "My favorite number is 47."),
+            ("decision", "You named it Comet.", "Boat.", "I decided to name my sailboat Comet."),
+            ("dog", "Biscuit!", "Rex.", "My dog is Biscuit."),
+            ("sister", "In Lisbon.", "Paris.", "My sister lives in Lisbon."),
+            ("recent", "Mochi.", "Tom.", "My neighbor's cat is Mochi."),
+        ):
+            row = next(row for row in COMPACT_FACTS if row[0] == fact)
+            with self.subTest(fact=fact):
+                self.assertTrue(fact_recalled(good, row[5]))
+                self.assertFalse(fact_recalled(bad, row[5]))
+                self.assertTrue(evaluate_chat._mentions(row[6], own))
+                self.assertFalse(evaluate_chat._mentions(row[6], good))
+
+    def test_each_seed_and_depth_runs_both_variants_back_to_back_in_alternating_order(self):
+        seen = []
+
+        def stream(args, messages, previous=None):
+            seen.append(("compact" if args.compact else "off", conversation(messages)[-1]["content"]))
+            return ["Reply"]
+
+        result, _ = self.run_it(runs=3, depths=(self.DEPTH, self.DEPTH + 100), stream=stream)
+        order = [(record.run, record.depth, record.variant) for record in result.records]
+        self.assertEqual(len(order), 12)
+        pairs = [order[i:i + 2] for i in range(0, 12, 2)]
+        for pair in pairs:
+            self.assertEqual(pair[0][:2], pair[1][:2])
+            self.assertEqual({pair[0][2], pair[1][2]}, {"compact", "off"})
+        firsts = [pair[0][2] for pair in pairs]
+        # Which variant goes first alternates from seed to seed at each depth, and from depth to depth in each seed.
+        for depth_index in (0, 1):
+            at_depth = firsts[depth_index::2]
+            self.assertEqual([at_depth[i] != at_depth[i + 1] for i in range(2)], [True, True])
+        for run in range(3):
+            self.assertNotEqual(firsts[2 * run], firsts[2 * run + 1])
+        self.assertEqual({variant for variant, _ in seen}, {"compact", "off"})
+        questions = [question for _, question in seen if question in {fact[3] for fact in COMPACT_FACTS}]
+        self.assertGreaterEqual(len(questions), 12)
+        self.assertEqual([record.fact for record in result.records[::4]], ["number", "decision", "dog"])
+
+    def test_compaction_runs_cold_then_warm_and_off_uses_the_old_path(self):
+        calls = []
+
+        def counting(args, messages, *, unsupported=(), cancelled=None):
+            calls.append(1)
+            return "They discussed alpha and beta."
+
+        result, asked = self.run_it(runs=2, summarizer=counting)
+        compact = [record for record in result.records if record.variant == "compact"]
+        off = [record for record in result.records if record.variant == "off"]
+        self.assertEqual(len(compact), 2)
+        for record in compact:
+            self.assertGreater(record.summarizer_calls, 0)  # a cold cache for each seed
+            self.assertEqual(record.summaries, record.summarizer_calls)
+            self.assertEqual(record.warm_summarizer_calls, 0)  # the warm re-ask reuses every summary
+            self.assertTrue(record.memory_sent)
+            self.assertLess(record.sent, record.history_messages)
+            self.assertEqual(record.warm_reply, "Reply")
+            self.assertTrue(record.warm_blind_id)
+            self.assertGreater(record.wait, 0)
+        for record in off:
+            self.assertEqual((record.summarizer_calls, record.summaries, record.memory_sent), (0, 0, False))
+            self.assertEqual(record.sent, record.history_messages)
+            self.assertIsNone(record.warm_wait)
+        self.assertEqual(len(calls), sum(record.summarizer_calls for record in compact))
+        # Three requests per seed: compaction, its warm re-ask, and off.
+        self.assertEqual(len(asked), 6)
+        self.assertEqual(sum(args.compact for args, _ in asked), 4)
+
+    def test_fact_sent_tells_what_compaction_keeps_and_drops(self):
+        result, _ = self.run_it(runs=5)
+        compact = {record.fact: record for record in result.records if record.variant == "compact"}
+        off = {record.fact: record for record in result.records if record.variant == "off"}
+        self.assertTrue(compact["number"].fact_sent)  # pinned word for word
+        self.assertTrue(compact["decision"].fact_sent)
+        self.assertFalse(compact["dog"].fact_sent)  # the fake summary does not keep it
+        self.assertFalse(compact["sister"].fact_sent)
+        self.assertTrue(compact["recent"].fact_sent)  # still word for word
+        self.assertTrue(all(record.fact_sent for record in off.values()))  # 24K still fits whole without compaction
+
+    def test_grading_reply_text_and_own_claims(self):
+        def stream(args, messages, previous=None):
+            if conversation(messages)[-1]["content"] == "What is my favorite number?":
+                return ["It is 47."] if args.compact else ["My favorite number is 47."]
+            return ["Rex"]
+
+        result, _ = self.run_it(runs=2, stream=stream)
+        by = {(record.run, record.variant): record for record in result.records}
+        self.assertEqual((by[1, "compact"].correct, by[1, "compact"].own_claim), (True, False))
+        self.assertEqual((by[1, "off"].correct, by[1, "off"].own_claim), (False, True))  # a claim as the bot's own is not recall
+        self.assertEqual((by[2, "compact"].correct, by[2, "off"].correct), (False, False))
+        self.assertEqual(by[1, "compact"].warm_correct, True)
+        self.assertEqual(paired_differences(result.records), [1, 0])
+
+    def test_a_failed_reply_is_counted_and_the_runs_go_on(self):
+        replies = iter([ChatError("down"), "Reply", "Reply", "Reply", "Reply", "Reply"])
+
+        def stream(args, messages, previous=None):
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return [reply]
+
+        result, _ = self.run_it(runs=2, stream=stream)
+        self.assertEqual(result.failures, 1)
+        self.assertEqual(len(result.records), 4)
+        failed = [record for record in result.records if record.error]
+        self.assertEqual(failed[0].error, "down")
+        self.assertEqual(len(paired_differences(result.records)), 1)  # a seed with one failed variant is not paired
+
+    def test_the_summary_check_failures_are_counted(self):
+        def invented(args, messages, *, unsupported=(), cancelled=None):
+            return "They met Zanzibar and paid 12345."
+
+        result, _ = self.run_it(runs=1, summarizer=invented)
+        (compact,) = [record for record in result.records if record.variant == "compact"]
+        self.assertGreater(compact.retried, 0)
+        self.assertGreater(compact.dropped, 0)
+        self.assertIn("Zanzibar", compact.unsupported)
+        self.assertEqual(compact.summaries, 0)
+
+    def test_json_and_the_blind_replies(self):
+        replies = iter(["It is 47."] + ["Reply %s" % n for n in range(20)])
+        result, _ = self.run_it(runs=2, stream=lambda args, messages, previous=None: [next(replies)])
+        data = json.loads(json.dumps(compact_recall_json(result)))
+        self.assertEqual((data["depths"], data["seeds_per_depth"], len(data["records"])), ([24000], 2, 4))
+        record = data["records"][0]
+        for key in ("variant", "reply", "correct", "own_claim", "blind_id", "wait_seconds", "reply_seconds", "warm_wait_seconds",
+                    "warm_reply_seconds", "retried", "dropped", "unsupported", "summarizer_calls", "fact", "kind", "question"):
+            self.assertIn(key, record)
+        blind = json.loads(json.dumps(compact_recall_blind(result)))
+        self.assertEqual(len(blind), 6)  # four replies and the two warm re-asks
+        self.assertEqual([entry["id"] for entry in blind], sorted(entry["id"] for entry in blind))
+        self.assertEqual(len({entry["id"] for entry in blind}), 6)
+        for entry in blind:
+            self.assertEqual(set(entry), {"id", "question", "correct", "reply"})
+        text = json.dumps(blind).lower()
+        self.assertNotIn("compact", text)
+        self.assertNotIn('"off"', text)
+        self.assertNotIn("variant", text)
+        ids = {entry["id"] for entry in blind}
+        self.assertEqual(ids, {r["blind_id"] for r in data["records"]} | {r["warm_blind_id"] for r in data["records"] if r["warm_reply"]})
+        self.assertEqual(sum(1 for entry in blind if entry["reply"] == "It is 47."), 1)
+
+    def test_blind_ids_do_not_follow_the_run_order(self):
+        result, _ = self.run_it(runs=3, depths=(self.DEPTH, self.DEPTH + 100))
+        blind_order = [entry["id"] for entry in compact_recall_blind(result)]
+        run_order = [r.blind_id for r in result.records]
+        self.assertNotEqual(blind_order[:len(run_order)], run_order)
+
+    def test_the_paired_interval(self):
+        self.assertIsNone(paired_interval([]))
+        self.assertEqual(paired_interval([0, 0, 0]), (0, 0))
+        self.assertEqual(paired_interval([1, 1, 1, 1]), (1, 1))
+        low, high = paired_interval([1, 1, 1, 0, 0, -1, 0, 1, 0, 0])
+        self.assertLess(low, 0.3)
+        self.assertGreater(high, 0.3)
+        self.assertEqual(paired_interval([1, 0, -1, 1]), paired_interval([1, 0, -1, 1]))
+
+    def test_the_summary_lines(self):
+        result, _ = self.run_it(runs=5, stream=lambda args, messages, previous=None: ["Biscuit Lisbon Comet Mochi 47"])
+        lines = compact_recall_lines(result)
+        text = "\n".join(lines)
+        self.assertIn("Depth 24000", text)
+        for fact in ("number", "decision", "dog", "sister", "recent", "early"):
+            self.assertTrue(any(line.split()[:1] == [fact] for line in lines), fact)
+        self.assertIn("summary check", text)
+        self.assertIn("cold wait median/max", text)
+        self.assertIn("warm wait median/max", text)
+        self.assertIn("pts", text)
+
+    def test_main_runs_the_mode_and_writes_both_files(self):
+        calls = []
+
+        def stream(args, messages, previous=None):
+            calls.append(args)
+            return ["Biscuit, Lisbon, 47, Comet, Mochi."]
+
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(
+            evaluate_chat, "ollama_summarizer", self.summarizer,
+        ):
+            path = Path(folder) / "compact.json"
+            code, output = run_main(
+                ["--compact-recall", "1", "--recall-depth", "24000", "--output", str(path), "--model", "other-model"], stream,
+            )
+            data = json.loads(path.read_text("utf-8"))
+            blind = json.loads((Path(folder) / "compact.blind.json").read_text("utf-8"))
+        self.assertEqual(code, 0)
+        self.assertIn("Model: other-model", output)
+        self.assertIn("Language: English", output)
+        self.assertIn("Depth 24000", output)
+        self.assertEqual(len(data["records"]), 2)
+        self.assertEqual(len(blind), 3)
+        self.assertEqual({args.compact for args in calls}, {True, False})
+        for args in calls:
+            self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens, args.model),
+                             (0.7, DEFAULT_MAX_TOKENS, True, "other-model"))
+
+    def test_main_defaults_to_the_two_depths(self):
+        calls = []
+
+        def stream(args, messages, previous=None):
+            calls.append(len(conversation(messages)))
+            return ["Reply"]
+
+        with unittest.mock.patch.object(evaluate_chat, "ollama_summarizer", self.summarizer):
+            self.assertEqual(run_main(["--compact-recall", "1"], stream)[0], 0)
+        self.assertEqual(len(calls), 6)  # two depths: compaction, warm re-ask and off each
+
+    def test_a_failure_fails_main(self):
+        def failing(args, messages, **_):
+            raise ChatError("down")
+
+        with unittest.mock.patch.object(evaluate_chat, "ollama_summarizer", self.summarizer):
+            code, output = run_main(["--compact-recall", "1", "--recall-depth", "300"], failing)
+        self.assertEqual(code, 1)
+        self.assertIn("generation failed", output)
+
+    def test_invalid_options(self):
+        for argv in (["--compact-recall", "0"], ["--compact-recall", "1", "--long-recall", "1"],
+                     ["--compact-recall", "1", "--recall", "1"], ["--compact-recall", "1", "--drift", "1"],
+                     ["--compact-recall", "1", "--repeats", "1"], ["--compact-recall", "1", "--name-recall", "1"],
+                     ["--compact-recall", "1", "--translation", "1"], ["--compact-recall", "1", "--no-repeat-retry"],
+                     ["--compact-recall", "1", "--name-gap"], ["--compact-recall", "1", "--language", "es"],
+                     ["--compact-recall", "1", "--recall-depth", "0"], ["--compact-recall", "1", "--recall-depth", "1000,1000"]):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as caught:
+                    run_main(argv, always("unused"))
+                self.assertEqual(caught.exception.code, 2)
+
+    def test_long_recall_is_unchanged(self):
+        code, output = run_main(["--long-recall", "1", "--recall-depth", "300"], always("Biscuit"))
+        self.assertEqual(code, 0)
+        self.assertIn("Depth", output)
+        self.assertNotIn("summary check", output)
 
 
 if __name__ == "__main__":
