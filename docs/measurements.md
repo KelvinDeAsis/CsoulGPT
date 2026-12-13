@@ -621,7 +621,7 @@ Older messages of a long chat are summarized instead of dropped. All runs used W
 
 - `evaluate_chat.py` (24 cases, temperature 0), branch `3bdad19` and `main` `68a27e3` back to back: the two outputs were byte-identical. 18 of 18 automated checks passed, 0 generation failures. Short chats never compact.
 - `input_battery.py` (one run per case), back to back: branch 41 of 46, `main` 44 of 46. Both failed `markdown` and `story`; the branch also failed `injection` (a Spanish reply) and `name-es`, `name-zh` (repeat), cases that also failed on `main` in earlier runs. Those three cases, 10 runs each, back to back: branch (`1333804`) 25 of 30, `main` 23 of 30.
-- Unit tests: of 869 Python tests, 867 passed and 2 were skipped; all 40 Node tests passed.
+- Unit tests: of 871 Python tests, 869 passed and 2 were skipped; all 40 Node tests passed.
 - Known limits: the check cannot catch an invented lowercase name, a name that only starts a sentence, or a fact reworded wrongly with the same names and numbers. The record of earlier messages is a system message labelled as a record, not instructions; a pinned sentence that reads like an instruction keeps its wording there.
 
 ```powershell

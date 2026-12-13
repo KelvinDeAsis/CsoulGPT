@@ -4,7 +4,7 @@ How to run the unit tests and every live evaluation. The dated results are in [m
 
 ## Run the unit tests
 
-From the repository root, run the 869 Python unit tests and 40 Node tests. On December 14, 2026, 867 Python tests passed and 2 were skipped; all 40 Node tests passed.
+From the repository root, run the 871 Python unit tests and 40 Node tests. On December 14, 2026, 869 Python tests passed and 2 were skipped; all 40 Node tests passed.
 
 ```powershell
 python -B -m unittest discover -v

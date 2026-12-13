@@ -402,6 +402,35 @@ class ChunkTests(unittest.TestCase):
         for (_, end), (start, _) in zip(spans, spans[1:]):
             self.assertEqual(end, start)  # contiguous: nothing between them is lost
 
+    def test_the_choice_keeps_saved_facts_from_before_the_page(self):
+        # The third re-audit's case: page from exchange 3, saved [0,4), [2,6), [4,8).
+        view = self.overlap_view(6, [(0, 4), (2, 6), (4, 8)])
+        self.assertEqual(view.summaries[0].text, "saved 0-4")
+        self.assertNotIn("saved 2-6", [summary.text for summary in view.summaries])
+
+    def test_random_saved_summaries_never_leave_a_gap(self):
+        rng = random.Random(7)
+        for _ in range(400):
+            exchanges = rng.randint(8, 16)
+            offset = 2 * rng.randint(1, 5)
+            ranges = set()
+            for _ in range(rng.randint(1, 5)):
+                start = rng.randint(0, exchanges - 3)
+                ranges.add((start, rng.randint(start + 1, exchanges - 2)))
+            base = offset // 2
+            # Only what the browser would pass: ranges ending before the newest exchange.
+            ranges = [r for r in sorted(ranges) if r[1] <= exchanges - 1]
+            view = self.overlap_view(offset, ranges, exchanges=exchanges)
+            spans = [(summary.start, summary.end) for summary in view.summaries]
+            on_page = [span for span in spans if span[1] > base]
+            if on_page:
+                self.assertLessEqual(on_page[0][0], base, (offset, ranges, spans))
+            for (_, end), (start, _) in zip(on_page, on_page[1:]):
+                self.assertEqual(end, start, (offset, ranges, spans))
+            if on_page:
+                self.assertEqual(on_page[-1][1], view.covered_until, (offset, ranges, spans))
+            self.assertLessEqual(view.covered_until, exchanges - 1)
+
     def test_the_crossing_summary_wins_whatever_the_saved_order(self):
         for ranges in ([(2, 4), (0, 4)], [(0, 4), (2, 4)]):
             with self.subTest(ranges=ranges):
