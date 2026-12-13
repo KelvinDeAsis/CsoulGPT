@@ -15,6 +15,9 @@ function clipTitle(prompt, segmenter = titleSegmenter) {
 
 const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
 
+// Server MAX_REQUEST_BYTES is 1 MiB; the rest of the body (prompt, partial) fits in the slack.
+const HISTORY_CAP_BYTES = 900 * 1024;
+
 function buildRequestBody({prompt, history, partial, language, lookup, chat, turnId, wasLookup}) {
   const request = {prompt, history: [], partial, language};
   if (lookup === true) request.lookup = true;
@@ -28,14 +31,23 @@ function buildRequestBody({prompt, history, partial, language, lookup, chat, tur
 
   // Keep the newest suffix of complete exchanges, including JSON's comma separators.
   let start = history.length;
-  while (start > 0 && size < 256 * 1024) {
+  while (start > 0 && size < HISTORY_CAP_BYTES) {
     const exchange = JSON.stringify(history.slice(start - 2, start));
     const extra = encoder.encode(exchange).length - (start === history.length ? 2 : 1);
-    if (size + extra > 256 * 1024) break;
+    if (size + extra > HISTORY_CAP_BYTES) break;
     start -= 2;
     size += extra;
   }
-  return start === history.length ? emptyBody : JSON.stringify({...request, history: history.slice(start)});
+  if (start === history.length && start === 0) return emptyBody;
+  // history_offset = messages left out of the front (always even); omitted when nothing was dropped.
+  const kept = {...request, history: history.slice(start)};
+  if (start > 0) kept.history_offset = start;
+  return JSON.stringify(kept);
+}
+
+// The status line while a reply is in flight; the server says "compacting" while it summarizes older messages.
+function busyStatus(compacting) {
+  return compacting ? 'Summarizing earlier messages…' : 'CsoulGPT is replying…';
 }
 
 // A saved chat id, made here so the first reply's file is known even if its done event never arrives.
@@ -45,7 +57,7 @@ function newChatId(date = new Date()) {
   return `${time.slice(0, 10).replaceAll('-', '')}-${time.slice(11, 19).replaceAll(':', '')}-${random}`;
 }
 
-if (typeof module !== 'undefined') module.exports = {buildRequestBody, clipTitle, newChatId};
+if (typeof module !== 'undefined') module.exports = {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES};
 else startChat();
 
 function startChat() {
@@ -389,7 +401,7 @@ function startChat() {
     send.classList.toggle('stop', active.busy);
     send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
     const last = active.turns.at(-1);
-    if (active.busy) status.textContent = 'CsoulGPT is replying…';
+    if (active.busy) status.textContent = busyStatus(last?.compacting);
     else status.textContent = last?.error || last?.notice ||
       (last?.stopped ? 'Reply stopped.' : last?.truncated ? 'Reply reached the token limit.' : '');
   }
@@ -416,6 +428,7 @@ function startChat() {
     turn.truncated = false;
     turn.error = '';
     turn.stream = '';
+    turn.compacting = false;
     if (!turn.answer) {
       delete turn.note;
       delete turn.sources;
@@ -458,6 +471,11 @@ function startChat() {
             const event = JSON.parse(line);
             if (!event) continue;
             if (event.error) throw new Error(event.error);
+            if (event.status === 'compacting') {
+              turn.compacting = true;
+              if (active === chat) syncComposer();
+              continue;
+            }
             if (event.done) {
               const segment = turn.stream.trim();
               if (!segment) throw new Error('The model returned no answer. Try again.');
@@ -481,6 +499,10 @@ function startChat() {
               if (event.without_excerpts === true) turn.withoutExcerpts = true;
             } else if (typeof event.text === 'string') {
               turn.stream += event.text;
+              if (turn.compacting) {
+                turn.compacting = false;
+                if (active === chat) syncComposer();
+              }
             }
           }
           if (active === chat && !finished) renderThread();
@@ -498,6 +520,7 @@ function startChat() {
       }
     } finally {
       turn.stream = '';
+      turn.compacting = false;
       chat.controller = null;
       chat.busy = false;
       if (active === chat) {
