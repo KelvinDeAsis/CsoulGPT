@@ -371,6 +371,16 @@ class SummarizerCallTests(unittest.TestCase):
         self.assertEqual(second.summaries, first.summaries)
         self.assertGreater(second.stats.reused, 0)
 
+    def test_an_empty_or_over_long_summary_fails_and_says_why(self):
+        for text, reason in (("", "(empty)"), ("word " * (compaction.SUMMARY_MAX_WORDS + 1), "(too long)")):
+            with self.subTest(reason=reason):
+                args = arguments()
+                args.summarizer = lambda *_, **__: text
+                view = prepare(over_trigger(args, extra=3 * CHUNK_TOKENS), 0, args=args)
+                self.assertEqual(view.summaries, [])
+                self.assertGreater(view.stats.dropped, 0)
+                self.assertIn(reason, view.stats.unsupported)
+
     def test_summaries_are_never_summarized(self):
         args = arguments()
         history = over_trigger(args, extra=3 * CHUNK_TOKENS)
@@ -532,6 +542,20 @@ class CheckTests(unittest.TestCase):
     def test_names_match_without_case_and_stopwords_are_free(self):
         self.assertEqual(self.missing("The User asked about LISBON. Then the Assistant said yes.", "about lisbon"), [])
         self.assertEqual(self.missing("On Monday in March CsoulGPT answered in English.", "hello"), [])
+
+    def test_list_headings_are_not_names(self):
+        # The headings lfm2.5:8b wrote on December 14, 2026.
+        summary = "- Self details: favorite number 47; dog Biscuit. Topics asked: tides. Personal: none."
+        self.assertEqual(self.missing(summary, "My favorite number is 47. My dog is Biscuit. Why are there tides?"), [])
+
+    def test_words_that_start_a_sentence_or_item_are_not_checked(self):
+        summary = "- Grocery tips asked. Inquired about tides; Explanation given. (Overview) done"
+        self.assertEqual(self.missing(summary, "how do tides work"), [])
+        self.assertEqual(self.missing("Zanzibar was mentioned.", "nothing"), [])  # a known gap
+        self.assertEqual(self.missing("Zanzibar was mentioned, then Zanzibar again.", "nothing"), ["Zanzibar"])
+
+    def test_a_name_before_a_colon_inside_a_sentence_is_still_checked(self):
+        self.assertEqual(self.missing("The user said Zanzibar: a trip.", "a trip"), ["Zanzibar"])
 
     def test_invented_cjk_name(self):
         self.assertEqual(self.missing("用户说小红。", "用户说小明。"), ["用户说小红"])
@@ -799,18 +823,18 @@ class OllamaSummarizerTests(unittest.TestCase):
         self.assertEqual(body["options"]["temperature"], 0)
         self.assertEqual(body["options"]["num_predict"], compaction.SUMMARY_MAX_TOKENS)
         self.assertEqual(body["options"]["num_ctx"], CONTEXT_LENGTH)
-        self.assertEqual([message["role"] for message in body["messages"]], ["system", "user"])
-        self.assertIn(compaction.SUMMARY_INSTRUCTION, body["messages"][0]["content"])
-        self.assertIn("User: My dog is Biscuit.", body["messages"][1]["content"])
-        self.assertIn("Assistant: Nice.", body["messages"][1]["content"])
+        self.assertEqual([message["role"] for message in body["messages"]], ["user"])
+        self.assertTrue(body["messages"][0]["content"].endswith(compaction.SUMMARY_INSTRUCTION))
+        self.assertIn("User: My dog is Biscuit.", body["messages"][0]["content"])
+        self.assertIn("Assistant: Nice.", body["messages"][0]["content"])
         waited.assert_called_once()
         connection.close.assert_called_once_with()
 
     def test_the_stricter_retry_names_the_unsupported_items(self):
         with ollama_answer({"message": {"content": "ok"}}) as (connection, _):
             compaction.ollama_summarizer(SimpleNamespace(model=MODEL), [], unsupported=("47", "Zanzibar"))
-        system = json.loads(connection.request.call_args.kwargs["body"])["messages"][0]["content"]
-        self.assertIn("47, Zanzibar", system)
+        request = json.loads(connection.request.call_args.kwargs["body"])["messages"][0]["content"]
+        self.assertIn("Do not mention 47, Zanzibar", request)
 
     def test_errors_are_chat_errors(self):
         with ollama_answer({}, status=500):
