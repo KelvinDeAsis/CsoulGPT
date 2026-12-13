@@ -18,7 +18,7 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Three reply languages.** English, Spanish, and Simplified Chinese, with translation requests, an offer to switch languages, and name recall across long chats.
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 8,192-token context. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 550 Python unit tests and 32 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** 664 Python unit tests and 36 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 
@@ -107,6 +107,17 @@ The app uses `--pack PATH` first, then `CSOULGPT_PACK`, then the last `.sqlite` 
 
 In the browser, select **Look it up** beside Send. In the terminal, type `/lookup <question>`. The other lookup options are in [docs/usage.md](docs/usage.md#offline-knowledge-lookup).
 
+## Saved chats
+
+Terminal and browser chats are saved as small JSON files in `chats/` next to the app. Git ignores the folder, and the files never leave the computer.
+
+- Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records its reply language and whether it was a lookup.
+- Use `CSOULGPT_CHATS` or `--chats PATH` to keep them elsewhere. `--no-save` turns saving off for a session.
+- One-shot `--prompt` and `--stdin` runs never save.
+- `python -B main.py chats list`, `chats show <id>` and `chats delete <id>` manage them. `python -B main.py chat --replay <id>` sends a saved chat's messages again.
+
+Details are in [docs/usage.md](docs/usage.md#saved-chats).
+
 ## Project layout
 
 | Path | What it does |
@@ -117,6 +128,7 @@ In the browser, select **Look it up** beside Send. In the terminal, type `/looku
 | `local_chat.py` | Compatibility module: re-exports every name the conversation code had before it moved into `csoulgpt/` |
 | `knowledge.py` | Builds the knowledge pack, searches it, and re-ranks the results |
 | `terminal_input.py` | Multi-line paste and piped input for the terminal |
+| `chat_store.py` | Saves, lists, loads, deletes and replays chats as JSON files in `chats/` |
 | `web/` | The chat page and its Markdown renderer |
 | `Start-CsoulGPT.cmd` | Windows launcher that checks the setup and opens the browser |
 | `evaluate_chat.py`, `evaluate_knowledge.py`, `input_battery.py`, `benchmark.py` | Live evaluations that run against Ollama |
