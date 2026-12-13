@@ -40,7 +40,7 @@ The same inputs went to the bare model in Ollama (no system prompt, no retries, 
 | Name recall after an essay and a translation (50 chats) | 8 (16%, 8–29%) | **44** (88%, 76–94%) | +72 points (+55 to +82) |
 | Replies with no visible answer (about 650 requests per arm; lower is better) | **0** | 2 | about the same |
 
-Over all 129 questions, CsoulGPT answered 28 points more replies correctly (bootstrap 95% interval over questions +20 to +36) and gave 3 wrong answers to recent or obscure questions against 24 from plain LFM. It did not win everywhere. Plain LFM never ran out of room because Ollama sets no reply limit, while CsoulGPT's 2,048-token limit cut off the 400-word essay in 5 of 50 name chats (counted as failures above) and needed 29 retries to show any text. See [docs/measurements.md](docs/measurements.md#csoulgpt-vs-plain-lfm-december-13-2026).
+Over all 129 questions, CsoulGPT answered 28 points more replies correctly (bootstrap 95% interval over questions +20 to +36) and gave 3 wrong answers to recent or obscure questions against 24 from plain LFM. It did not win everywhere. Plain LFM had no reply limit in Ollama and never returned an empty reply, while CsoulGPT's 2,048-token limit cut off the 400-word essay in 5 of 50 name chats (counted as failures above) and needed 29 retries to show any text. See [docs/measurements.md](docs/measurements.md#csoulgpt-vs-plain-lfm-december-13-2026).
 
 ### Earlier measurements
 

@@ -516,9 +516,9 @@ Two limits of the grading. First, the review hid the arm's label but not its sty
 
 | Area | Plain LFM | CsoulGPT | Difference (95% CI) |
 | --- | --- | --- | --- |
-| Facts, test (154 replies) | 109 (71%, 63–77%) | **140** (91%, 85–95%) | +20 points (+11 to +29) |
-| Facts, fresh (104 replies) | 57 (55%, 45–64%) | **98** (94%, 88–97%) | +39 points (+28 to +49) |
-| Facts, all (258 replies) | 166 (64%, 58–70%) | **238** (92%, 88–95%) | +28 points (+21 to +34) |
+| Facts, test (154 replies) | 109 (71%, 63–77%) | **140** (91%, 85–95%) | +20 points (+11 to +30)* |
+| Facts, fresh (104 replies) | 57 (55%, 45–64%) | **98** (94%, 88–97%) | +39 points (+26 to +53)* |
+| Facts, all (258 replies) | 166 (64%, 58–70%) | **238** (92%, 88–95%) | +28 points (+20 to +36)* |
 | Language, English small talk (50) | 50 | 50 | +0 (−7 to +7) |
 | Language, Spanish small talk (50) | 50 | 50 | +0 (−7 to +7) |
 | Language, Chinese small talk (50) | 25 (50%, 37–63%) | **50** (100%, 93–100%) | +50 points (+35 to +63) |
@@ -527,7 +527,7 @@ Two limits of the grading. First, the review hid the arm's label but not its sty
 | Name recall after an essay and a translation (50 chats) | 8 (16%, 8–29%) | **44** (88%, 76–94%) | +72 points (+55 to +82) |
 | Replies with no visible answer (lower is better) | **0 of 658** | 2 of 645 | +0.3 points (−0.3 to +1.1) |
 
-The paired bootstrap over questions puts the fact gain at +20 points for test (+11 to +30), +39 for fresh (+26 to +53), and +28 overall (+20 to +36).
+\* Each fact question was asked twice, so the fact differences use a paired bootstrap that resamples whole questions. The script also prints Newcombe's interval, which treats every reply as independent and is narrower: +11 to +29, +28 to +49, and +21 to +34. The other rows are independent chats and use Newcombe's interval. Each count cell shows the Wilson interval of its rate.
 
 | Facts by category | Plain LFM | CsoulGPT |
 | --- | ---: | ---: |
@@ -539,7 +539,7 @@ The paired bootstrap over questions puts the fact gain at +20 points for test (+
 - **Facts.** The gain is all in recent and obscure facts: 11 → 85 of 100. Plain LFM also gave 24 wrong answers there (for example a 2026 Eurovision in Jerusalem and Pierre de Coubertin as the first IOC president), against 3 from CsoulGPT. On facts the model already knows, CsoulGPT was 2 replies behind (153 vs. 155 of 158: three abstentions, one wrong, one contradictory), within the noise. The retry without excerpts fired 33 times.
 - **Language.** Plain LFM answered the Chinese message in English half the time. After a Portuguese greeting, it answered the English question in Portuguese 40 of 50 times. Both stayed in English and Spanish when the user wrote in them.
 - **Name recall.** Plain LFM usually said it did not know the name, and twice called Riley its own name. CsoulGPT named the user in 44 of 50 chats. Five of its 6 failures were not about the name. The 2,048-token limit cut the essay turn short (3 cut off after text, 2 with no text even after the retry), and the chat ended there. That limit also needed a retry to show any text in 29 of the 50 essay turns.
-- **No visible answer.** Plain LFM never returned an empty or reasoning-only reply, because Ollama sets no reply limit. CsoulGPT's 2 come from its own limit. So in this batch the retry for empty replies made up for CsoulGPT's limit rather than fixing a habit of the bare model.
+- **No visible answer.** Plain LFM returned no empty or reasoning-only reply in this batch. With no reply limit, it could never stop at one. CsoulGPT's 2 both came from its own 2,048-token limit. So in this batch, the retry for empty replies made up for CsoulGPT's limit. It was not fixing a habit seen in the bare model.
 - **Speed.** Median seconds per reply, plain vs. CsoulGPT: language 5.0 vs. 5.1, facts 3.5 vs. 4.1 (lookup searches first), name chats 11.7 vs. 22.1 for all four turns.
 
 ```powershell
