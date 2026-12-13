@@ -16,7 +16,7 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Retrieval-augmented generation built from scratch.** Keyword search with SQLite FTS5 (BM25), re-ranking with a 46 MB local embedding model, a 250-word excerpt budget, a rule against instructions hidden in excerpts, a retry without excerpts when they do not answer, and a source credit on every lookup reply. There is no framework, vector database, or cloud API.
 - **Measured, not guessed.** Fixed development, test, and never-tuned question sets, decision rules written before the results, blind grading, back-to-back comparisons, and confidence intervals. Every result, including the misses, is in [docs/measurements.md](docs/measurements.md).
 - **Three reply languages.** English, Spanish, and Simplified Chinese, with translation requests, an offer to switch languages, and name recall across long chats.
-- **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 8,192-token context. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
+- **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 32,768-token context. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
 - **Tested.** 731 Python unit tests and 36 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 

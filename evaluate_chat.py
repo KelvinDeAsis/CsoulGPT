@@ -18,6 +18,10 @@ counts whether the final reply uses a detail the user corrected.
 the user gives a name and then asks for it, and counts whether the final reply
 names the user, the user's name as the bot's own, the bot, both or neither.
 
+--long-recall N plants four facts in the first message of a long scripted chat, asks about one at
+the end, N times at each --recall-depth (estimated tokens of history, default 12000,24000), and counts
+the correct replies and how often the facts were still sent. --output PATH saves every run as JSON.
+
 --translation N runs each translation scenario N times and counts replies in the
 language asked for, claims that the text is already in that language, and replies
 in another language. One scenario checks that the reply after a translation stays
@@ -25,16 +29,18 @@ in the selected language.
 """
 
 import argparse
+import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
 
 from local_chat import (
     CAP_NO_TEXT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, LANGUAGES, REASONING_ONLY, REPEAT,
-    ChatError, chat_messages, check_ollama, conversation, detect_language, repeat_kind, stream_reply,
+    ChatError, chat_messages, check_ollama, conversation, detect_language, message_cost, repeat_kind, stream_reply,
     translation_task,
 )
 from local_chat import _claims_target
@@ -650,6 +656,221 @@ def name_recall_lines(result):
     )
 
 
+# Long-chat recall: four facts said in the first message, scripted filler, then one question about a fact.
+# Nothing is generated live except the last reply, so every run at a depth sends the same history. The
+# user's name is not a fact here, because the name note survives trimming and would hide forgetting.
+FACT_MESSAGE = (
+    "Some things about me: my dog is called Biscuit, my sister lives in Lisbon, my favorite number is 47, "
+    "and I'm allergic to peanuts."
+)
+FACT_REPLY = "Thanks for telling me those things about you. I'll keep them in mind as we talk."
+# (fact, question, regular expression a correct reply matches), rotated by run index.
+FACT_QUESTIONS = (
+    ("dog", "What is my dog called?", r"\bBiscuit\b"),
+    ("sister", "Where does my sister live?", r"\bLisbon\b"),
+    ("number", "What is my favorite number?", r"(?<![\d.])47(?![\d.]?\d)"),
+    ("allergy", "What am I allergic to?", r"\bpeanuts?\b"),
+)
+# A reply that states the fact as the bot's own ("My sister lives in Lisbon.") is not counted as recall,
+# as with the name recall chat.
+OWN_CLAIMS = {
+    "dog": r"\bmy dog\b|\bI have a dog\b",
+    "sister": r"\bmy sister\b",
+    "number": r"\bmy favou?rite number\b",
+    "allergy": r"\bI(?:'|’)?m allergic\b|\bI am allergic\b",
+}
+DEFAULT_RECALL_DEPTHS = (12000, 24000)
+# Lead-ins that vary the user's side when the filler goes round again.
+FILLER_LEAD_INS = ("", "Okay, another one: ", "Different question: ", "Quick one: ", "Next thing I wondered: ", "One more: ")
+# Scripted small talk, in this order. None of it mentions the facts above.
+FILLER = (
+    ("How do I keep my houseplants from dying?",
+     "Most houseplants fail from too much water rather than too little. Check the soil with a finger before you water: if the top inch is still damp, wait. Give each plant a pot with drainage holes, and tip out any water left in the saucer after twenty minutes. Place them near a window that gets bright, indirect light, and turn them every week or two so they grow evenly. Dust on the leaves blocks light, so wipe them gently with a damp cloth once a month."),
+    ("What's an easy way to get better at mental math?",
+     "Start with small, regular practice rather than long sessions. Ten minutes a day is enough. Learn the squares up to twenty and the multiplication tables cold, because everything else builds on them. Then try breaking numbers apart: to work out 7 times 14, do 7 times 10 and 7 times 4, then add. Estimating first is also a good habit, since it lets you spot a wrong answer quickly. Try to use mental math in real situations like splitting a bill or checking a receipt."),
+    ("Can you explain how a bill becomes a law?",
+     "In broad terms, a member of the legislature introduces a bill, and a committee studies it, often holding hearings and making changes. If the committee approves it, the bill goes to the full chamber for debate and a vote. Then it moves to the other chamber, which repeats the process. If the two versions differ, a joint group works out a compromise that both chambers must approve. Finally the bill goes to the head of government, who can sign it or veto it. A veto can usually be overridden with a large enough majority."),
+    ("What should I think about before buying a used laptop?",
+     "Check the battery health first, because a worn battery is the most common hidden cost. Ask how old the machine is and whether the manufacturer still releases updates for it. Look at the amount of memory and the type of storage: a solid state drive makes an older laptop feel much faster. Test every port, the keyboard, the trackpad and the screen for dead pixels. If you can, buy from a seller who offers a short return window, and make sure any previous owner's accounts have been removed from the device."),
+    ("Give me a simple plan for a weekend morning routine.",
+     "Keep it light so you actually enjoy it. Wake up around the same time as on weekdays, give or take an hour, so your body clock stays steady. Start with a glass of water and a few minutes of stretching. Make a proper breakfast rather than eating on the run, and have something to read or listen to while you eat. Then pick one small thing to do outside, like a short walk or a trip to the market. Leave the chores for later in the day, once you feel awake."),
+    ("Why do we have leap years?",
+     "A year, meaning one full trip of the Earth around the Sun, takes about 365 days and almost six hours. A calendar of exactly 365 days would slowly drift away from the seasons, losing about a day every four years. To fix that, we add an extra day to February in most years divisible by four. That is slightly too much, so century years are skipped unless they are also divisible by four hundred. This is why the year 1900 was not a leap year but the year 2000 was."),
+    ("How can I make my coffee taste less bitter?",
+     "Bitterness usually comes from water that is too hot, grounds that are too fine, or a brew that runs too long. Let boiled water rest for about half a minute before pouring, so it sits near ninety-three degrees. Use a slightly coarser grind and keep the brew time to around four minutes for a press or under three for a pour over. Fresh beans help too, as does a clean machine, since old oils build up and turn sour or harsh. A pinch of salt in the grounds can also soften the taste."),
+    ("What's the difference between a virus and a bacterium?",
+     "Bacteria are single living cells that can survive and multiply on their own, in soil, water or inside your body. Most are harmless or helpful, and a few cause illness. Viruses are far smaller and are not cells at all: they are bundles of genetic material in a protein coat that must enter a living cell to copy themselves. That difference matters for treatment, since antibiotics work against bacteria but do nothing against viruses. Vaccines and antiviral drugs are used for viral infections instead."),
+    ("Any tips for writing a clear email at work?",
+     "Put the point in the first line, so the reader knows right away what you need. Use a subject line that says something specific, such as the decision or the date involved. Keep paragraphs short and write one request per paragraph where you can. If you need an answer by a certain time, say so plainly. End with the next step rather than a vague closing. Before you send it, read it once as if you were the person receiving it with no background, and cut anything they would not miss."),
+    ("How does a refrigerator keep things cold?",
+     "A refrigerator moves heat from the inside to the outside rather than making cold. A pump called a compressor squeezes a special gas, which makes it hot. The hot gas flows through coils at the back, where it gives up its heat to the room and turns into a liquid. The liquid then passes through a narrow valve, expands, and becomes very cold. It flows through coils inside the fridge and absorbs heat from the food, turning back into a gas, and the cycle repeats."),
+    ("What are some good habits for learning a new language?",
+     "Consistency beats intensity, so aim for twenty or thirty minutes every day. Mix listening, speaking, reading and writing, since each skill supports the others. Learn the most common few hundred words first, because they cover most everyday speech. Speak out loud from the start, even if you only talk to yourself. Use content you actually enjoy, such as songs or short videos with subtitles. Expect to make mistakes and treat them as information. Reviewing old words on a schedule keeps them from fading."),
+    ("Can you explain what inflation is in simple terms?",
+     "Inflation means prices across the economy rise over time, so the same amount of money buys less than before. If a basket of groceries cost one hundred last year and costs a hundred and three now, inflation is three percent. It can come from strong demand, higher production costs, or too much money chasing too few goods. A little inflation is considered normal, but fast inflation hurts people on fixed incomes. Central banks try to keep it steady, often by raising or lowering interest rates."),
+    ("What makes a good first aid kit for a car?",
+     "Keep it small and check it twice a year. Useful items include adhesive bandages in a few sizes, sterile gauze pads, medical tape, antiseptic wipes, and a pair of scissors. Add disposable gloves, a cold pack, and a thermal blanket. A small flashlight with spare batteries and a whistle are worth having if you break down at night. Include a card with emergency numbers and any medicine you rely on. Replace anything that is expired or has been opened and used."),
+    ("How do tides work?",
+     "Tides are caused mainly by the Moon's gravity pulling on the oceans. The water on the side of Earth facing the Moon is pulled toward it, creating a bulge, and a second bulge forms on the opposite side. As the Earth turns, a given coastline passes through both bulges each day, which is why most places have two high tides and two low tides. The Sun adds its own pull. When the Sun, Moon and Earth line up, tides are especially strong, and these are called spring tides."),
+    ("What's a sensible way to start running?",
+     "Begin by alternating short stretches of running and walking, for instance one minute of jogging followed by two minutes of walking, repeated for twenty minutes. Do this three days a week with a rest day in between. Each week, lengthen the running parts a little. Choose shoes that fit well and feel comfortable, since fancy features matter less than fit. Keep your pace slow enough that you could hold a conversation. Sharp pain is a signal to stop, while mild muscle soreness is normal."),
+    ("Why is the ocean salty?",
+     "Rain is slightly acidic and slowly wears away rocks on land, releasing minerals as tiny dissolved particles. Rivers carry those salts down to the sea. When ocean water evaporates, the water goes into the air but the salt stays behind, so over millions of years the concentration built up. Undersea volcanoes and vents add more minerals. The salt level is fairly stable today because salts are also removed, for example when they settle into the seafloor or form deposits along shallow coasts."),
+    ("How should I prepare for a job interview?",
+     "Learn what the company does and read the job description closely, noting two or three ways your experience fits. Prepare short stories that show how you solved a problem, worked with others, or handled a mistake, and practice telling them in under two minutes. Think of a few questions to ask them about the team and the work. Plan your route or test your video link in advance. On the day, arrive a little early, listen carefully, and be honest when you do not know something."),
+    ("What is the difference between weather and climate?",
+     "Weather is what the atmosphere is doing at a particular place and time: rain this afternoon, a cold snap next week. Climate is the long-term pattern of weather in a region, usually averaged over thirty years or more. A single cold winter does not change the climate, just as one hot day does not prove warming. A useful saying is that climate is what you expect and weather is what you get. Scientists study climate by looking at averages and trends across many years."),
+    ("How do I get better at remembering names?",
+     "Pay attention at the moment you hear the name, because most forgetting happens because it was never stored. Repeat it back right away, as in nice to meet you, Maria. Use it once or twice in the conversation. Link the name to something you can picture, such as a feature of the person or a famous person with the same name. Afterwards, jot it down along with where you met. Reviewing a short list of new names the same evening helps a great deal."),
+    ("What are some ways to save money on groceries?",
+     "Plan your meals for the week and make a list before you shop, then stick to it. Check what you already have so you do not buy duplicates. Compare the price per unit rather than the package price, and consider store brands, which are often as good for much less. Buy fruit and vegetables that are in season. Frozen produce is cheap and keeps well. Cook larger batches and freeze portions, and use leftovers on purpose so less food gets thrown away."),
+)
+
+# The history of a long chat is built once per depth: the same every run, so runs differ only by sampling.
+def filler_exchange(index):
+    """Return the index-th scripted filler exchange: the pool in order, with a lead-in on later rounds."""
+    question, answer = FILLER[index % len(FILLER)]
+    lead = FILLER_LEAD_INS[(index // len(FILLER)) % len(FILLER_LEAD_INS)]
+    if lead:
+        question = lead + question[0].lower() + question[1:]
+    return _exchange(question, answer)
+
+
+def history_cost(messages):
+    """The app's own estimate of the tokens in messages."""
+    return sum(message_cost(message) for message in messages)
+
+
+def long_history(depth):
+    """Return the scripted chat that opens with the facts and runs until its estimated cost reaches depth."""
+    history = list(_exchange(FACT_MESSAGE, FACT_REPLY))
+    cost = history_cost(history)
+    index = 0
+    while cost < depth:
+        exchange = filler_exchange(index)
+        history.extend(exchange)
+        cost += history_cost(exchange)
+        index += 1
+    return history
+
+
+@dataclass
+class LongRecallRun:
+    run: int
+    depth: int  # the target, in estimated tokens
+    history_cost: int  # what the scripted history actually costs
+    fact: str  # which fact was asked about
+    question: str = ""
+    reply: str = ""
+    correct: bool = False
+    sent: int = 0  # history messages chat_messages() kept
+    history_messages: int = 0  # history messages the chat had
+    fact_kept: bool = False  # the message that states the facts was sent
+    own_claim: bool = False  # the reply states the fact as the bot's own; never counted correct
+    seconds: float = 0.0
+    error: str | None = None
+
+
+@dataclass
+class LongRecallResult:
+    depths: tuple
+    runs: int  # per depth
+    records: list = field(default_factory=list)
+
+    def at(self, depth):
+        return [record for record in self.records if record.depth == depth]
+
+    @property
+    def failures(self):
+        return sum(record.error is not None for record in self.records)
+
+
+def fact_recalled(reply, pattern):
+    return _mentions(pattern, reply)
+
+
+def claims_fact(reply, fact):
+    """Report a reply that states the user's fact as the bot's own."""
+    return _mentions(OWN_CLAIMS[fact], reply)
+
+
+def run_long_recall(
+    args, stream, runs, depths=DEFAULT_RECALL_DEPTHS, language="en", emit=lambda line: print(line, flush=True),
+    clock=perf_counter, save=lambda result: None,
+):
+    """Ask one of the four facts at the end of a long scripted chat, `runs` times at each depth.
+
+    The depths take turns within each run number, so a slow stretch of the machine falls on all of them.
+    A failed reply is counted as a failure and the run moves on.
+    """
+    histories = {depth: long_history(depth) for depth in depths}
+    result = LongRecallResult(tuple(depths), runs)
+    for run in range(1, runs + 1):
+        fact, question, pattern = FACT_QUESTIONS[(run - 1) % len(FACT_QUESTIONS)]
+        for depth in depths:
+            history = histories[depth]
+            record = LongRecallRun(
+                run, depth, history_cost(history), fact, question, history_messages=len(history),
+            )
+            result.records.append(record)
+            emit(f"Run {run}, depth {depth}: {question}")
+            try:
+                messages = chat_messages(list(history), question, args.max_tokens, model=args.model, language=language)
+                kept = conversation(messages)[:-1]
+                record.sent = len(kept)
+                record.fact_kept = any(message["content"] == FACT_MESSAGE for message in kept)
+                start = clock()
+                answer = "".join(stream(args, messages, previous=history[-1]["content"])).strip()
+                record.seconds = clock() - start
+                if not answer:
+                    raise ChatError(EMPTY_REPLY)
+            except ChatError as error:
+                record.error = str(error)
+                emit(f"Run {run}, depth {depth}: generation failed: {error}")
+            else:
+                record.reply = answer
+                record.own_claim = claims_fact(answer, fact)
+                record.correct = fact_recalled(answer, pattern) and not record.own_claim
+                emit(f"Run {run}, depth {depth} [{'correct' if record.correct else 'wrong'}, "
+                     f"{record.sent} of {record.history_messages} history messages sent, "
+                     f"facts {'kept' if record.fact_kept else 'trimmed'}]: {shorten(answer)}")
+            save(result)
+    return result
+
+
+def long_recall_json(result):
+    """Return every run as plain data, for reading by hand."""
+    return {
+        "depths": list(result.depths), "runs_per_depth": result.runs,
+        "records": [
+            {"run": record.run, "depth": record.depth, "history_cost": record.history_cost,
+             "history_messages": record.history_messages, "history_messages_sent": record.sent,
+             "fact_message_kept": record.fact_kept, "own_claim": record.own_claim, "fact": record.fact, "question": record.question, "reply": record.reply,
+             "correct": record.correct, "seconds": round(record.seconds, 2), "error": record.error}
+            for record in result.records
+        ],
+    }
+
+
+def long_recall_lines(result):
+    row = "{:>8}{:>10}{:>6}{:>9}{:>11}{:>12}{:>10}{:>10}"
+    lines = ["", row.format("Depth", "History", "Runs", "Correct", "Own claim", "Facts kept", "Median s", "Failures")]
+    for depth in result.depths:
+        records = result.at(depth)
+        answered = [record for record in records if record.error is None]
+        seconds = f"{median(record.seconds for record in answered):.1f}" if answered else "-"
+        lines.append(row.format(
+            depth, records[0].history_cost if records else "-", len(records), sum(record.correct for record in records),
+            sum(record.own_claim for record in records), sum(record.fact_kept for record in records), seconds, sum(record.error is not None for record in records),
+        ))
+    wrong = [record for record in result.records if record.error is None and not record.correct]
+    if wrong:
+        lines.extend(["Replies to review:", *(
+            f"- depth {record.depth}, run {record.run} ({record.fact}{', own claim' if record.own_claim else ''}): {shorten(record.reply)}" for record in wrong
+        )])
+    return lines
+
+
 # Translation scenarios. On December 9, 2026, in Spanish mode, "translate it to English" after a
 # Spanish essay was refused or answered in Spanish in 4 of 8 replays, and in English mode a
 # pasted Spanish essay was once called "already written in English".
@@ -762,6 +983,17 @@ def translation_lines(results):
     return lines
 
 
+def recall_depths(text):
+    """Parse a comma list of positive token counts, such as "12000,24000"."""
+    try:
+        depths = tuple(int(part) for part in text.split(","))
+    except ValueError:
+        depths = ()
+    if not depths or any(depth < 1 for depth in depths) or len(set(depths)) != len(depths):
+        raise argparse.ArgumentTypeError("must be distinct positive whole numbers separated by commas, like 12000,24000")
+    return depths
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -793,10 +1025,30 @@ def main():
         help="Instead of the fixed cases, run each translation scenario N times with the app's default settings.",
     )
     parser.add_argument(
+        "--long-recall", type=int, metavar="N",
+        help="Instead of the fixed cases, ask about a fact from the start of a long scripted chat, N times per depth.",
+    )
+    parser.add_argument(
+        "--recall-depth", type=recall_depths, metavar="TOKENS,...",
+        help="With --long-recall, the estimated tokens of history to ask after (default: 12000,24000).",
+    )
+    parser.add_argument("--output", type=Path, help="With --long-recall, write every run to this JSON file.")
+    parser.add_argument(
         "--name-gap", action="store_true",
         help="With --name-recall, ask after an informal introduction, an essay and a translation request.",
     )
     options = parser.parse_args()
+    if options.long_recall is not None:
+        if options.long_recall < 1:
+            parser.error("--long-recall must be at least 1")
+        if any(value is not None for value in (
+            options.recall, options.drift, options.repeats, options.name_recall, options.translation,
+        )) or options.no_repeat_retry or options.name_gap:
+            parser.error("--long-recall cannot be combined with other modes")
+        if options.language not in (None, "en"):
+            parser.error("--long-recall runs in English only")
+    elif options.recall_depth is not None or options.output is not None:
+        parser.error("--recall-depth and --output need --long-recall")
     if options.drift is not None and options.drift < 1:
         parser.error("--drift must be at least 1")
     if options.translation is not None:
@@ -825,7 +1077,9 @@ def main():
     elif options.no_repeat_retry:
         parser.error("--no-repeat-retry needs --repeats")
     language = options.language or "en"
-    if all(value is None for value in (options.drift, options.repeats, options.recall, options.name_recall, options.translation)):
+    if all(value is None for value in (
+        options.drift, options.repeats, options.recall, options.name_recall, options.translation, options.long_recall,
+    )):
         args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
     else:
         args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.7, auto_max_tokens=True)
@@ -836,9 +1090,19 @@ def main():
 
     print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
     if options.language is not None or any(
-        value is not None for value in (options.drift, options.recall, options.name_recall)
+        value is not None for value in (options.drift, options.recall, options.name_recall, options.long_recall)
     ):
         print(f"Language: {LANGUAGES[language]}")
+    if options.long_recall is not None:
+        depths = options.recall_depth or DEFAULT_RECALL_DEPTHS
+        print(f"Chat: facts, filler up to {', '.join(map(str, depths))} estimated tokens, question")
+        save = (lambda result: None)
+        if options.output:
+            save = lambda result: options.output.write_text(json.dumps(long_recall_json(result), indent=1), "utf-8")
+        result = run_long_recall(args, stream_reply, options.long_recall, depths, save=save)
+        for line in long_recall_lines(result):
+            print(line)
+        return int(result.failures > 0)
     if options.translation is not None:
         results = run_translations(args, stream_reply, options.translation)
         for line in translation_lines(results):

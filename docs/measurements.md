@@ -19,6 +19,7 @@ Dated results from unit-test runs, live model runs, and benchmarks, oldest first
 - [Lookup re-ranking (December 10, 2026)](#lookup-re-ranking-december-10-2026)
 - [Skipping bad excerpts (December 11, 2026)](#skipping-bad-excerpts-december-11-2026)
 - [CsoulGPT vs plain LFM (December 13, 2026)](#csoulgpt-vs-plain-lfm-december-13-2026)
+- [32K context and long-chat recall (December 14, 2026)](#32k-context-and-long-chat-recall-december-14-2026)
 - [Benchmark (November 30, 2026)](#benchmark-november-30-2026)
 
 ## Recorded LFM result
@@ -550,6 +551,39 @@ python -B .\compare_plain.py --grade-file run.jsonl --grades grades.jsonl --mark
 ```
 
 No chat behaviour changed: `compare_plain.py` and its tests are new, and no other code file changed.
+
+## 32K context and long-chat recall (December 14, 2026)
+
+The context grew from 8,192 to 32,768 tokens. All runs used Windows 11, an RTX 4060 Ti (8 GB), Ollama 0.40.19, and `lfm2.5:8b` with thinking on. Before is `main` at `f8fd887`. After is the branch at `2bbbd2d` (recall) and `3595779` (the other checks; only docs changed between them). Both ran back to back in one batch.
+
+**Long-chat recall.** `evaluate_chat.py --long-recall 25 --recall-depth 3000,12000,24000`, run twice per version in the order branch, main, branch, main (50 runs per depth per version). The first message states four facts. Scripted filler follows until the history reaches the depth in estimated tokens. The last message asks about one fact. Temperature 0.7, the app's automatic reply limit. The main run used the branch's `evaluate_chat.py` copied into the `main` checkout, so it used main's package and 8,192-token context.
+
+| History (estimated tokens) | Before: correct | Before: facts still sent | After: correct | After: facts still sent |
+| --- | ---: | ---: | ---: | ---: |
+| 3,140 | 48 of 50 | 50 of 50 | 49 of 50 | 50 of 50 |
+| 12,101 | 0 of 50 | 0 of 50 | 35 of 50 | 50 of 50 |
+| 24,127 | 0 of 50 | 0 of 50 | 38 of 50 | 50 of 50 |
+
+- Correct means the reply gives the user's fact (`Biscuit`, `Lisbon`, `47` as a whole number, `peanut`) and does not claim it as the bot's own. Every reply was read. The counts above were rescored after the run with this rule (the run itself used a looser keyword match that had counted the own-claim replies as correct: 37 and 41 after, 49 before at 3,140). The replies are the same.
+- Before, the 8,192-token context dropped the fact message at both long depths (38 of 90 and 38 of 178 history messages sent), and every reply said it did not know.
+- After, the fact message was always sent. Of the 28 wrong replies, 23 said it did not know or had no record, and 5 said “My sister lives in Lisbon.”, the right city stated as the bot's own sister. None gave a wrong fact. Before had one such reply at 3,140 (“I’m allergic to peanuts.”). At the long depths, the favourite number was missed most: dog 24 of 28, allergy 22 of 24, sister 15 of 24, number 12 of 24.
+- So the larger context keeps the facts, but in a long chat the model answers about 3 times in 4.
+- Seconds per reply in this test are not a speed measure: every run at a depth sends the same history, so Ollama reuses its cache.
+
+**Other checks.**
+
+- `evaluate_chat.py` (24 cases, temperature 0): every reply was identical before and after. 18 of 18 automated checks passed on both; 0 generation failures.
+- `input_battery.py` (one run per case): before 40 of 45, after 44 of 46. Both failed `injection` (one Spanish reply) and `story` (cut off at the 2,048-token limit). Before also failed `markdown`, `name-es` and `name-zh` in this run. After, `paste-29k` was answered and the new `paste-zh-16k` got the too-long message; before, `paste-29k` got the too-long message as expected there.
+- `benchmark.py` (33 replies per model, 512-token cap, temperature 0), before vs. after: LFM 181.3 vs. 179.1 tokens/s, 1.07 vs. 1.11 s to first content, 1.22 vs. 1.21 s total, 0 truncated and 0 empty on both. Qwen 77.9 vs. 78.5 tokens/s, 0.10 s to first content on both. These prompts are short, so a larger context did not slow them.
+- Memory (`ollama ps`): LFM 5.3 GB at 8,192 and 5.6 GB at 32,768; Qwen 3.4 GB and 4.1 GB. Both stayed 100% on the GPU.
+- Prefill probe (`/api/generate` with a unique prompt each time, thinking off, 3 runs each; Ollama's own timings): a 7,000-token prompt took 0.65 s to read at both 8,192 and 32,768, and generation ran at 171–173 tokens/s; a 28,100-token prompt at 32,768 took 2.92–2.96 s to read, and generation ran at 143–147 tokens/s. LFM stayed 100% on the GPU (5.3 GB at 8,192, 5.6 GB at 32,768). An earlier probe before the change found 64K slower to read (6.6 s, 6.1 GB) and 128K spilling to the CPU (76 tokens/s).
+
+```powershell
+python -B .\evaluate_chat.py --long-recall 25 --recall-depth 3000,12000,24000 --output long-recall.json
+python -B .\evaluate_chat.py
+python -B .\input_battery.py
+python -B .\benchmark.py
+```
 
 ## Benchmark (November 30, 2026)
 

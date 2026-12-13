@@ -9,11 +9,12 @@ from .errors import ChatError
 from .language import language_name, language_request, name_note, needs_reminder, translation_task, user_name
 
 
-CONTEXT_LENGTH = 8192
+CONTEXT_LENGTH = 32768
 DEFAULT_MAX_TOKENS = 2048
 # Context tokens held back from both history trimming and the retry budget.
 CONTEXT_RESERVE = 384
-MAX_REPLY_TOKENS = CONTEXT_LENGTH - 1024
+# Reply ceiling: the --max-tokens maximum and the automatic retry limit. A fixed number; it does not follow the context size.
+MAX_REPLY_TOKENS = 7168
 
 
 MESSAGE_TOO_LONG = "That message is too long for the chat context. Shorten it and try again."

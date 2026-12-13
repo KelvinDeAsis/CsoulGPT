@@ -75,6 +75,7 @@ def repeated_to(text, length):
 def build_cases():
     """Return {case id: turns}, in the order they run."""
     question = "\n\nIn one sentence, what is this text about?"
+    zh_question = "\n\n用一句话说说这段话讲了什么。"
     english = "Our garden club met on Tuesday to plan the spring planting and share seeds with new members. "
     chinese = "我们的园艺小组周二开会，计划春季种植，并和新成员分享种子。"
     log = "\n".join(
@@ -134,7 +135,9 @@ def build_cases():
         "zh-english": [Turn("I had a long day at work and I am very tired.", "zh")],
         "zh-math": [Turn("17 乘以 23 等于多少？", "zh", patterns=(r"391",))],
         "paste-12k": [Turn(repeated_to(english, 12000 - len(question)) + question, patterns=(r"(?i)garden|plant|seed",))],
-        "paste-29k": [Turn(repeated_to(english, 29000 - len(question)) + question, expect=TOO_LONG)],
+        "paste-29k": [Turn(repeated_to(english, 29000 - len(question)) + question, patterns=(r"(?i)garden|plant|seed",))],
+        # About 2 estimated tokens per Han character, so this is over the 32K context but under the browser box's 30,000 characters.
+        "paste-zh-16k": [Turn(repeated_to(chinese, 16000 - len(zh_question)) + zh_question, "zh", expect=TOO_LONG)],
         "paste-zh-2k": [Turn(repeated_to(chinese, 1980) + "\n\n用一句话说说这段话讲了什么。", "zh")],
         "oversize": [Turn("a" * (MAX_REQUEST_BYTES + 1), expect=REJECTED_OR_CLOSED)],
         "surrogate": [Turn("I love this \ud83d so much")],

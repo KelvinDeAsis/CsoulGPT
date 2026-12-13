@@ -57,6 +57,12 @@ def auto_arguments(prompt=None, max_tokens=DEFAULT_MAX_TOKENS):
     return SimpleNamespace(**{**vars(arguments(prompt)), "max_tokens": max_tokens, "auto_max_tokens": True})
 
 
+def history_leaving_room(reply_room):
+    """One exchange that still fits, with about `reply_room` tokens left for a reply beside the system prompt."""
+    size = int((CONTEXT_LENGTH - CONTEXT_RESERVE - 700 - reply_room - 64) / 1.2)  # "x" costs 0.8 tokens each
+    return [{"role": "user", "content": "x" * size}, {"role": "assistant", "content": "y" * (size // 2)}]
+
+
 def chat_stream(*chunks, thinking=None, reason="stop"):
     """Build an Ollama chat response body from optional reasoning, content chunks, and a done reason."""
     events = [{"message": {"thinking": thinking}}] if thinking else []
@@ -120,6 +126,8 @@ class LocalChatTests(IsolatedEnvironmentTests):
             "model": DEFAULT_MODEL, "messages": messages, "stream": True, "think": True,
             "options": {"num_ctx": CONTEXT_LENGTH, "num_predict": 256, "temperature": 0.7},
         })
+        self.assertEqual(CONTEXT_LENGTH, 32768)
+        self.assertEqual(json.loads(request.kwargs["body"])["options"]["num_ctx"], 32768)
         connection.close.assert_called_once()
 
     def test_retries_reasoning_only_stop_once_with_visible_answer_instruction(self):
@@ -228,7 +236,7 @@ class LocalChatTests(IsolatedEnvironmentTests):
 
     def test_context_retains_complete_recent_exchanges(self):
         old_exchange = [
-            {"role": "user", "content": "x" * 9000},
+            {"role": "user", "content": "x" * (2 * CONTEXT_LENGTH)},
             {"role": "assistant", "content": "y" * 1000},
         ]
         recent_exchange = [
@@ -444,10 +452,8 @@ class ReplyLimitTests(IsolatedEnvironmentTests):
 
     def test_retry_limit_is_capped_and_fits_beside_long_history(self):
         self.assertEqual(MAX_REPLY_TOKENS, 7168)
-        long_history = [
-            {"role": "user", "content": "x" * 2000},
-            {"role": "assistant", "content": "y" * 1000},
-        ]
+        self.assertLess(MAX_REPLY_TOKENS, CONTEXT_LENGTH - 1024)  # a fixed ceiling, not tied to the context size
+        long_history = history_leaving_room(5000)
         for name, history, partial in [
             ("short", [], None), ("long", long_history, None), ("continue", long_history, "Part one"),
         ]:
@@ -478,7 +484,7 @@ class ReplyLimitTests(IsolatedEnvironmentTests):
     def test_no_retry_without_room_to_grow(self):
         system = {"role": "system", "content": "Be brief."}
         for name, args, prompt in [
-            ("huge prompt", auto_arguments(), "x" * 8000),
+            ("huge prompt", auto_arguments(), "x" * (CONTEXT_LENGTH * 5 // 4)),
             ("already at ceiling", auto_arguments(max_tokens=MAX_REPLY_TOKENS), "Hi"),
         ]:
             messages = [system, {"role": "user", "content": prompt}]
@@ -510,10 +516,7 @@ class ReplyLimitTests(IsolatedEnvironmentTests):
         self.assertEqual(sent_body(connections[1])["options"]["num_predict"], DEFAULT_MAX_TOKENS)
 
     def test_retries_keep_the_language_reminder_and_budget_for_it(self):
-        history = [
-            {"role": "user", "content": "x" * 2000},
-            {"role": "assistant", "content": "y" * 1000},
-        ]
+        history = history_leaving_room(5000)
         messages = chat_messages(history, "Olá", DEFAULT_MAX_TOKENS, model=DEFAULT_MODEL)
         self.assertEqual(messages[-2], LANGUAGE_REMINDER)
         for name, first_body in [("reasoning only", reasoning_only()), ("token limit", cap_no_text())]:
@@ -1774,7 +1777,7 @@ class TokenEstimateTests(IsolatedEnvironmentTests):
     def test_long_pastes_fit_and_history_is_still_trimmed(self):
         english = "The weather was lovely today, so we walked to the park and had lunch together. " * 160
         chinese = "我今天去了公园，天气很好，我们一起吃了午饭，然后聊了很多关于工作和生活的事情。" * 52
-        history = [{"role": "user", "content": "Tell me more. " * 600}, {"role": "assistant", "content": "Sure."},
+        history = [{"role": "user", "content": "Tell me more. " * (CONTEXT_LENGTH // 5)}, {"role": "assistant", "content": "Sure."},
                    {"role": "user", "content": "I play guitar."}, {"role": "assistant", "content": "Fun."}]
         for prompt, language in [(english[:12000], "en"), (chinese[:2000], "zh")]:
             with self.subTest(language=language):
@@ -1982,7 +1985,7 @@ class ReplyLanguageTests(IsolatedEnvironmentTests):
 
     def test_cjk_history_trims_whole_exchanges(self):
         history = []
-        for number in range(6):
+        for number in range(CONTEXT_LENGTH // 400):  # enough exchanges to overflow the context
             history += [
                 {"role": "user", "content": f"{number}" + "我喜欢读书。" * 40},
                 {"role": "assistant", "content": "读书很好。" * 40},
@@ -2651,7 +2654,7 @@ class PasteChatTests(IsolatedEnvironmentTests):
         self.assertEqual([item["content"] for item in conversation(sent[2])], ["Hi"])
 
     def test_a_paste_too_long_for_the_context_is_reported(self):
-        sent, _, errors = self.run_chat(["/paste", *["word " * 100] * 100, "/end", "Hi", "/exit"])
+        sent, _, errors = self.run_chat(["/paste", *["word " * 100] * (CONTEXT_LENGTH // 100), "/end", "Hi", "/exit"])
         self.assertIn("That message is too long for the chat context. Shorten it and try again.", errors)
         self.assertEqual([item["content"] for item in conversation(sent[0])], ["Hi"])
 
@@ -2868,7 +2871,7 @@ class UserNameTests(unittest.TestCase):
         self.assertEqual(chat_messages([], "hello", 512, model="m")[0]["content"], system_prompt("m"))
 
     def test_name_survives_history_trimming(self):
-        long_reply = "word " * 3000
+        long_reply = "word " * CONTEXT_LENGTH
         history = [
             {"role": "user", "content": "hi im kelvin"}, {"role": "assistant", "content": "Hello Kelvin!"},
             {"role": "user", "content": "write a long essay"}, {"role": "assistant", "content": long_reply},
