@@ -346,6 +346,29 @@ class ChunkTests(unittest.TestCase):
         self.assertTrue(later)
         self.assertEqual([(s.start, s.end) for s in later], [(c.start, c.end) for c in chunks[2:2 + len(later)]])
 
+    def test_a_saved_summary_past_the_end_of_a_stale_tab_is_ignored(self):
+        # Another tab saved a summary of exchanges this tab has not got; the audit found an IndexError here.
+        args = arguments()
+        history = over_trigger(args, extra=6 * CHUNK_TOKENS)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        offset = 2 * chunks[0].end
+        stale = history[offset:2 * chunks[2].start]  # ends before the third chunk
+        far = Summary(chunks[2].key, MODEL, chunks[2].start, chunks[2].end, "FAR AHEAD")
+        view = prepare(stale, offset, args=args, store_summaries=[far])
+        self.assertNotIn("FAR AHEAD", [summary.text for summary in view.summaries])
+
+    def test_a_saved_summary_inside_the_history_from_other_messages_is_ignored(self):
+        args = arguments()
+        history = over_trigger(args, extra=6 * CHUNK_TOKENS)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        offset = 2 * chunks[0].end
+        changed = [*history]
+        index = 2 * chunks[1].start
+        changed[index] = {**changed[index], "content": "a different message from this tab"}
+        other = Summary(chunks[1].key, MODEL, chunks[1].start, chunks[1].end, "OTHER TAB")
+        view = prepare(changed[offset:], offset, args=args, store_summaries=[other])
+        self.assertNotIn("OTHER TAB", [summary.text for summary in view.summaries])
+
     def test_a_saved_summary_whose_text_changed_is_not_used(self):
         args = arguments()
         history = over_trigger(args)
@@ -477,6 +500,29 @@ class SummarizerCallTests(unittest.TestCase):
 
 
 class CancelTests(unittest.TestCase):
+    def test_a_request_waiting_for_another_ones_summary_notices_stop(self):
+        cache = SummaryCache()
+        started, release = threading.Event(), threading.Event()
+
+        def holder():
+            with cache.computing("k"):
+                started.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=holder)
+        thread.start()
+        started.wait(5)
+        try:
+            with self.assertRaises(ReplyCancelled):
+                with cache.computing("k", cancelled=lambda: True):
+                    self.fail("the slot was taken while another request held it")
+        finally:
+            release.set()
+            thread.join(5)
+        with cache.computing("k"):  # the slot is free again
+            pass
+        self.assertEqual(cache._pending, {})
+
     def test_cancelled_before_the_first_call(self):
         args = arguments()
         with self.assertRaises(ReplyCancelled):
@@ -526,7 +572,9 @@ class CheckTests(unittest.TestCase):
     def test_sign_and_percent_must_match(self):
         self.assertEqual(self.missing("It was -3.", "It was 3."), ["-3"])
         self.assertEqual(self.missing("It was 40%.", "It was 40."), ["40%"])
-        self.assertEqual(self.missing("It was 3.", "It was -3."), [])  # a lost sign still names the number
+        self.assertEqual(self.missing("It was 3.", "It was -3."), ["3"])  # a lost sign changes the number
+        self.assertEqual(self.missing("It was 40.", "It was 40%."), ["40"])
+        self.assertEqual(self.missing("It was -3 and 40%.", "It was -3 and 40%."), [])
 
     def test_a_number_inside_a_longer_one_does_not_count(self):
         self.assertEqual(self.missing("It was 47.", "It was 147."), ["47"])
@@ -853,3 +901,40 @@ class OllamaSummarizerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrowserStoredSummaryTests(unittest.TestCase):
+    """The browser uses a saved summary only where the page's history agrees with the saved chat."""
+
+    def setUp(self):
+        import tempfile
+        from browser_chat import ChatHandler
+        self.directory = tempfile.mkdtemp()
+        self.handler = SimpleNamespace(saving_to=lambda: self.directory, args=SimpleNamespace(model=MODEL))
+        self.read = lambda chat_id, history, offset: ChatHandler.stored_summaries(self.handler, chat_id, history, offset)
+        self.history = conversation_of(12)
+        chat = chat_store.new_chat(model=MODEL, language="en", source="browser")
+        for i in range(0, len(self.history), 2):
+            chat_store.add_turn(chat, self.history[i]["content"], self.history[i + 1]["content"], language="en")
+        self.entries = [
+            Summary(summary_key(MODEL, self.history[0:4]), MODEL, 0, 2, "first").entry(),
+            Summary(summary_key(MODEL, self.history[4:12]), MODEL, 2, 6, "second").entry(),
+        ]
+        chat_store.add_summaries(chat, self.entries)
+        chat_store.save_chat(self.directory, chat, new=True)
+        self.chat_id = chat["id"]
+
+    def texts(self, history, offset):
+        return [summary.text for summary in self.read(self.chat_id, history, offset)]
+
+    def test_the_same_tab_gets_both(self):
+        self.assertEqual(self.texts(self.history, 0), ["first", "second"])
+        self.assertEqual(self.texts(self.history[2:], 2), ["first", "second"])  # one crosses the offset
+
+    def test_a_stale_tab_does_not_get_a_summary_past_its_end(self):
+        self.assertEqual(self.texts(self.history[:8], 0), ["first"])
+
+    def test_a_tab_whose_overlapping_messages_differ_does_not_get_it(self):
+        other = [dict(message) for message in self.history]
+        other[6]["content"] = "changed in this tab"
+        self.assertEqual(self.texts(other[2:], 2), ["first"])

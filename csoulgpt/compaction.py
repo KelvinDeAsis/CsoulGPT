@@ -150,11 +150,20 @@ class SummaryCache:
                 self._entries.popitem(last=False)
 
     @contextmanager
-    def computing(self, key):
+    def computing(self, key, cancelled=None):
+        """Hold the key's slot; a request waiting for another one's summary still notices Stop (ReplyCancelled)."""
         with self._guard:
             slot = self._pending.setdefault(key, [threading.Lock(), 0])
             slot[1] += 1
-        slot[0].acquire()
+        try:
+            while not slot[0].acquire(timeout=0.25):
+                _check_cancelled(cancelled)
+        except BaseException:
+            with self._guard:
+                slot[1] -= 1
+                if not slot[1]:
+                    del self._pending[key]
+            raise
         try:
             yield
         finally:
@@ -212,25 +221,24 @@ def _remove_thousands(text):
     return _THOUSANDS.sub(lambda match: match.group().replace(",", ""), text)
 
 
-def _number_present(token, source, plain_source):
-    for candidate in {token, _remove_thousands(token)}:
-        pattern = re.compile(r"(?<![\d.,:/])" + re.escape(candidate) + r"(?!\d|[.,:/]\d)")
-        if pattern.search(source) or pattern.search(plain_source):
-            return True
-    return False
+def _number_forms(text):
+    """Every whole number token in text, as written and without its thousands commas."""
+    tokens = {match.group() for match in _NUMBER.finditer(text)}
+    return tokens | {_remove_thousands(token) for token in tokens}
 
 
 def unsupported_items(summary, source):
     """Return the numbers, capitalized names and Chinese/Japanese/Korean words in summary that source lacks.
 
-    Numbers must appear as written (sign, percent sign and decimal comma included); a thousands comma may be
-    added or dropped only where exactly three digits follow it. Names match without regard to case.
-    A fact reworded wrongly without changing its numbers or names, or an invented lowercase name, is not caught.
+    Numbers must appear as whole tokens as written: a sign, a percent sign and a decimal comma must match
+    ("3" is not "-3", "40" is not "40%"); a thousands comma may be added or dropped only where exactly three
+    digits follow it. Names match without regard to case. A fact reworded wrongly without changing its numbers
+    or names, an invented lowercase name, or one that only starts a sentence, is not caught.
     """
-    plain_source = _remove_thousands(source)
+    source_numbers = _number_forms(source)
     missing = []
     for token in dict.fromkeys(match.group() for match in _NUMBER.finditer(summary)):
-        if not _number_present(token, source, plain_source):
+        if token not in source_numbers and _remove_thousands(token) not in source_numbers:
             missing.append(token)
     for word in dict.fromkeys(match.group() for match in _CAPITALIZED.finditer(summary)):
         if word.lower() in _NOT_NAMES_IN_SUMMARY:
@@ -540,8 +548,17 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     summarizer = summarizer or getattr(args, "summarizer", None) or ollama_summarizer
     model = args.model
     base = offset // 2
-    view = Compaction(base=base, covered_until=base, saved_keys=frozenset(summary.key for summary in store_summaries))
     costs = exchange_costs(history)
+    # A saved summary that runs past the end of this history, or lies inside it but was made from other
+    # messages, may come from another tab that has moved on, so it is left out. One that crosses the page's
+    # first exchange is the caller's to check (the browser compares the overlap with the saved messages).
+    store_summaries = [
+        summary for summary in store_summaries
+        if summary.end <= base + len(costs)
+        and (summary.start < base
+             or summary_key(model, history[(summary.start - base) * 2:(summary.end - base) * 2]) == summary.key)
+    ]
+    view = Compaction(base=base, covered_until=base, saved_keys=frozenset(summary.key for summary in store_summaries))
     by_key = {summary.key: summary for summary in store_summaries}
 
     # Chunks before the page's first exchange are unknown: only saved summaries can speak for them. Their ends
@@ -576,7 +593,7 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     facts = []  # the pinned sentences of each exchange's user message, found once and only when needed
 
     def effective_size():
-        local = max(0, (view.covered_until - base) * 2)
+        local = min(max(0, (view.covered_until - base) * 2), len(costs) * 2)
         verbatim = sum(costs[local // 2:])
         if not view.active:
             return verbatim
@@ -619,7 +636,7 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
                 if not announced and on_status is not None:
                     announced = True
                     on_status("compacting")
-                with cache.computing(chunk.key):
+                with cache.computing(chunk.key, cancelled):
                     known = cache.get(chunk.key)  # another request may have finished it meanwhile
                     if known is not None:
                         text = known[1]

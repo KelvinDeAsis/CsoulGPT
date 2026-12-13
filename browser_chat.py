@@ -212,8 +212,12 @@ class ChatHandler(BaseHTTPRequestHandler):
                 print(f"Could not save this chat: {error}", file=sys.stderr)
             return {"chat": turn.chat} if turn.chat else {}
 
-    def stored_summaries(self, chat_id):
-        """The summaries the saved browser chat holds that still match its messages; none when unavailable."""
+    def stored_summaries(self, chat_id, history, offset):
+        """The summaries the saved browser chat holds that match both its messages and this page's history.
+
+        Another tab may have moved the saved chat on, so a summary is used only when the messages it shares with
+        the page's history (from offset on) are the same in both; none when the chat is unavailable.
+        """
         directory = self.saving_to()
         if directory is None or not chat_id:
             return []
@@ -223,7 +227,19 @@ class ChatHandler(BaseHTTPRequestHandler):
             return []
         if saved["source"] != "browser":
             return []
-        return compaction.stored_summaries(saved, self.args.model, chat_store.valid_summaries)
+        messages = saved["messages"]
+
+        def same(start, end):  # absolute message indices
+            return [(m["role"], m["content"]) for m in messages[start:end]] == [
+                (m["role"], m["content"]) for m in history[start - offset:end - offset]
+            ]
+
+        return [
+            summary for summary in compaction.stored_summaries(saved, self.args.model, chat_store.valid_summaries)
+            if summary.end * 2 <= offset or (
+                summary.end * 2 <= offset + len(history) and same(max(summary.start * 2, offset), summary.end * 2)
+            )
+        ]
 
     def read_request(self, on_status=None):
         """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts, turn).
@@ -299,7 +315,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         memory = None
         if history and getattr(self.args, "compact", False):
             memory = compaction.prepare(
-                history, offset, args=self.args, store_summaries=self.stored_summaries(chat_id),
+                history, offset, args=self.args, store_summaries=self.stored_summaries(chat_id, history, offset),
                 cancelled=self.client_gone, on_status=on_status,
             )
             if memory is not None:
