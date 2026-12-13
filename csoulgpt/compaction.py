@@ -186,7 +186,7 @@ DEFAULT_CACHE = SummaryCache()
 
 # A sign counts only where it starts the number (not "5-10"); decimals (also ".5"), times and dates stay whole,
 # and a percent sign may follow a space. _plain_number() writes the Unicode minus and "40 %" the usual way.
-_NUMBER = re.compile(r"(?:(?<!\w)[-+−])?(?:(?<![\d.])\.)?\d+(?:[.,:/]\d+)*(?: ?%)?")
+_NUMBER = re.compile(r"(?:(?<!\w)[-+−])?(?:(?<![\d.])\.)?\d+(?:[.,:/]\d+)*(?:[ \u00a0\u202f]?%)?")
 _THOUSANDS = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?!\d|,\d)")
 _CAPITALIZED = re.compile(r"\b[A-Z][A-Za-z]+\b")
 _CJK_RUN = re.compile(
@@ -228,7 +228,7 @@ def _remove_thousands(text):
 
 
 def _plain_number(token):
-    return token.replace("−", "-").replace(" %", "%")
+    return re.sub(r"[ \u00a0\u202f]%", "%", token.replace("−", "-"))
 
 
 def _number_tokens(text):
@@ -579,21 +579,25 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     # also tell where the page's own walk must start so its chunks line up with the earlier ones.
     first = base
     if base:
-        # The saved summary that reaches furthest down into the page decides where the page's walk starts, but only
-        # one that starts at or before the page's first exchange: one starting later would leave the exchanges in
-        # between neither summarized nor sent. Without such a summary the walk starts at the first exchange.
-        lead = min((summary for summary in store_summaries if summary.end >= base), key=lambda summary: summary.end, default=None)
-        first = lead.end if lead is not None and lead.start <= base else base
+        # A saved summary that crosses the page's first exchange (the caller checked the overlap) covers the
+        # page's oldest exchanges; the page's own walk starts where it ends, so its chunks line up with the saved
+        # ones. Summaries wholly before the page come first, as long as they end before that one starts. A saved
+        # summary that starts inside the page is never used here: the exchanges before it would be lost.
+        crossing = [summary for summary in store_summaries if summary.start < base < summary.end]
+        lead = max(crossing, key=lambda summary: (summary.end, -summary.start), default=None)
+        first = lead.end if lead is not None else base
+        limit = lead.start if lead is not None else base
         earlier = sorted(
-            (summary for summary in store_summaries if summary.end <= first), key=lambda summary: (summary.start, summary.end),
+            (summary for summary in store_summaries if summary.end <= limit), key=lambda summary: (summary.start, summary.end),
         )
         reach = -1
         for summary in earlier:
             if summary.start >= reach:
                 view.summaries.append(summary)
                 reach = summary.end
-        if view.summaries:
-            view.covered_until = max(base, view.summaries[-1].end)
+        if lead is not None:
+            view.summaries.append(lead)
+        view.covered_until = first
 
     chunks = closed_chunks(history, base, first, model, costs)
     room = history_room(args)

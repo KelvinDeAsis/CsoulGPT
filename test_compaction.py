@@ -382,6 +382,33 @@ class ChunkTests(unittest.TestCase):
         else:
             self.assertEqual(view.covered_until, 1)
 
+    def overlap_view(self, offset, ranges, exchanges=30):
+        """prepare() for a page starting at message offset, with saved summaries over these exchange ranges."""
+        args = arguments()
+        history = conversation_of(exchanges)
+        saved = [
+            Summary(summary_key(MODEL, history[2 * start:2 * end]), MODEL, start, end, f"saved {start}-{end}")
+            for start, end in ranges
+        ]
+        return prepare(history[offset:], offset, args=args, store_summaries=saved)
+
+    def test_overlapping_saved_summaries_never_skip_exchanges(self):
+        # The second re-audit's case: page from exchange 3, saved [0,2), [1,5), [5,7).
+        view = self.overlap_view(6, [(0, 2), (1, 5), (5, 7)])
+        texts = [summary.text for summary in view.summaries]
+        self.assertIn("saved 1-5", texts)  # it covers the page's exchanges 3 and 4
+        self.assertNotIn("saved 0-2", texts)  # it overlaps the one that does
+        spans = [(summary.start, summary.end) for summary in view.summaries]
+        for (_, end), (start, _) in zip(spans, spans[1:]):
+            self.assertEqual(end, start)  # contiguous: nothing between them is lost
+
+    def test_the_crossing_summary_wins_whatever_the_saved_order(self):
+        for ranges in ([(2, 4), (0, 4)], [(0, 4), (2, 4)]):
+            with self.subTest(ranges=ranges):
+                view = self.overlap_view(2, ranges, exchanges=6)
+                self.assertEqual([summary.text for summary in view.summaries], ["saved 0-4"])
+                self.assertEqual(view.covered_until, 4)
+
     def test_a_saved_summary_of_the_newest_exchange_is_ignored(self):
         args = arguments()
         history = conversation_of(6)
@@ -610,6 +637,8 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(self.missing("It was 40%.", "It was 40 %."), [])
         self.assertEqual(self.missing("It was 5.", "It was .5 of it."), ["5"])
         self.assertEqual(self.missing("It was .5.", "It was .5 of it."), [])
+        self.assertEqual(self.missing("It was 40.", "It was 40 %."), ["40"])  # a no-break space
+        self.assertEqual(self.missing("It was 40%.", "It was 40 %."), [])
 
     def test_a_number_inside_a_longer_one_does_not_count(self):
         self.assertEqual(self.missing("It was 47.", "It was 147."), ["47"])
