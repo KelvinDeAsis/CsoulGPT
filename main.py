@@ -8,7 +8,7 @@ import chat_store
 from knowledge import find_pack, pack_status
 from local_chat import (
     APPROVED_LANGUAGES, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, RERANK_ENV, chat, check_ollama,
-    ollama_endpoint, rerank_model, rerank_setup, supports_thinking,
+    SummaryCache, ollama_endpoint, rerank_model, rerank_setup, supports_thinking,
 )
 from terminal_input import MAX_STDIN_BYTES, read_stdin
 
@@ -97,6 +97,10 @@ def main():
             help=f"Maximum reply tokens (default: {DEFAULT_MAX_TOKENS}). "
             "The default can grow once for a reply that hits the limit before any text.",
         )
+        command.add_argument(
+            "--no-compact", action="store_true",
+            help="Do not summarize older messages of a long chat; the oldest are dropped when they no longer fit.",
+        )
         command.add_argument("--check", action="store_true", help="Check whether Ollama and the model are ready.")
         command.add_argument(
             "--think", choices=("auto", "on", "off"), default="auto",
@@ -129,6 +133,8 @@ def main():
     if args.lookup and args.prompt is None and not args.stdin:
         parser.error("--lookup needs --prompt or --stdin")
     args.pack = find_pack(args.pack)
+    args.compact = not args.no_compact
+    args.compaction_cache = SummaryCache()  # summaries shared by every turn and every request
     args.auto_max_tokens = args.max_tokens is None
     if args.auto_max_tokens:
         args.max_tokens = DEFAULT_MAX_TOKENS
