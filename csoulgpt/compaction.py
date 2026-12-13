@@ -158,6 +158,11 @@ class SummaryCache:
         try:
             while not slot[0].acquire(timeout=0.25):
                 _check_cancelled(cancelled)
+            try:
+                _check_cancelled(cancelled)  # Stop may have come just before the slot was free
+            except BaseException:
+                slot[0].release()
+                raise
         except BaseException:
             with self._guard:
                 slot[1] -= 1
@@ -179,8 +184,9 @@ DEFAULT_CACHE = SummaryCache()
 
 # --- the check --------------------------------------------------------------------------------------------------
 
-# A sign counts only where it starts the number (not "5-10"); decimals, times and dates stay whole.
-_NUMBER = re.compile(r"(?:(?<!\w)[-+])?\d+(?:[.,:/]\d+)*%?")
+# A sign counts only where it starts the number (not "5-10"); decimals (also ".5"), times and dates stay whole,
+# and a percent sign may follow a space. _plain_number() writes the Unicode minus and "40 %" the usual way.
+_NUMBER = re.compile(r"(?:(?<!\w)[-+−])?(?:(?<![\d.])\.)?\d+(?:[.,:/]\d+)*(?: ?%)?")
 _THOUSANDS = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?!\d|,\d)")
 _CAPITALIZED = re.compile(r"\b[A-Z][A-Za-z]+\b")
 _CJK_RUN = re.compile(
@@ -221,9 +227,17 @@ def _remove_thousands(text):
     return _THOUSANDS.sub(lambda match: match.group().replace(",", ""), text)
 
 
+def _plain_number(token):
+    return token.replace("−", "-").replace(" %", "%")
+
+
+def _number_tokens(text):
+    return [_plain_number(match.group()) for match in _NUMBER.finditer(text)]
+
+
 def _number_forms(text):
     """Every whole number token in text, as written and without its thousands commas."""
-    tokens = {match.group() for match in _NUMBER.finditer(text)}
+    tokens = set(_number_tokens(text))
     return tokens | {_remove_thousands(token) for token in tokens}
 
 
@@ -237,7 +251,7 @@ def unsupported_items(summary, source):
     """
     source_numbers = _number_forms(source)
     missing = []
-    for token in dict.fromkeys(match.group() for match in _NUMBER.finditer(summary)):
+    for token in dict.fromkeys(_number_tokens(summary)):
         if token not in source_numbers and _remove_thousands(token) not in source_numbers:
             missing.append(token)
     for word in dict.fromkeys(match.group() for match in _CAPITALIZED.finditer(summary)):
@@ -554,7 +568,7 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     # first exchange is the caller's to check (the browser compares the overlap with the saved messages).
     store_summaries = [
         summary for summary in store_summaries
-        if summary.end <= base + len(costs)
+        if summary.end <= base + len(costs) - PROTECTED_EXCHANGES  # never the newest exchange
         and (summary.start < base
              or summary_key(model, history[(summary.start - base) * 2:(summary.end - base) * 2]) == summary.key)
     ]
@@ -565,8 +579,11 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     # also tell where the page's own walk must start so its chunks line up with the earlier ones.
     first = base
     if base:
-        ends = [summary.end for summary in store_summaries if summary.end >= base]
-        first = min(ends, default=base)
+        # The saved summary that reaches furthest down into the page decides where the page's walk starts, but only
+        # one that starts at or before the page's first exchange: one starting later would leave the exchanges in
+        # between neither summarized nor sent. Without such a summary the walk starts at the first exchange.
+        lead = min((summary for summary in store_summaries if summary.end >= base), key=lambda summary: summary.end, default=None)
+        first = lead.end if lead is not None and lead.start <= base else base
         earlier = sorted(
             (summary for summary in store_summaries if summary.end <= first), key=lambda summary: (summary.start, summary.end),
         )

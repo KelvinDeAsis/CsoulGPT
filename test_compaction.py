@@ -369,6 +369,26 @@ class ChunkTests(unittest.TestCase):
         view = prepare(changed[offset:], offset, args=args, store_summaries=[other])
         self.assertNotIn("OTHER TAB", [summary.text for summary in view.summaries])
 
+    def test_a_saved_summary_starting_after_the_first_exchange_does_not_hide_it(self):
+        # The re-audit's case: the page starts at exchange 1 and the only saved summary covers exchanges 2-3.
+        args = arguments()
+        history = conversation_of(30)
+        later = Summary(summary_key(MODEL, history[4:8]), MODEL, 2, 4, "LATER")
+        view = prepare(history[2:], 2, args=args, store_summaries=[later])
+        self.assertEqual(view.base, 1)
+        self.assertNotIn("LATER", [summary.text for summary in view.summaries])
+        if view.summaries:  # the page's own chunks start at its first exchange, so exchange 1 is summarized
+            self.assertEqual(view.summaries[0].start, 1)
+        else:
+            self.assertEqual(view.covered_until, 1)
+
+    def test_a_saved_summary_of_the_newest_exchange_is_ignored(self):
+        args = arguments()
+        history = conversation_of(6)
+        newest = Summary(summary_key(MODEL, history[8:12]), MODEL, 4, 6, "NEWEST")
+        view = prepare(history[2:], 2, args=args, store_summaries=[newest])
+        self.assertNotIn("NEWEST", [summary.text for summary in view.summaries])
+
     def test_a_saved_summary_whose_text_changed_is_not_used(self):
         args = arguments()
         history = over_trigger(args)
@@ -523,6 +543,15 @@ class CancelTests(unittest.TestCase):
             pass
         self.assertEqual(cache._pending, {})
 
+    def test_stop_before_a_free_slot_is_taken_still_counts(self):
+        cache = SummaryCache()
+        with self.assertRaises(ReplyCancelled):
+            with cache.computing("k", cancelled=lambda: True):
+                self.fail("the summary went ahead after Stop")
+        self.assertEqual(cache._pending, {})
+        with cache.computing("k"):
+            pass
+
     def test_cancelled_before_the_first_call(self):
         args = arguments()
         with self.assertRaises(ReplyCancelled):
@@ -575,6 +604,12 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(self.missing("It was 3.", "It was -3."), ["3"])  # a lost sign changes the number
         self.assertEqual(self.missing("It was 40.", "It was 40%."), ["40"])
         self.assertEqual(self.missing("It was -3 and 40%.", "It was -3 and 40%."), [])
+        self.assertEqual(self.missing("It was 3.", "It was −3."), ["3"])  # a Unicode minus is a sign too
+        self.assertEqual(self.missing("It was -3.", "It was −3."), [])
+        self.assertEqual(self.missing("It was 40.", "It was 40 %."), ["40"])
+        self.assertEqual(self.missing("It was 40%.", "It was 40 %."), [])
+        self.assertEqual(self.missing("It was 5.", "It was .5 of it."), ["5"])
+        self.assertEqual(self.missing("It was .5.", "It was .5 of it."), [])
 
     def test_a_number_inside_a_longer_one_does_not_count(self):
         self.assertEqual(self.missing("It was 47.", "It was 147."), ["47"])
