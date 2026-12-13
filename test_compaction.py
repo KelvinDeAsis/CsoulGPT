@@ -408,6 +408,42 @@ class ChunkTests(unittest.TestCase):
         self.assertEqual(view.summaries[0].text, "saved 0-4")
         self.assertNotIn("saved 2-6", [summary.text for summary in view.summaries])
 
+    def test_the_fourth_re_audit_cases_keep_the_most_before_the_page(self):
+        # Page from exchange 4: [0,4) alone keeps exchanges 0-3; the crossing [3,7) would keep only 3.
+        view = self.overlap_view(8, [(0, 4), (3, 7)])
+        self.assertEqual([summary.text for summary in view.summaries][:1], ["saved 0-4"])
+        # Page from exchange 7 with [6,10) crossing it: [1,3) and [3,6) keep more than [0,2) and [2,4).
+        view = self.overlap_view(14, [(0, 2), (2, 4), (1, 3), (3, 6), (6, 10)], exchanges=20)
+        kept = [(summary.start, summary.end) for summary in view.summaries if summary.start < 7]
+        self.assertEqual(sum(min(end, 7) - start for start, end in kept), 6)  # [0,2)+[2,4) would keep 5
+        self.assertEqual(kept[-1], (6, 10))
+
+    def test_the_choice_matches_brute_force(self):
+        from itertools import combinations
+        rng = random.Random(11)
+        for _ in range(300):
+            base = rng.randint(1, 6)
+            ranges = set()
+            for _ in range(rng.randint(1, 6)):
+                start = rng.randint(0, base + 2)
+                ranges.add((start, rng.randint(start + 1, base + 4)))
+            ranges = sorted(ranges)
+            # Brute force: the most exchanges before the page any valid choice keeps.
+            best = 0
+            for size in range(len(ranges) + 1):
+                for chosen in combinations(ranges, size):
+                    spans = sorted(chosen, key=lambda r: r[1])
+                    if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+                        continue  # overlapping
+                    if any(start >= base for start, _ in spans):
+                        continue  # starts inside the page
+                    if sum(end > base for _, end in spans) > 1 or any(end > base for _, end in spans[:-1]):
+                        continue  # at most one, the last, may cross the page's first exchange
+                    best = max(best, sum(min(end, base) - start for start, end in spans))
+            view = self.overlap_view(2 * base, ranges, exchanges=base + 8)
+            pre = [(s.start, s.end) for s in view.summaries if s.start < base]
+            self.assertEqual(sum(min(end, base) - start for start, end in pre), best, (base, ranges, pre))
+
     def test_random_saved_summaries_never_leave_a_gap(self):
         rng = random.Random(7)
         for _ in range(400):

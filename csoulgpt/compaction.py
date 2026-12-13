@@ -13,6 +13,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPException
+import bisect
 import hashlib
 import json
 import re
@@ -545,6 +546,22 @@ def _make_summary(chunk, args, summarizer, cancelled, stats):
     return None
 
 
+def _best_cover(summaries, limit):
+    """The non-overlapping summaries ending by limit that cover the most exchanges, oldest first.
+
+    Weighted interval scheduling: for each summary in order of its end, either skip it or take it after the
+    best choice that ends by its start.
+    """
+    items = sorted((summary for summary in summaries if summary.end <= limit), key=lambda summary: (summary.end, summary.start))
+    ends = [item.end for item in items]
+    best = [(0, ())]  # best[i]: (exchanges covered, chosen summaries) using the first i items
+    for item in items:
+        before = bisect.bisect_right(ends, item.start, 0, len(best) - 1)  # items that end by this one's start
+        take = (best[before][0] + item.end - item.start, best[before][1] + (item,))
+        best.append(max(best[-1], take, key=lambda option: option[0]))
+    return list(best[-1][1])
+
+
 def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_status=None, summarizer=None):
     """Return the Compaction for this history, calling the model to summarize old chunks when it is needed.
 
@@ -579,31 +596,25 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     # also tell where the page's own walk must start so its chunks line up with the earlier ones.
     first = base
     if base:
-        # A saved summary that crosses the page's first exchange (the caller checked the overlap) covers the
-        # page's oldest exchanges; the page's own walk starts where it ends, so its chunks line up with the saved
-        # ones. Summaries wholly before the page come first, as long as they end before that one starts. A saved
-        # summary that starts inside the page is never used here: the exchanges before it would be lost.
-        def chain_before(limit):
-            """The oldest-first run of non-overlapping saved summaries that end by limit."""
-            chain, reach = [], -1
-            for summary in sorted(
-                (summary for summary in store_summaries if summary.end <= limit), key=lambda summary: (summary.start, summary.end),
-            ):
-                if summary.start >= reach:
-                    chain.append(summary)
-                    reach = summary.end
-            return chain
-
-        def kept_before_page(lead):
-            """How many exchanges before the page this choice keeps summarized; the earlier end wins a tie."""
-            chain = chain_before(lead.start if lead is not None else base)
-            kept = sum(summary.end - summary.start for summary in chain)
-            return (kept + (base - lead.start if lead is not None else 0), -(lead.end if lead is not None else base))
-
-        crossing = [summary for summary in store_summaries if summary.start < base < summary.end]
-        lead = max(crossing, key=kept_before_page, default=None)
+        # The page does not hold the exchanges before it, so saved summaries are its only record of them. The
+        # choice keeps the most of those exchanges summarized: non-overlapping summaries wholly before the page,
+        # optionally followed by one that crosses the page's first exchange (the caller checked its overlap). The
+        # page's own walk starts where the chosen summaries end, so its chunks line up with the saved ones. A
+        # saved summary that starts inside the page is never used here: the exchanges before it would be lost.
+        options = [(None, _best_cover(store_summaries, base))] + [
+            (summary, _best_cover(store_summaries, summary.start))
+            for summary in store_summaries if summary.start < base < summary.end
+        ]
+        lead, chain = None, []
+        best = None
+        for candidate, cover in options:
+            kept = sum(item.end - item.start for item in cover) + (base - candidate.start if candidate else 0)
+            # More exchanges kept wins; on a tie, a crossing summary (its end lines the walk up with saved chunks).
+            rank = (kept, candidate is not None, -(candidate.end if candidate else base))
+            if best is None or rank > best:
+                best, lead, chain = rank, candidate, cover
         first = lead.end if lead is not None else base
-        view.summaries.extend(chain_before(lead.start if lead is not None else base))
+        view.summaries.extend(chain)
         if lead is not None:
             view.summaries.append(lead)
         view.covered_until = first
