@@ -26,12 +26,12 @@ Measured on Windows 11 with an RTX 4060 Ti (8 GB), Ollama 0.40.19, and `lfm2.5:8
 
 ### CsoulGPT vs. plain LFM
 
-The same inputs went to the bare model in Ollama (no system prompt, no retries, no lookup, Ollama's default settings with thinking on) and to CsoulGPT, back to back in one batch on December 13, 2026. Replies the automatic checks could not settle, and every name-recall reply, were graded blind with the arm hidden. Cells show the count, the rate, and its 95% interval.
+The same inputs went to the bare model in Ollama (no system prompt, no retries, no lookup, Ollama's default settings with thinking on) and to CsoulGPT, back to back in one batch on December 13, 2026. Replies the automatic checks could not settle, and every name-recall reply, were graded blind with the arm hidden. Cells show the count, the rate, and its 95% interval. Each fact question was asked twice, so the fact differences use a bootstrap that resamples whole questions. The review hid which arm wrote each reply, but not its style: plain LFM's replies are much longer.
 
 | Area | Plain LFM | CsoulGPT | Difference (95% CI) |
 | --- | --- | --- | --- |
-| Facts, 77 test questions (154 replies) | 109 (71%, 63–77%) | **140** (91%, 85–95%) | +20 points (+11 to +29) |
-| Facts, 52 fresh questions (104 replies) | 57 (55%, 45–64%) | **98** (94%, 88–97%) | +39 points (+28 to +49) |
+| Facts, 77 test questions (154 replies) | 109 (71%, 63–77%) | **140** (91%, 85–95%) | +20 points (+11 to +30) |
+| Facts, 52 fresh questions (104 replies) | 57 (55%, 45–64%) | **98** (94%, 88–97%) | +39 points (+26 to +53) |
 | Recent and obscure facts (100 replies) | 11 (11%) | **85** (85%) | |
 | Facts the model already knows (158 replies) | 155 (98%) | 153 (97%) | about the same |
 | Chinese small talk answered in Chinese (50) | 25 (50%, 37–63%) | **50** (100%, 93–100%) | +50 points (+35 to +63) |

@@ -161,7 +161,7 @@ python -B .\compare_plain.py --grade-file run.jsonl --grades grades.jsonl --mark
 - `--blind-out` writes a shuffled file of the replies that need a human look, without the arm, model, timing, or automatic grade: knowledge replies not graded correct or that read like an abstention, language replies the detector could not settle or failed, and every name reply.
 - `--grades` reads one `{"key": ..., "grade": ...}` line per reviewed reply. Knowledge grades are `correct`, `contradictory`, `wrong`, `abstain`, or `failed`; the others are `pass` or `fail`.
 - The difference uses Newcombe's hybrid score interval. For facts, a paired bootstrap over questions is printed too, since repeats of a question are not independent.
-- The command exits with 1 when any request failed with an error, such as a reply cut off at the reply limit.
+- The command exits with 1 when any request failed with an error, such as a CsoulGPT reply cut off at the reply limit after some text. A reply with no visible text counts toward “no visible answer” instead and does not change the exit code.
 
 ## All 24 cases
 

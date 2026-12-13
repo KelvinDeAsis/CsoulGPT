@@ -512,6 +512,8 @@ The batch ran on commit `297784b` (based on `814c920`) with `simplewiki-20261201
 
 **Blind grading.** 330 replies were graded with the arm, model, timing, and automatic grade hidden: every name reply, the language replies the detector could not settle or failed, and the knowledge replies not graded correct or that read like an abstention. The language and name grades were made by a separate grader and 15 were spot-checked against the replies, all agreeing. The 132 knowledge grades were made by the lead from the same blind file, after the separate grader hit a usage limit. “The Labor Party won” for the 2026 South Australian election was counted correct, as with the Green Party reply on December 11. Replies listing Spanish or French beside Catalan as Andorra's official languages were counted contradictory.
 
+Two limits of the grading. First, the review hid the arm's label but not its style: 101 of the 111 reviewed plain-LFM fact replies ran over 200 characters, against none of the 21 CsoulGPT ones, and one CsoulGPT reply mentioned “the excerpts”. Most grades compare a reply with the fixed answer list, which leaves little room for bias. Second, the 384 fact replies the automatic grade marked correct without an abstention phrase were not all reviewed. A sample of 30 of them was read, and all 30 were right. The one doubtful reply the audit found, a long plain-LFM answer that muddled Angel Falls with its other name, was counted for plain LFM.
+
 | Area | Plain LFM | CsoulGPT | Difference (95% CI) |
 | --- | --- | --- | --- |
 | Facts, test (154 replies) | 109 (71%, 63–77%) | **140** (91%, 85–95%) | +20 points (+11 to +29) |
