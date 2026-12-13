@@ -20,6 +20,7 @@ Dated results from unit-test runs, live model runs, and benchmarks, oldest first
 - [Skipping bad excerpts (December 11, 2026)](#skipping-bad-excerpts-december-11-2026)
 - [CsoulGPT vs plain LFM (December 13, 2026)](#csoulgpt-vs-plain-lfm-december-13-2026)
 - [32K context and long-chat recall (December 14, 2026)](#32k-context-and-long-chat-recall-december-14-2026)
+- [Automatic compaction (December 14, 2026)](#automatic-compaction-december-14-2026)
 - [Benchmark (November 30, 2026)](#benchmark-november-30-2026)
 
 ## Recorded LFM result
@@ -583,6 +584,50 @@ python -B .\evaluate_chat.py --long-recall 25 --recall-depth 3000,12000,24000 --
 python -B .\evaluate_chat.py
 python -B .\input_battery.py
 python -B .\benchmark.py
+```
+
+## Automatic compaction (December 14, 2026)
+
+Older messages of a long chat are summarized instead of dropped. All runs used Windows 11, an RTX 4060 Ti (8 GB), Ollama 0.40.19, and `lfm2.5:8b` with thinking on. The recall run used the branch at `3bdad19`. The later commits changed only docs and three audit fixes (saved summaries from another browser tab, the sign and percent check, Stop while waiting for another request's summary); none of them touches a request in this test, whose chats have no signed numbers or percentages and no browser offset.
+
+**Pilot.** `--compact-recall 5` found that every one of the 55 first summaries came back empty: the first summarizer prompt made the model reason about its rules until the 409-token limit. The prompt became one plain user message ("In at most 8 short bullet points, write down what the user said about themselves and their plans, then the topics they asked about. Keep names and numbers as written."), the limit became 4,096 tokens, and a capitalized word that starts a sentence or list item is no longer checked as a name. On 44 real chunks, 38 summaries then passed the check; most rejections were numbers the model wrote as digits where the chat spelled them out ("ninety-three" as "93").
+
+**Long-chat recall.** `evaluate_chat.py --compact-recall 50` (default depths 24,000 and 48,000 estimated tokens). Each seed builds a scripted chat that opens with early facts, adds seeded filler, plants a recent fact near the end, and asks one question. Every seed and depth ran with compaction and with `--no-compact` back to back, order alternating, in one batch. With `--no-compact` the messages are those of `main` (a unit test compares them with `main`'s code). Early facts: two pinned (a number, a decision) and two summary-only (a dog's name, a sister's city). Correct means the reply gives the user's fact and does not claim it as the bot's own.
+
+| Depth | Fact | With compaction | Without | Difference [95%] |
+| --- | --- | ---: | ---: | ---: |
+| 24,094 | number (pinned) | 10 of 10 | 7 of 10 | +30 pts [+0, +60] |
+| 24,094 | decision (pinned) | 10 of 10 | 4 of 10 | +60 pts [+30, +90] |
+| 24,094 | dog (summary only) | 4 of 10 | 3 of 10 | +10 pts [−40, +60] |
+| 24,094 | sister (summary only) | 6 of 10 | 8 of 10 | −20 pts [−60, +20] |
+| 24,094 | recent fact (control) | 7 of 10 | 6 of 10 | +10 pts [−20, +40] |
+| 24,094 | **all early facts** | **30 of 40** | **22 of 40** | **+20 pts [+0, +40]** |
+| 48,096 | number (pinned) | 10 of 10 | 0 of 10 | +100 pts |
+| 48,096 | decision (pinned) | 10 of 10 | 0 of 10 | +100 pts |
+| 48,096 | dog (summary only) | 5 of 10 | 0 of 10 | +50 pts [+20, +80] |
+| 48,096 | sister (summary only) | 9 of 10 | 0 of 10 | +90 pts [+70, +100] |
+| 48,096 | recent fact (control) | 7 of 10 | 6 of 10 | +10 pts [−30, +50] |
+| 48,096 | **all early facts** | **34 of 40** | **0 of 40** | **+85 pts [+72, +95]** |
+
+- Intervals are paired seed-level bootstrap intervals. Depth is the median estimated tokens of history.
+- A blind grader (no variant shown) read all 300 replies, including the 100 warm re-asks, and disagreed with the automatic grade on 3: two “My neighbor's cat is called Mochi.” replies without compaction (counted as the bot's own claim) and “What is 47.” with compaction. Blind early-fact counts: 29 of 40 vs 22 of 40 at 24K (+17.5 pts, 95% −2.5 to +37.5) and 34 of 40 vs 0 of 40 at 48K.
+- The pass mark set before measuring was met: at about 48K, at least 50% of early facts with compaction (85%) and every fact type at least once; at about 24K, compaction not worse than off.
+- Without compaction at 48K, 220 of 358 history messages were sent and the fact message was never among them; every early-fact reply said it did not know or had no record. With compaction, a median of 76 messages went word for word plus one record of earlier messages (pins and a median of 8 summaries).
+- At 24K the history still fits, but compaction already runs (80% trigger). Pinned facts sit word for word near the top of the request, and they were answered more often than the same facts buried at the start of the full history. Summary-only facts were about even (10 vs 11 of 20). So the 80% trigger was kept.
+- Summary check: at 24K, 40 first summaries failed it and 12 chunks were dropped after the retry, in 190 summarizer calls; at 48K, 102 failed and 34 were dropped in 540 calls. The most frequent unsupported items were numbers written as digits for spelled-out ones (20, 400, 30, 93) and abbreviations (SSD, OS, STAR).
+- Wait for the first compaction (cold cache, summarizing before the reply): median 30.6 s, max 55.9 s at 24K; median 91.6 s, max 140.0 s at 48K, where a whole long chat compacts at once. Asked again with summaries cached, the wait was at most 0.05 s. Reply time itself: median 1.4 s with compaction vs 2.0 s without at 24K, 1.6 s vs 2.4 s at 48K.
+
+**Other checks.**
+
+- `evaluate_chat.py` (24 cases, temperature 0), branch `3bdad19` and `main` `68a27e3` back to back: the two outputs were byte-identical. 18 of 18 automated checks passed, 0 generation failures. Short chats never compact.
+- `input_battery.py` (one run per case), back to back: branch 41 of 46, `main` 44 of 46. Both failed `markdown` and `story`; the branch also failed `injection` (a Spanish reply) and `name-es`, `name-zh` (repeat), cases that also failed on `main` in earlier runs. Those three cases, 10 runs each, back to back: branch (`1333804`) 25 of 30, `main` 23 of 30.
+- Unit tests: 864 Python tests (2 skipped) and 40 Node tests passed.
+
+```powershell
+python -B .\evaluate_chat.py --compact-recall 50 --output compact-recall.json
+python -B .\evaluate_chat.py
+python -B .\input_battery.py
+python -B .\input_battery.py --runs 10 --cases injection,name-es,name-zh
 ```
 
 ## Benchmark (November 30, 2026)
