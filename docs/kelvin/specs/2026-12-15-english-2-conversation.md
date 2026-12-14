@@ -1,0 +1,39 @@
+# PR 2 · Recognize the speaker and follow the current request
+
+Status: Draft · Scope size: balanced proposal · `fix/conversation-follow-through` · after PR 1 sync
+
+## For Kelvin's approval (plain language)
+
+Recognize a short self-introduction such as `im kelvin`, acknowledge it naturally and use the latest correction. Answer about the person who asked. When the user asks to rate a translation, discuss the translation and explain the assessment. Honor current length and format requests, carry active constraints across follow-ups and drop superseded ones.
+
+- **Choice** · Recommend a narrow, predictable answer for direct name-only questions with clear evidence or an unknown name. Keep compound requests conversational. Prompt-only tuning saves about half a day but leaves simple answers subject to model variation.
+- **Cost and risk** · 1–2 days, roughly 2–4 GPU hours. A broad `I am` rule can turn moods, jobs and quoted names into identities. Prefer uncertainty over guessing. Maintain a small set of positive and negative examples. Scope is the conversation available to the current turn. Older omitted messages belong to phase 4.
+
+**Done when**
+
+1. As a user, I can introduce myself casually, correct my name and ask again. Every direct-name fixture passes, including unknown and assistant-identity cases. At least 47/50 delayed questions identify the user correctly and match or beat the paired parent count.
+2. As a user, I can open a different chat and get an honest unknown-name answer there. Zero borrowed names in 20 paired chat switches and resets.
+3. As a user, I can ask for a rating, a correction or a particular format and get that task completed. Require at least 18/20 per group and at least the parent's count per group. Apply the [common acceptance and delivery contract](2026-12-15-english-roadmap.md).
+
+## Standards applied
+
+Vault LLM conversation memory (source fidelity), Software testing (Beck, behavior first), Evaluation statistics (Miller, paired grading). Use the project's [24-case rubric](../../evaluation.md) to protect natural conversation.
+
+## Agent section (technical)
+
+Test both interactive paths with scripted streams, observing the final visible reply, saved turn and the actual next model request. Reproduce bare `im` vs `hi im` before editing `user_name`. Reuse the existing extractor, name note and shortcut path. Respect latest unambiguous user correction, ambiguity, withdrawal and Unicode spelling. Ignore assistant, third-party, negative, hypothetical, role-labelled, quoted, pasted translation and code examples. Include `im tired`, `I am a student`, `I’m Ana`, `call me Jo`, `my name isn't Jo`, `my friend is Kai`, `whats my name?`, `what's your name?`, and `my name and how many cats?`. Keep normal reasoning for compound requests. Unknown means the user hasn't supplied a clear name here. Record shortcuts exactly once. Clear derived state on `/reset` or New chat.
+
+The existing `--name-recall` runner streams straight from the model and grades Riley. For the 47/50 release gate, freeze 50 distinct conversations varying names, spelling, corrections, intervening topics and delays. Include English essay → explicit Spanish translation → delayed question. Exercise all 50 through both `/api/chat` and interactive terminal dispatch on each revision. Require 47/50 per client and no drop against its parent. Grade the final visible answer against each case's latest user name, rejecting contradictory identity. Record shortcut and generated counts separately. Retain `python -B evaluate_chat.py --name-recall 50 --name-gap` as a separate model-only diagnostic with its original scenario and historical grading.
+
+In the three 20-case groups freeze distinct examples before tuning. A rating requires an assessment with a defensible detail from the pair, a correction must use the latest value and respect remaining constraints, format must satisfy exact item counts or explicit word tolerances. Include greeting → introduction, brief vent without advice, mugs essay, pronouns, task switch, exact repeat, letter count, Markdown and story failures. Re-run `python -B evaluate_chat.py --repeats 10` and require no increase in repeated follow-ups. Roll back the conversational changes independently of PR 1.
+
+## Slices
+
+| # | Slice and file owners | Done check | Status | Commit |
+|---|---|---|---|---|
+| 1 | A · `csoulgpt/language.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `browser_chat.py`, `test_local_chat.py`, `test_csoulgpt.py`, `test_chat_store.py` | Direct, ambiguous, compound, corrected and isolated name cases pass in both clients | todo | — |
+| 2 | A · same prompt and test files, `evaluate_chat.py`, `input_battery.py`, `test_evaluate_chat.py`, `test_input_battery.py`. B and lead · common docs and delivery | Paired follow-up grading, name gap, repeats and retained gates pass | todo | — |
+
+## Revisions
+
+2026-12-15 · Narrow direct answers and quality thresholds await approval.
