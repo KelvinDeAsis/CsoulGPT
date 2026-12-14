@@ -653,7 +653,9 @@ CsoulGPT dropped its reply-language features: `/language`, `chat --language`, th
 - The foreign-history replies labelled Portuguese quote the earlier greeting inside an English sentence, such as “I just said “Olá! Tudo bem, e você?””, on every version.
 - Cause of the `6e2a11e` regression: removing `language_request` moved the English reminder from after a request for another language to before it. Commit `4db85fb` keeps the detector only to place the reminder; the request itself is never followed. The requests built for the 7 drift scenarios, 3 more request prompts and the 24 cases are byte-identical to `main`, so the remaining differences between `main` and `4db85fb` are sampling noise at temperature 0.7.
 
-**Other checks.** Of 837 Python unit tests, 835 passed and 2 were skipped; all 40 Node tests passed. Old saved chats with Spanish or Chinese settings (`fixtures/`) open, display unchanged, are never rewritten, and replay their user turns in English.
+**Translation requests.** Translation is not a feature any more, and nothing adds a reminder to a translation request. An eighth drift scenario, added after review, asks “Translate this into Spanish: I love cats and rainy afternoons.” In 10 runs on the final branch, the model translated every time. It gave the Spanish sentence alone in 4 replies and an English sentence quoting it in 6, such as “The Spanish translation is: “Me encantan los gatos y las tardes lluviosas.”” The docs say the model may still translate. In the same run, foreign history again had 2 labelled replies, and the Spanish explicit request got 1 Spanish reply in 10. The requests are unchanged from `4db85fb`, and the December drift table above records 1 to 5 of 20 for that request on earlier versions, so this is within the model's usual variation.
+
+**Other checks.** Of 838 Python unit tests, 836 passed and 2 were skipped; all 40 Node tests passed. Old saved chats with Spanish or Chinese settings (`fixtures/`) open, display unchanged, are never rewritten, and replay their user turns in English.
 
 ```powershell
 python -B .\evaluate_chat.py

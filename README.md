@@ -16,10 +16,10 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Retrieval-augmented generation built from scratch.** Keyword search with SQLite FTS5 (BM25), re-ranking with a 46 MB local embedding model, a 250-word excerpt budget, a rule against instructions hidden in excerpts, a retry without excerpts when they do not answer, and a source credit on every lookup reply. There is no framework, vector database, or cloud API.
 - **Measured, not guessed.** Fixed development, test, and never-tuned question sets, decision rules written before the results, blind grading, back-to-back comparisons, and confidence intervals. Every result, including the misses, is in [docs/measurements.md](docs/measurements.md).
 - **Long chats keep their start.** Past about 30,000 tokens of history, CsoulGPT replaces the oldest messages, only in what it sends to the model, with your key sentences word for word and a checked summary. Your saved chat is never changed. `--no-compact` turns it off.
-- **Always English.** CsoulGPT replies in English. You can write in any language, and a request to reply in another language or to translate gets an English reply. Name recall works across long chats.
+- **English replies.** CsoulGPT replies in English. You can write in any language, and a request to reply in another language gets an English reply. Translation is not a feature, though the model may still translate when asked. Name recall works across long chats.
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 32,768-token context. In a chat longer than that, older messages are summarized automatically, with your own numbers and decisions kept word for word. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 837 Python unit tests and 40 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** 838 Python unit tests and 40 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 

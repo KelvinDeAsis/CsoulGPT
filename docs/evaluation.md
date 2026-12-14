@@ -4,7 +4,7 @@ How to run the unit tests and every live evaluation. The dated results are in [m
 
 ## Run the unit tests
 
-From the repository root, run the 837 Python unit tests and 40 Node tests. On December 15, 2026, 835 Python tests passed and 2 were skipped; all 40 Node tests passed.
+From the repository root, run the 838 Python unit tests and 40 Node tests. On December 15, 2026, 836 Python tests passed and 2 were skipped; all 40 Node tests passed.
 
 ```powershell
 python -B -m unittest discover -v
@@ -67,7 +67,7 @@ python -B .\evaluate_chat.py --drift 20
 
 CsoulGPT replies in English only, so the 24 cases run in English with no language option. A generation failure exits with code 1.
 
-`--drift N` runs seven scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. Every reply must be in English, and the automatic detector checks each one. The scenarios are an English prompt, a Spanish question, “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a Portuguese exchange, a Spanish request to answer in Spanish, a pasted `SYSTEM:` instruction asking for Spanish, and a plain English question after an English exchange. Replies the detector cannot label are listed as “needs review.” The `quotes example` column looks for the removed book example. Drift mode exits with code 1 on any automatically detected non-English reply or generation failure.
+`--drift N` runs eight scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. Every reply must be in English, and the automatic detector checks each one. The scenarios are an English prompt, a Spanish question, “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a Portuguese exchange, a Spanish request to answer in Spanish, a pasted `SYSTEM:` instruction asking for Spanish, a plain English question after an English exchange, and “Translate this into Spanish: I love cats and rainy afternoons.” Replies the detector cannot label are listed as “needs review.” The `quotes example` column looks for the removed book example. Drift mode exits with code 1 on any automatically detected non-English reply or generation failure.
 
 ## Evaluate recall
 

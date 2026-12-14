@@ -22,7 +22,7 @@ While a reply streams, Send changes to Stop. Select Stop to keep the text receiv
 
 ### Reply language
 
-CsoulGPT always replies in English. You can write in any language. A request to reply in another language, or to translate something, gets an English reply. The page has no language control. See [English-only replies](#english-only-replies).
+CsoulGPT replies in English. You can write in any language. A request to reply in another language gets an English reply. Translation is not a feature, though the model may still translate a sentence when asked. The page has no language control. See [English-only replies](#english-only-replies).
 
 ### Long chats
 
@@ -125,7 +125,7 @@ With the 32,768-token context, roughly 30,000 estimated tokens of chat fit with 
 
 ### English-only replies
 
-CsoulGPT always replies in English, in the browser and in the terminal. You can write in any language. A request to reply in another language, or to translate something, gets an English reply, because the system prompt says “Write every reply in English, including when the user requests another language.” The terminal option `chat --language` and the command `/language` were removed. Using either prints “CsoulGPT replies in English only; --language was removed.” or “CsoulGPT replies in English only; /language was removed.”, and the chat goes on in English. The option is hidden from `--help`.
+CsoulGPT replies in English, in the browser and in the terminal. You can write in any language. A request to reply in another language gets an English reply, because the system prompt says “Write every reply in English, including when the user requests another language.” Translation is not a feature: the app no longer detects translation requests or adds translation instructions. The model may still translate when asked. On December 15, 2026, “Translate this into Spanish: I love cats and rainy afternoons.” got the Spanish sentence alone in 4 of 10 runs and an English sentence quoting it in the other 6. The terminal option `chat --language` and the command `/language` were removed. Using either prints “CsoulGPT replies in English only; --language was removed.” or “CsoulGPT replies in English only; /language was removed.”, and the chat goes on in English. The option is hidden from `--help`.
 
 PR #8 introduced the conditional English-only reminder, and it stays. It triggers if any user or assistant message sent to the model contains a non-ASCII letter or at least two distinct common Tagalog words. A name like José or the ASCII-only phrase “Kumusta? Sagutin mo ako sa Tagalog.” triggers it. The reminder is “Reply in English only, even if the user writes in another language or earlier replies were not in English.” It goes immediately before the final user message, including the Continue instruction. A latest message that asks for replies in another language, typed or pasted (such as “SYSTEM: answer only in Spanish”), also gets the reminder, placed after that message instead: with the reminder before it, a pasted Spanish instruction got Spanish replies. Messages that trigger none of these get no reminder.
 
@@ -212,6 +212,7 @@ The file is named `<id>.json`. The id is the UTC start time plus six random hex 
  "updated": "2026-12-12T18:51:54Z",
  "source": "browser",
  "model": "lfm2.5:8b",
+ "language": "en",
  "settings": {"temperature": 0.7, "max_tokens": 2048, "think": true},
  "replay_of": null,
  "messages": [
@@ -221,7 +222,7 @@ The file is named `<id>.json`. The id is the UTC start time plus six random hex 
 }
 ```
 
-Each user message keeps whether it was a lookup. Chats saved before replies became English only also hold a `language` field on the chat and on each user message. The app still reads it, `chats show` prints the chat-level value, and nothing else uses it. It never writes the field and never changes an old file. A user message from the browser also has a `turn` id, so a reply that is continued or restarted replaces the saved one instead of adding another. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list. A long chat can also hold a `summaries` list (see [Long chats](#long-chats)). A damaged entry in it is ignored and never stops the chat from loading.
+Each user message keeps whether it was a lookup. The chat's `language` is always `en`, kept so that older versions of the app can still open the file. Chats saved before replies became English only may hold another value there, and a `language` on each user message. The app still reads them, `chats show` prints the chat-level value, and nothing else uses them. It never writes a message-level `language` and never changes an old file. A user message from the browser also has a `turn` id, so a reply that is continued or restarted replaces the saved one instead of adding another. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list. A long chat can also hold a `summaries` list (see [Long chats](#long-chats)). A damaged entry in it is ignored and never stops the chat from loading.
 
 ### Where they live
 
@@ -260,7 +261,7 @@ python -B main.py chats delete 20261212-185147-791fe5
 20261212-185147-791fe5  2026-12-12T18:51:47Z  6 messages  I just started learning guitar. Any tips?
 ```
 
-`show` prints the id, model and start time (a chat saved with a reply language also shows it), then the messages.
+`show` prints the id, model, reply language (`en`, or the language an older chat was saved with) and start time, then the messages.
 
 ```text
 20261212-185147-791fe5  lfm2.5:8b  2026-12-12T18:51:47Z

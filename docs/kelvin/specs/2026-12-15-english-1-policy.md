@@ -50,3 +50,8 @@ Run the import and `--help` smoke checks after each slice. Rollback is reverting
 2026-12-15 · Kelvin accepted "no regression against `main`" for done-when item 3. Both versions scored 17 of 18 checks with byte-identical transcripts; case 22 asks for the error without a question mark, as recorded on `main` in December.
 
 2026-12-15 · Done-when item 4 judged as "no regression against `main`" (decided on delegation, per Kelvin's standing instruction to take the recommended option). `main` itself is not all English under `--drift 10`: both versions quote the Portuguese greeting in 2 of 10 foreign-history replies. The requests are byte-identical to `main`.
+
+2026-12-15 · Audit fixes (decided on delegation, recommended options):
+- Restored `main`'s name-ending words ("y", "de") and short Spanish stop words in `user_name`; only the Spanish and Chinese introduction phrases are gone. "hi im kelvin de asis" finds Kelvin again; 35 introduction inputs match `main`.
+- New chats keep a top-level `"language": "en"` so `main` can still open them after a revert; messages carry no language. This replaces "writes no new language fields".
+- A translation request is not guaranteed an English reply: a new drift scenario showed the model translating in 10 of 10 runs (4 plain Spanish). Docs now say translation is not a feature and the model may still translate. Making translation requests reliably English is left to Phase 2.
