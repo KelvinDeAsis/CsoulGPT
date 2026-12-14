@@ -210,7 +210,7 @@ class PackTests(TempDirectory):
         self.assertEqual(events, ["stream", "embed", "stream"])
         self.assertEqual((lookup["seconds"], reranked["seconds"]), (10, 20))  # the embed request is inside the timing
         found, _ = rerank_search(self.db, ITEMS[0]["question"], embed)
-        expected, _ = lookup_messages([], ITEMS[0]["question"], 64, found, model="test-model", language="en")
+        expected, _ = lookup_messages([], ITEMS[0]["question"], 64, found, model="test-model")
         self.assertEqual(calls[1], expected)
 
     def test_lookup_rerank_falls_back_and_is_summarized(self):
@@ -381,7 +381,7 @@ class PackTests(TempDirectory):
         conditions = ("baseline", "lookup", "lookup-rerank", "lookup-rerank-noretry")
         rows = run_answers(options, stream, self.db, ITEMS[:1], 1, conditions=conditions, emit=lambda line: None)
         by_condition = {row["condition"]: row for row in rows}
-        plain = chat_messages([], ITEMS[0]["question"], 64, model="test-model", language="en")
+        plain = chat_messages([], ITEMS[0]["question"], 64, model="test-model")
         retried = {condition for condition, row in by_condition.items() if row.get("retry") == "excerpts_lacking"}
         self.assertEqual(retried, {"lookup", "lookup-rerank"})  # "lookup-rerank-noretry" keeps lookup as it was
         self.assertEqual([value for value in seen.values() if value is not None], [plain, plain])

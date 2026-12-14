@@ -20,23 +20,21 @@ from csoulgpt.compaction import (
     unsupported_items,
 )
 from csoulgpt.errors import ChatError, ReplyCancelled
-from csoulgpt.language import language_request, name_note, needs_reminder, translation_task, user_name
+from csoulgpt.language import name_note, needs_reminder, user_name
 from csoulgpt.prompts import (
-    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, MESSAGE_TOO_LONG, _build_messages, language_reminder,
-    lookup_messages, message_cost, system_prompt, translation_note,
+    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, _build_messages,
+    lookup_messages, message_cost, system_prompt,
 )
 
 
-# What main (68a27e3) did, copied word for word: with compaction off or not needed, the messages must be the same.
-def legacy_build_messages(history, prompt, max_tokens, partial, *, model, language, excerpts=""):
+# What main (68a27e3) did for English, copied word for word: with compaction off or not needed, the messages must be the same.
+def legacy_build_messages(history, prompt, max_tokens, partial, *, model, excerpts=""):
     """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
 
-    Language checks read the user's own words, never the excerpts.
+    The reminder check reads the user's own words, never the excerpts.
     """
-    # A translation, also when continued; a lookup asks a question instead.
-    translation = None if excerpts else translation_task(history, prompt)
-    system = {"role": "system", "content": system_prompt(model, language, translation and translation.target)}
-    reminder = language_reminder(language)
+    system = {"role": "system", "content": system_prompt(model)}
+    reminder = ENGLISH_REMINDER
     latest = [{"role": "user", "content": prompt}]
     if partial is not None:
         latest.extend([
@@ -47,25 +45,15 @@ def legacy_build_messages(history, prompt, max_tokens, partial, *, model, langua
     # The whole history is read, so the name stays known after its exchange is trimmed below.
     name = user_name([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
     if name:
-        system["content"] += " " + name_note(name, language)
+        system["content"] += " " + name_note(name)
     if excerpts:
         system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
         latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
-    if remaining < 0:  # spares a huge message the language scan below
+    if remaining < 0:  # spares a huge message the reminder scan below
         raise ChatError(MESSAGE_TOO_LONG)
-    # A request for another language, direct or pasted, is answered by the reminder coming after it.
-    request = language_request(prompt) if partial is None else None
-    switching = request is not None and request.code != language
-    note = translation_note(translation, language) if translation else None
-    if translation and translation.target != language:
-        # The note says which language to write in, and the reminder would contradict it.
-        reminder = note
-        switching = True
-    elif note is not None:
-        remaining -= message_cost(note)
-    reminded = switching or needs_reminder(language, own_words)
+    reminded = needs_reminder(own_words)
     if reminded:
         remaining -= message_cost(reminder)
     if remaining < 0:
@@ -75,7 +63,7 @@ def legacy_build_messages(history, prompt, max_tokens, partial, *, model, langua
         exchange = history[start - 2], history[start - 1]
         exchange_cost = sum(message_cost(message) for message in exchange)
         # The first kept exchange that needs the reminder must also make room for it.
-        triggers = not reminded and needs_reminder(language, exchange)
+        triggers = not reminded and needs_reminder(exchange)
         if triggers:
             exchange_cost += message_cost(reminder)
         if exchange_cost > remaining:
@@ -84,9 +72,7 @@ def legacy_build_messages(history, prompt, max_tokens, partial, *, model, langua
         reminded = reminded or triggers
         start -= 2
     if reminded:
-        latest.insert(len(latest) if switching else -1, reminder)
-    if note is not None and note is not reminder:
-        latest.append(note)
+        latest.insert(-1, reminder)
     return [system, *history[start:], *latest]
 
 
@@ -160,27 +146,26 @@ class LegacyEquivalenceTests(unittest.TestCase):
     def scenarios(self):
         rng = random.Random(7)
         units = ["Más texto sobre el café y la lluvia. ", "关于茶和天气的一些话。", "plain English about tea. "]
-        for language in ("en", "es", "zh"):
-            for exchanges, size in ((0, 0), (3, 40), (12, 900), (30, 1000)):
-                history = []
-                for index in range(exchanges):
-                    unit = rng.choice(units)
-                    user = ("My name is Riley. " + unit) if index == 1 else unit
-                    history.append({"role": "user", "content": user * (size // 20 + 1)})
-                    history.append({"role": "assistant", "content": unit * (size // 15 + 1)})
-                for prompt, partial, excerpts in (
-                    ("What is my name?", None, ""), ("Keep going", "A cut-off reply", ""),
-                    ("Translate this into Spanish: good morning", None, ""), ("Reply in Chinese please", None, ""),
-                    ("Who wrote it?", None, "[1] Title: some text"),
-                ):
-                    yield language, history, prompt, partial, excerpts
+        for exchanges, size in ((0, 0), (3, 40), (12, 900), (30, 1000)):
+            history = []
+            for index in range(exchanges):
+                unit = rng.choice(units)
+                user = ("My name is Riley. " + unit) if index == 1 else unit
+                history.append({"role": "user", "content": user * (size // 20 + 1)})
+                history.append({"role": "assistant", "content": unit * (size // 15 + 1)})
+            for prompt, partial, excerpts in (
+                ("What is my name?", None, ""), ("Keep going", "A cut-off reply", ""),
+                ("Translate this into Spanish: good morning", None, ""), ("Reply in Chinese please", None, ""),
+                ("Who wrote it?", None, "[1] Title: some text"),
+            ):
+                yield history, prompt, partial, excerpts
 
     def check(self, options):
         count = 0
         trimmed = False
-        for language, history, prompt, partial, excerpts in self.scenarios():
-            keywords = dict(model=MODEL, language=language, excerpts=excerpts)
-            with self.subTest(language=language, history=len(history), prompt=prompt):
+        for history, prompt, partial, excerpts in self.scenarios():
+            keywords = dict(model=MODEL, excerpts=excerpts)
+            with self.subTest(history=len(history), prompt=prompt):
                 try:
                     expected = legacy_build_messages(history, prompt, 2048, partial, **keywords)
                 except ChatError as error:
@@ -192,7 +177,7 @@ class LegacyEquivalenceTests(unittest.TestCase):
                 self.assertEqual(json.dumps(actual, sort_keys=True), json.dumps(expected, sort_keys=True))
                 count += 1
                 trimmed = trimmed or len(expected) - 1 < len(history)
-        self.assertGreater(count, 30)
+        self.assertGreater(count, 10)
         self.assertTrue(trimmed, "some scenario should be long enough for main to trim it")
 
     def test_no_memory_matches_main(self):
@@ -304,7 +289,7 @@ class ChunkTests(unittest.TestCase):
         self.assertLessEqual(chunks[-1].end, 19)
         self.assertEqual([c.start for c in chunks[1:]], [c.end for c in chunks[:-1]])
 
-    def test_the_key_ignores_language_and_prompt_but_not_model_or_text(self):
+    def test_the_key_ignores_the_prompt_but_not_model_or_text(self):
         messages = conversation_of(2)
         self.assertEqual(summary_key("m", messages), summary_key("m", [dict(message) for message in messages]))
         self.assertNotEqual(summary_key("m", messages), summary_key("other", messages))
@@ -554,7 +539,7 @@ class SummarizerCallTests(unittest.TestCase):
         view = prepare(history, 0, args=args)
         self.assertEqual(view.summaries, [])
         self.assertGreater(view.covered_until, 0)
-        messages = _build_messages(history, "Hi", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "Hi", 2048, None, model=MODEL, memory=view)
         self.assertIn("- My favorite number is 47.", messages[1]["content"])
         self.assertNotIn("Summary of older messages", messages[1]["content"])
 
@@ -793,7 +778,7 @@ class MemoryMessageTests(unittest.TestCase):
 
     def test_the_memory_message_comes_right_after_the_system_prompt_and_is_labelled(self):
         _args, history, view = self.memory_for()
-        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, memory=view)
         self.assertEqual(messages[0]["role"], "system")
         self.assertEqual(messages[1]["role"], "system")
         lines = messages[1]["content"].splitlines()
@@ -806,12 +791,12 @@ class MemoryMessageTests(unittest.TestCase):
 
     def test_the_newest_exchange_is_always_word_for_word(self):
         _args, history, view = self.memory_for()
-        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, memory=view)
         self.assertEqual(messages[-3:-1], history[-2:])
 
     def test_covered_exchanges_are_not_sent_word_for_word(self):
         _args, history, view = self.memory_for()
-        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, memory=view)
         sent = [message for message in messages if message["role"] != "system"]
         floor = view.floor(len(history))
         self.assertEqual(sent[:-1], history[floor:])
@@ -819,7 +804,7 @@ class MemoryMessageTests(unittest.TestCase):
 
     def test_the_request_fits_the_context(self):
         _args, history, view = self.memory_for(60)
-        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, memory=view)
         self.assertLessEqual(sum(message_cost(message) for message in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
 
     def test_the_name_still_reads_the_whole_history(self):
@@ -827,32 +812,19 @@ class MemoryMessageTests(unittest.TestCase):
         history[0]["content"] = "My name is Riley. " + history[0]["content"]
         view = prepare(history, 0, args=arguments())
         self.assertGreater(view.covered_until, 0)
-        messages = _build_messages(history, "What is my name?", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "What is my name?", 2048, None, model=MODEL, memory=view)
         self.assertIn("named Riley", messages[0]["content"])
 
-    def test_a_translation_still_reads_the_whole_history(self):
-        essay = "El ensayo habla de las islas. " * 12
-        history = [{"role": "user", "content": "Escribe un ensayo"}, {"role": "assistant", "content": essay}]
-        history += conversation_of(30)
-        history += [{"role": "user", "content": "Escribe otro"}, {"role": "assistant", "content": essay}]
-        view = prepare(history, 0, args=arguments())
-        self.assertGreater(view.covered_until, 0)
-        translated = _build_messages(history, "translate it to english", 2048, None, model=MODEL, language="en", memory=view)
-        legacy = legacy_build_messages(history, "translate it to english", 2048, None, model=MODEL, language="en")
-        self.assertIsNotNone(translation_task(history, "translate it to english"))
-        self.assertEqual(translated[0], legacy[0])
-        self.assertEqual(translated[-2:], legacy[-2:])  # the prompt and its translation note
-
-    def test_a_reminder_the_continue_prompt_and_notes_keep_their_place(self):
+    def test_a_reminder_and_the_continue_prompt_keep_their_place(self):
         history = conversation_of(30)
         view = prepare(history, 0, args=arguments())
-        for prompt, partial, language in (
-            ("Keep going", "A cut-off reply", "en"), ("Reply in Spanish please", None, "en"), ("Hola", None, "es"),
-            ("Translate this into Spanish: good morning", None, "en"),
+        for prompt, partial in (
+            ("Keep going", "A cut-off reply"), ("Reply in Spanish please", None), ("Hola", None),
+            ("Translate this into Spanish: good morning", None),
         ):
-            with self.subTest(prompt=prompt, language=language):
-                with_memory = _build_messages(history, prompt, 2048, partial, model=MODEL, language=language, memory=view)
-                legacy = legacy_build_messages(history[-2:], prompt, 2048, partial, model=MODEL, language=language)
+            with self.subTest(prompt=prompt):
+                with_memory = _build_messages(history, prompt, 2048, partial, model=MODEL, memory=view)
+                legacy = legacy_build_messages(history[-2:], prompt, 2048, partial, model=MODEL)
                 self.assertEqual(with_memory[0], legacy[0])
                 self.assertEqual(with_memory[-(len(legacy) - 1):], legacy[1:])
 
@@ -864,13 +836,13 @@ class MemoryMessageTests(unittest.TestCase):
             with self.subTest(squeeze=squeeze):
                 excerpts = words("excerpt", squeeze) if squeeze else ""
                 try:
-                    plain = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", excerpts=excerpts)
+                    plain = _build_messages(history, "Hello", 2048, None, model=MODEL, excerpts=excerpts)
                 except ChatError:
                     with self.assertRaises(ChatError):
-                        _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", excerpts=excerpts, memory=view)
+                        _build_messages(history, "Hello", 2048, None, model=MODEL, excerpts=excerpts, memory=view)
                     continue
                 with_memory = _build_messages(
-                    history, "Hello", 2048, None, model=MODEL, language="en", excerpts=excerpts, memory=view,
+                    history, "Hello", 2048, None, model=MODEL, excerpts=excerpts, memory=view,
                 )
                 self.assertEqual(with_memory[0], plain[0])
                 self.assertEqual(with_memory[-1], plain[-1])
@@ -895,7 +867,7 @@ class MemoryMessageTests(unittest.TestCase):
         history = conversation_of(30)
         view = prepare(history, 0, args=arguments())
         huge = words("excerpt", CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE - 800)
-        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", excerpts=huge, memory=view)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, excerpts=huge, memory=view)
         self.assertEqual(messages[-1]["content"], f"{huge}\n\nHello")
 
     def test_pins_come_only_from_exchanges_not_sent_word_for_word(self):
@@ -903,7 +875,7 @@ class MemoryMessageTests(unittest.TestCase):
         history[0]["content"] = "My old number is 11. " + history[0]["content"]
         history[-2]["content"] = "My new number is 22. " + history[-2]["content"]
         view = prepare(history, 0, args=arguments())
-        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, memory=view)
         self.assertIn("My old number is 11.", messages[1]["content"])
         self.assertNotIn("My new number is 22.", messages[1]["content"])
         self.assertIn("My new number is 22.", messages[-3]["content"])
@@ -928,18 +900,18 @@ class MemoryMessageTests(unittest.TestCase):
         self.assertLessEqual(message_cost(tight), 500)
         self.assertIsNone(compaction.select_memory(pins, texts, pin_cap=10**6, summary_cap=10**6, available=5))
 
-    def test_a_non_english_record_brings_the_language_reminder_and_room_for_it(self):
+    def test_a_non_english_record_brings_the_english_reminder_and_room_for_it(self):
         history = conversation_of(30)
         history[0]["content"] = "Mi número favorito es 47. " + history[0]["content"]
         view = prepare(history, 0, args=arguments())
-        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, memory=view)
         self.assertIn("Reply in English only", messages[-2]["content"])
         self.assertLessEqual(sum(message_cost(message) for message in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
 
 
 class StoredSummaryTests(unittest.TestCase):
     def chat_with(self, history, entries):
-        chat = chat_store.new_chat(model=MODEL, language="en", source="browser")
+        chat = chat_store.new_chat(model=MODEL, source="browser")
         chat["messages"] = [{**message, "time": "t"} for message in history]
         chat["summaries"] = entries
         return chat
@@ -1042,9 +1014,9 @@ class BrowserStoredSummaryTests(unittest.TestCase):
         self.handler = SimpleNamespace(saving_to=lambda: self.directory, args=SimpleNamespace(model=MODEL))
         self.read = lambda chat_id, history, offset: ChatHandler.stored_summaries(self.handler, chat_id, history, offset)
         self.history = conversation_of(12)
-        chat = chat_store.new_chat(model=MODEL, language="en", source="browser")
+        chat = chat_store.new_chat(model=MODEL, source="browser")
         for i in range(0, len(self.history), 2):
-            chat_store.add_turn(chat, self.history[i]["content"], self.history[i + 1]["content"], language="en")
+            chat_store.add_turn(chat, self.history[i]["content"], self.history[i + 1]["content"])
         self.entries = [
             Summary(summary_key(MODEL, self.history[0:4]), MODEL, 0, 2, "first").entry(),
             Summary(summary_key(MODEL, self.history[4:12]), MODEL, 2, 6, "second").entry(),

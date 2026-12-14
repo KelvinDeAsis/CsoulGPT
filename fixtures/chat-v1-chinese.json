@@ -1,0 +1,47 @@
+{
+ "format": "csoulgpt-chat",
+ "version": 1,
+ "id": "20261202-093000-c41a7e",
+ "title": "你好！今天过得怎么样？",
+ "created": "2026-12-02T09:30:00Z",
+ "updated": "2026-12-02T09:31:20Z",
+ "source": "browser",
+ "model": "lfm2.5:8b",
+ "language": "zh",
+ "settings": {
+  "temperature": 0.7,
+  "max_tokens": 2048,
+  "think": false
+ },
+ "replay_of": null,
+ "messages": [
+  {
+   "role": "user",
+   "content": "你好！今天过得怎么样？",
+   "time": "2026-12-02T09:30:00Z",
+   "language": "zh",
+   "lookup": false,
+   "turn": "t-1"
+  },
+  {
+   "role": "assistant",
+   "content": "我很好，谢谢！你呢？",
+   "time": "2026-12-02T09:30:00Z",
+   "truncated": false
+  },
+  {
+   "role": "user",
+   "content": "17 乘以 23 等于多少？\n请只回答数字。",
+   "time": "2026-12-02T09:31:20Z",
+   "language": "zh",
+   "lookup": false,
+   "turn": "t-2"
+  },
+  {
+   "role": "assistant",
+   "content": "391。",
+   "time": "2026-12-02T09:31:20Z",
+   "truncated": false
+  }
+ ]
+}

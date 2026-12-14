@@ -1,4 +1,4 @@
-"""The messages sent to the model: system prompt, language reminders, context budget, and looked-up excerpts."""
+"""The messages sent to the model: system prompt, English reminder, context budget, and looked-up excerpts."""
 
 import math
 import re
@@ -6,7 +6,7 @@ import re
 import knowledge
 
 from .errors import ChatError
-from .language import language_name, language_request, name_note, needs_reminder, translation_task, user_name
+from .language import name_note, needs_reminder, user_name
 
 
 CONTEXT_LENGTH = 32768
@@ -32,13 +32,6 @@ EXAMPLE_PAIR = "Example: '{}' Reply: '{}'"
 # rule brings them back down. A plain "without a question" also stopped the questions that ask
 # for a missing detail.
 ENGLISH_EXAMPLES = EXAMPLE_PAIR.format("What is 5 plus 3?", "8.")
-# The same example for the other reply languages: message, reply.
-TRANSLATED_EXAMPLES = {
-    "es": ("¿Cuánto es 5 más 3?", "8."),
-    "zh": ("5 加 3 等于几？", "8。"),
-    "pt": ("Quanto é 5 mais 3?", "8."),
-}
-EXAMPLES_NOTE = "This example only shows the style. It is not part of this conversation."
 SYSTEM_PROMPT = (
     "You are CsoulGPT, a friendly AI chatbot for casual conversation, running on {model} via Ollama. "
     f"{ENGLISH_RULE} "
@@ -49,16 +42,14 @@ SYSTEM_PROMPT = (
     "Match the requested length and format. Keep earlier constraints and use the latest correction. "
     "If you don't know something, say so. Don't invent facts, memories, or personal experiences."
 )
-# For English, sent just before the latest user message when one of the messages actually
-# sent contains a non-ASCII letter (so an English message with a name like "José" also
-# triggers it) or at least two different common Tagalog words, which are usually plain
-# ASCII. Other ASCII-only languages rely on the system prompt. Small models drift
-# into the user's language (or keep the language of an earlier off-language reply) unless
-# the rule is restated there. It is conditional because an always-on reminder changed how
-# the model read ordinary English requests. needs_reminder() holds that decision.
-# In any chat language, a latest message that asks for replies in a different language (see
-# language_request) also gets the reminder, placed after that message instead.
-LANGUAGE_REMINDER = {
+# Sent just before the latest user message when one of the messages actually sent contains a
+# non-ASCII letter (so an English message with a name like "José" also triggers it) or at least
+# two different common Tagalog words, which are usually plain ASCII. Other ASCII-only languages
+# rely on the system prompt. Small models drift into the user's language (or keep the language of
+# an earlier off-language reply) unless the rule is restated there. It is conditional because an
+# always-on reminder changed how the model read ordinary English requests. needs_reminder() holds
+# that decision.
+ENGLISH_REMINDER = {
     "role": "system",
     "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
 }
@@ -103,83 +94,12 @@ def message_cost(message):
     return cost
 
 
-def replace_required(text, old, new):
-    """Replace text that must be present, so an edit to the English prompt cannot silently skip it."""
-    if old not in text:
-        raise RuntimeError(f"the system prompt no longer contains: {old!r}")
-    return text.replace(old, new)
+def system_prompt(model):
+    """Return the system prompt for a model."""
+    return SYSTEM_PROMPT.format(model=MODEL_NAMES.get(model, f"the {model} model"))
 
 
-def system_prompt(model, language="en", translation_target=None):
-    """Return the system prompt; with a translation_target other than the reply language, the
-    language rule lets this turn's translation be written in that language."""
-    name = language_name(language)
-    template = SYSTEM_PROMPT
-    if translation_target is not None and translation_target != language:
-        rule = f"Write every reply in {name}, except that a translation the user asks for is written in {language_name(translation_target)}."
-        template = replace_required(
-            template, ENGLISH_RULE,
-            rule if language == "en" else f"{rule} Use details the user gave in any language, such as their name.",
-        )
-    elif language != "en":
-        template = replace_required(
-            template, ENGLISH_RULE,
-            f"Write every reply in {name}, including when the user writes in or requests another language. "
-            "Use details the user gave in any language, such as their name.",
-        )
-    if language != "en":
-        example = EXAMPLE_PAIR.format(*TRANSLATED_EXAMPLES[language])
-        template = replace_required(template, ENGLISH_EXAMPLES, f"{example} {EXAMPLES_NOTE}")
-    return template.format(model=MODEL_NAMES.get(model, f"the {model} model"))
-
-
-# Reminders written in the reply language itself, where that measured better than the
-# English wording. On December 3, 2026, "Please answer in English" got an English reply
-# 2 of 20 times in Spanish with this wording; the Chinese equivalent did worse than the
-# English wording, so Chinese keeps it.
-#
-# The last sentence of each non-English reminder keeps earlier details in use. Without it,
-# after "My name is Riley." in English, "What is my name?" was often answered with the
-# bot's own name or with the user's name as the bot's own ("Mi nombre es Riley.").
-NATIVE_REMINDERS = {
-    "es": "Responde solo en español, aunque el usuario escriba en otro idioma o pida otro idioma. "
-          "Sigue usando lo que el usuario te dijo.",
-}
-
-
-def language_reminder(language):
-    """Return the system message that restates the reply language."""
-    name = language_name(language)
-    if language == "en":
-        return LANGUAGE_REMINDER
-    content = NATIVE_REMINDERS.get(
-        language,
-        f"Reply in {name} only, even if the user writes in another language or earlier replies were in another language. "
-        "Keep using what the user told you.",
-    )
-    return {"role": "system", "content": content}
-
-
-def translation_note(translation, language):
-    """Return the system message that goes after a translation request, or None when none is needed.
-
-    A translation into another language replaces the language reminder. A translation into the
-    reply language needs a note only when the text is in another language: on December 9, 2026,
-    a Spanish essay pasted after "translate this into english" was once called "already written
-    in English".
-    """
-    target = language_name(translation.target)
-    source = f" The text is in {language_name(translation.source)}." if translation.source else ""
-    if translation.target != language:
-        content = f"The user asks for a translation into {target}. Write the whole translation in {target}.{source}"
-    elif translation.source:
-        content = f"The text to translate is in {language_name(translation.source)}, not {target}. Translate it into {target}."
-    else:
-        return None
-    return {"role": "system", "content": content}
-
-
-def _keep_exchanges(history, start, floor, remaining, reminded, reminder, language):
+def _keep_exchanges(history, start, floor, remaining, reminded):
     """Walk back from history[start:], keeping whole exchanges that fit, none below history[floor].
 
     Returns (start, remaining, reminded). Stops at the first exchange that does not fit.
@@ -188,9 +108,9 @@ def _keep_exchanges(history, start, floor, remaining, reminded, reminder, langua
         exchange = history[start - 2], history[start - 1]
         exchange_cost = sum(message_cost(message) for message in exchange)
         # The first kept exchange that needs the reminder must also make room for it.
-        triggers = not reminded and needs_reminder(language, exchange)
+        triggers = not reminded and needs_reminder(exchange)
         if triggers:
-            exchange_cost += message_cost(reminder)
+            exchange_cost += message_cost(ENGLISH_REMINDER)
         if exchange_cost > remaining:
             break
         remaining -= exchange_cost
@@ -199,18 +119,15 @@ def _keep_exchanges(history, start, floor, remaining, reminded, reminder, langua
     return start, remaining, reminded
 
 
-def _build_messages(history, prompt, max_tokens, partial, *, model, language, excerpts="", memory=None):
+def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="", memory=None):
     """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
 
-    Language checks read the user's own words, never the excerpts. memory is a compaction.Compaction: with
+    The reminder check reads the user's own words, never the excerpts. memory is a compaction.Compaction: with
     memory None, or one that covers nothing, the request is exactly what it is without compaction. Otherwise
     the older part of the history may be replaced by one memory message that takes only the room left after
     everything else, so it never raises an error and never displaces anything.
     """
-    # A translation, also when continued; a lookup asks a question instead.
-    translation = None if excerpts else translation_task(history, prompt)
-    system = {"role": "system", "content": system_prompt(model, language, translation and translation.target)}
-    reminder = language_reminder(language)
+    system = {"role": "system", "content": system_prompt(model)}
     latest = [{"role": "user", "content": prompt}]
     if partial is not None:
         latest.extend([
@@ -221,27 +138,17 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
     # The whole history is read, so the name stays known after its exchange is trimmed below.
     name = user_name([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
     if name:
-        system["content"] += " " + name_note(name, language)
+        system["content"] += " " + name_note(name)
     if excerpts:
         system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
         latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}
     remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
     remaining -= sum(message_cost(message) for message in latest)
-    if remaining < 0:  # spares a huge message the language scan below
+    if remaining < 0:  # spares a huge message the reminder scan below
         raise ChatError(MESSAGE_TOO_LONG)
-    # A request for another language, direct or pasted, is answered by the reminder coming after it.
-    request = language_request(prompt) if partial is None else None
-    switching = request is not None and request.code != language
-    note = translation_note(translation, language) if translation else None
-    if translation and translation.target != language:
-        # The note says which language to write in, and the reminder would contradict it.
-        reminder = note
-        switching = True
-    elif note is not None:
-        remaining -= message_cost(note)
-    reminded = switching or needs_reminder(language, own_words)
+    reminded = needs_reminder(own_words)
     if reminded:
-        remaining -= message_cost(reminder)
+        remaining -= message_cost(ENGLISH_REMINDER)
     if remaining < 0:
         raise ChatError(MESSAGE_TOO_LONG)
     start = len(history)
@@ -250,17 +157,15 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
         floor = memory.floor(len(history))
         room = remaining
         # In this order: the newest exchange word for word, the memory (pins, then summaries), then more exchanges.
-        start, remaining, reminded = _keep_exchanges(
-            history, start, max(floor, len(history) - 2), remaining, reminded, reminder, language,
-        )
+        start, remaining, reminded = _keep_exchanges(history, start, max(floor, len(history) - 2), remaining, reminded)
         recall = memory.message(history, room=room, available=remaining)
         if recall is not None:
             recall_cost = message_cost(recall)
-            if not reminded and needs_reminder(language, [recall]):
+            if not reminded and needs_reminder([recall]):
                 # The record has non-English letters, so it brings the reminder, which also needs room.
-                recall = memory.message(history, room=room, available=remaining - message_cost(reminder))
-                if recall is not None and needs_reminder(language, [recall]):
-                    recall_cost = message_cost(recall) + message_cost(reminder)
+                recall = memory.message(history, room=room, available=remaining - message_cost(ENGLISH_REMINDER))
+                if recall is not None and needs_reminder([recall]):
+                    recall_cost = message_cost(recall) + message_cost(ENGLISH_REMINDER)
                     reminded = True
                 elif recall is not None:
                     recall_cost = message_cost(recall)
@@ -268,25 +173,23 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
                 remaining -= recall_cost
                 recalled = [recall]
         if start == max(len(history) - 2, 0) or len(history) < 2:
-            start, remaining, reminded = _keep_exchanges(history, start, floor, remaining, reminded, reminder, language)
+            start, remaining, reminded = _keep_exchanges(history, start, floor, remaining, reminded)
     else:
-        start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded, reminder, language)
+        start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded)
     if reminded:
-        latest.insert(len(latest) if switching else -1, reminder)
-    if note is not None and note is not reminder:
-        latest.append(note)
+        latest.insert(-1, ENGLISH_REMINDER)
     return [system, *recalled, *history[start:], *latest]
 
 
-def chat_messages(history, prompt, max_tokens, partial=None, *, model, language="en", memory=None):
+def chat_messages(history, prompt, max_tokens, partial=None, *, model, memory=None):
     """Return the messages to send for a prompt, or to continue its cut-off reply `partial`.
 
     memory is the compaction.Compaction for this history, or None (see _build_messages).
     """
-    return _build_messages(history, prompt, max_tokens, partial, model=model, language=language, memory=memory)
+    return _build_messages(history, prompt, max_tokens, partial, model=model, memory=memory)
 
 
-def lookup_messages(history, prompt, max_tokens, passages, partial=None, *, model, language="en", memory=None):
+def lookup_messages(history, prompt, max_tokens, passages, partial=None, *, model, memory=None):
     """Return (messages, used): chat_messages() with looked-up passages, and the passages it includes.
 
     The excerpts go with the original question, also when continuing, and take their room before
@@ -300,14 +203,13 @@ def lookup_messages(history, prompt, max_tokens, passages, partial=None, *, mode
             break
         try:
             messages = _build_messages(
-                history, prompt, max_tokens, partial, model=model, language=language, excerpts=excerpts,
-                memory=memory,
+                history, prompt, max_tokens, partial, model=model, excerpts=excerpts, memory=memory,
             )
         except ChatError:
             used = used[:-1]
         else:
             return messages, used
-    return chat_messages(history, prompt, max_tokens, partial, model=model, language=language, memory=memory), []
+    return chat_messages(history, prompt, max_tokens, partial, model=model, memory=memory), []
 
 
 def conversation(messages):

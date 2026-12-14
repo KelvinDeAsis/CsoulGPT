@@ -1,5 +1,5 @@
 """Streaming a reply from Ollama: hiding reasoning, and retrying a reply that is empty, repeated,
-claims its text is already translated, or says looked-up excerpts do not answer."""
+or says looked-up excerpts do not answer."""
 
 from contextlib import closing
 from difflib import SequenceMatcher
@@ -11,7 +11,6 @@ import ssl
 import time
 
 from .errors import ChatError, ReplyCancelled, ReplyTruncated
-from .language import language_name
 from .ollama import certificate_error, ollama_connection, ollama_endpoint, ollama_location
 from .prompts import CONTEXT_LENGTH, CONTEXT_RESERVE, MAX_REPLY_TOKENS, message_cost
 
@@ -31,10 +30,6 @@ REASONING_ONLY = "reasoning_only"
 CAP_NO_TEXT = "cap_no_text"
 # A reply that repeats the previous one is also retried.
 REPEAT = "repeat"
-# A translation reply that claims the text is already in the language it was asked for.
-ALREADY_TRANSLATED = "already_translated"
-# How much of a translation reply is held back to look for that claim.
-CLAIM_CHECK_LENGTH = 300
 # A short looked-up reply that only says the excerpts do not answer, or that it does not know. It is retried once
 # without the excerpts, so the model can answer from its own knowledge.
 EXCERPTS_LACKING = "excerpts_lacking"
@@ -192,57 +187,6 @@ def _unless_repeat(attempt, previous):
     return outcome
 
 
-# "already written in English", "ya está en español", "已经是中文", and "no translation is needed".
-_CLAIM_NAMES = {
-    "en": r"english|ingl[eé]s|英文|英语|英語",
-    "es": r"spanish|español|espanol|西班牙",
-    "zh": r"chinese|chino|中文|汉语|漢語",
-}
-
-
-_NO_TRANSLATION = re.compile(
-    r"\bno translation (?:is )?(?:needed|necessary|required)|\bno need to translate"
-    r"|\bno (?:es necesari[ao]|hace falta) (?:la )?traduc|不需要翻译|无需翻译|不用翻译",
-    re.IGNORECASE,
-)
-
-
-def _claims_target(text, target):
-    """Report whether a reply says its text is already in the target language or needs no translation."""
-    names = _CLAIM_NAMES[target]
-    claim = re.compile(
-        rf"\balready\b[^.!?\n]{{0,60}}(?:{names})|\bya (?:est[aá]n?|se encuentra)\b[^.!?\n]{{0,40}}(?:{names})"
-        rf"|已经[^。！？\n]{{0,20}}(?:{names})",
-        re.IGNORECASE,
-    )
-    return bool(claim.search(text) or _NO_TRANSLATION.search(text))
-
-
-def _unless_claims_target(attempt, target):
-    """Hold back the start of a translation reply and return ALREADY_TRANSLATED, without
-    yielding anything, when it claims the text is already in the target language."""
-    held = []
-    with closing(attempt):
-        while True:
-            try:
-                held.append(next(attempt))
-            except StopIteration as finished:
-                outcome = finished.value
-                break
-            except ChatError:
-                yield from held
-                raise
-            if len("".join(held)) >= CLAIM_CHECK_LENGTH:
-                if _claims_target("".join(held), target):
-                    return ALREADY_TRANSLATED
-                yield from held
-                return (yield from attempt)
-    if held and _claims_target("".join(held), target):
-        return ALREADY_TRANSLATED
-    yield from held
-    return outcome
-
-
 # The first sentence of a looked-up reply that only says the excerpts lack the answer, or that the model does not know,
 # in English, Spanish or Chinese.
 _LACKING = re.compile(
@@ -296,22 +240,13 @@ def _unless_lacking(attempt):
     return outcome
 
 
-def translation_rule(translation):
-    """Return the system rule added when a translation reply claimed its text was already translated."""
-    target = language_name(translation.target)
-    return f" The text to translate is in {language_name(translation.source)}, not {target}. Translate all of it into {target}."
-
-
-def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None, translation=None,
-                 without_excerpts=None):
+def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None, without_excerpts=None):
     """Stream the answer, retrying at most once when an attempt has no visible text or repeats.
 
     cancelled, when given, is asked before each request, while waiting for Ollama's
     first output, and before each line of a reply; once it returns True the stream
     raises ReplyCancelled. previous is the assistant reply a normal follow-up comes
-    after; with it, a repeat of that reply is held back and retried. translation is the
-    Translation the prompt asks for; when its text is in another language than the target, a
-    reply claiming the text is already in the target is held back and retried. without_excerpts
+    after; with it, a repeat of that reply is held back and retried. without_excerpts
     are the same request's messages without looked-up excerpts; with them, a short reply that
     only says the excerpts do not answer is held back and retried once with those messages. on_retry
     is called with the reason when a retry starts.
@@ -319,8 +254,6 @@ def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None
     attempt = _stream_attempt(args, messages, args.max_tokens, cancelled)
     if previous is not None and len(normalize(previous)) <= REPEAT_CHECK_LIMIT:
         attempt = _unless_repeat(attempt, previous)
-    if translation is not None and translation.source is not None:
-        attempt = _unless_claims_target(attempt, translation.target)
     if without_excerpts is not None:
         attempt = _unless_lacking(attempt)
     outcome = yield from attempt
@@ -335,8 +268,6 @@ def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None
     system, *conversation = messages
     if outcome == REPEAT:
         rule = NO_REPEAT_RULE
-    elif outcome == ALREADY_TRANSLATED:
-        rule = translation_rule(translation)
     else:
         rule = VISIBLE_ANSWER_RULE
     retry_system = {**system, "content": system["content"] + rule}

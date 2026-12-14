@@ -76,7 +76,7 @@ def _path(directory, chat_id):
     return Path(directory) / f"{chat_id}.json"
 
 
-def new_chat(*, model, language, source, settings=None, replay_of=None, chat_id=None):
+def new_chat(*, model, source, settings=None, replay_of=None, chat_id=None):
     """Start a chat in memory. Nothing is written until save_chat.
 
     chat_id is an id the browser page chose for the chat; otherwise a new one is made.
@@ -91,7 +91,6 @@ def new_chat(*, model, language, source, settings=None, replay_of=None, chat_id=
         "updated": stamp,
         "source": source,
         "model": model,
-        "language": language,
         "settings": dict(settings or {}),
         "replay_of": replay_of,
         "messages": [],
@@ -112,22 +111,22 @@ def is_valid_turn_id(turn_id):
     return isinstance(turn_id, str) and TURN_ID.fullmatch(turn_id) is not None
 
 
-def add_turn(chat, prompt, reply, *, language, lookup=False, truncated=False, turn_id=None):
+def add_turn(chat, prompt, reply, *, lookup=False, truncated=False, turn_id=None):
     """Add one user message and the reply to it.
 
     turn_id names a browser turn. When a user message with that id is already saved, the turn
-    was continued or restarted in another language, so its reply is replaced instead.
+    was continued or restarted, so its reply is replaced instead.
     """
     stamp = now()
     messages = chat["messages"]
     for i in range(len(messages) - 2, -1, -2):
         if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
             # A lookup reply continued without its excerpts was still a lookup.
-            messages[i].update(language=language, lookup=bool(messages[i].get("lookup")) or lookup)
+            messages[i].update(lookup=bool(messages[i].get("lookup")) or lookup)
             messages[i + 1].update(content=reply, time=stamp, truncated=truncated)
             break
     else:
-        user = {"role": "user", "content": prompt, "time": stamp, "language": language, "lookup": lookup}
+        user = {"role": "user", "content": prompt, "time": stamp, "lookup": lookup}
         if turn_id is not None:
             user["turn"] = turn_id
         messages.append(user)
@@ -323,6 +322,7 @@ def _sync_folder(directory):
         pass
 
 
+# "language" is the reply language older chats were saved with: still read, checked if present, and never written.
 _MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
 
 
@@ -343,7 +343,8 @@ def _check(chat, chat_id):
         raise ChatStoreError(f"Saved chat {chat_id} has version {chat.get('version')!r}; this app reads version {VERSION}.")
     damaged = (
         chat.get("id") != chat_id
-        or not all(isinstance(chat.get(key), str) for key in ("title", "created", "updated", "source", "model", "language"))
+        or not all(isinstance(chat.get(key), str) for key in ("title", "created", "updated", "source", "model"))
+        or not isinstance(chat.get("language", ""), str)
         or not isinstance(chat.get("replay_of"), (str, type(None)))
         or not isinstance(chat.get("settings"), dict)
         or not isinstance(chat.get("messages"), list)
@@ -433,7 +434,6 @@ def summary(chat):
         "updated": chat["updated"],
         "source": chat["source"],
         "model": chat["model"],
-        "language": chat["language"],
         "messages": len(chat["messages"]),
     }
 
@@ -477,25 +477,18 @@ def delete_chat(directory, chat_id):
     return True
 
 
-def replay_inputs(chat, language=None):
-    """Terminal input lines that send the chat's user messages again, in order.
+def replay_inputs(chat):
+    """Terminal input lines that send the chat's user messages again, in order, in English.
 
-    language is the reply language the terminal starts in; it defaults to the chat's own.
-    A /language line comes before a message that was sent in another language. A lookup is
-    sent as /lookup followed by its text. A message of several lines, or one that starts with
-    "/", goes in a /paste block as a single item, so none of its lines can end the block or be
-    taken for a command. An item may hold line breaks: the terminal never types one, but the
-    chat reads it as the whole message.
+    Any language the chat was saved with is ignored. A lookup is sent as /lookup followed by its
+    text. A message of several lines, or one that starts with "/", goes in a /paste block as a
+    single item, so none of its lines can end the block or be taken for a command. An item may
+    hold line breaks: the terminal never types one, but the chat reads it as the whole message.
     """
-    current = language or chat.get("language") or "en"
     lines = []
     for message in chat["messages"]:
         if message.get("role") != "user":
             continue
-        wanted = message.get("language") or current
-        if wanted != current:
-            lines.append(f"/language {wanted}")
-            current = wanted
         text = message["content"]
         if message.get("lookup"):
             lines.append(f"{LOOKUP_COMMAND} {text}")
@@ -511,9 +504,9 @@ def replay_inputs(chat, language=None):
 class Recorder:
     """Saves a terminal chat turn by turn."""
 
-    def __init__(self, directory, *, model, language, settings, replay_of=None):
+    def __init__(self, directory, *, model, settings, replay_of=None):
         self.directory = Path(directory)
-        self.model, self.language, self.settings, self.replay_of = model, language, settings, replay_of
+        self.model, self.settings, self.replay_of = model, settings, replay_of
         self.chat = None
         self.written = False  # whether the chat's file has been written
         self.deleted = False  # the chat was deleted while open, so it is not saved again
@@ -523,7 +516,7 @@ class Recorder:
         """Begin a new chat with the next turn (the user typed /reset)."""
         self.chat, self.written, self.deleted = None, False, False
 
-    def record(self, prompt, reply, *, language, lookup=False, truncated=False, summaries=()):
+    def record(self, prompt, reply, *, lookup=False, truncated=False, summaries=()):
         """Add a finished turn and save the chat. Never raises.
 
         summaries are compaction entries for the chat's older messages, saved beside them (see add_summaries).
@@ -536,11 +529,10 @@ class Recorder:
         try:
             new = self.chat is None
             if new:
-                self.chat = new_chat(  # it starts in the language of its first turn, also after /reset
-                    model=self.model, language=language, source="terminal",
-                    settings=self.settings, replay_of=self.replay_of,
+                self.chat = new_chat(
+                    model=self.model, source="terminal", settings=self.settings, replay_of=self.replay_of,
                 )
-            add_turn(self.chat, prompt, reply, language=language, lookup=lookup, truncated=truncated)
+            add_turn(self.chat, prompt, reply, lookup=lookup, truncated=truncated)
             add_summaries(self.chat, summaries)
             save_chat(self.directory, self.chat, new=new or not self.written, written=self.written)
             self.written = True
@@ -564,6 +556,5 @@ def recorder_for(args):
         "think": getattr(args, "think", None),
     }
     return Recorder(
-        directory, model=getattr(args, "model", None), language=getattr(args, "language", "en"),
-        settings=settings, replay_of=getattr(args, "replay_of", None),
+        directory, model=getattr(args, "model", None), settings=settings, replay_of=getattr(args, "replay_of", None),
     )
