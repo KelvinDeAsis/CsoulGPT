@@ -14,8 +14,10 @@ from unittest.mock import Mock, patch
 
 import chat_store
 from chat_store import ChatStoreError
-from local_chat import DEFAULT_MODEL, ReplyTruncated, chat
+from csoulgpt import compaction
+from local_chat import DEFAULT_MODEL, MEMORY_HEADER, ReplyTruncated, SummaryCache, chat, chat_messages
 from terminal_input import PASTE_COMMAND, PASTE_END
+from test_compaction import FakeSummarizer, tag, words
 
 
 LANGUAGES = ("en", "es", "zh", "pt")
@@ -487,6 +489,74 @@ class TurnTests(TempDirTests):
         self.assertGreater(saved["updated"], "2000-01-01T00:00:00Z")
 
 
+VALID_ENTRY = {"key": "a" * 64, "model": "m", "start": 0, "end": 3, "text": "They discussed alpha.", "version": 1}
+
+
+class SummaryStoreTests(TempDirTests):
+    def test_well_formed_entries_are_read_and_the_rest_ignored(self):
+        saved = self.make(("Hi", "Hello"))
+        saved["summaries"] = [
+            VALID_ENTRY, "junk", None, 5, {}, {**VALID_ENTRY, "key": "short"}, {**VALID_ENTRY, "key": "A" * 64},
+            {**VALID_ENTRY, "model": 3}, {**VALID_ENTRY, "text": "  "}, {**VALID_ENTRY, "text": 7},
+            {**VALID_ENTRY, "start": -1}, {**VALID_ENTRY, "start": 3}, {**VALID_ENTRY, "end": 2.5}, {**VALID_ENTRY, "start": True},
+        ]
+        self.assertEqual(chat_store.valid_summaries(saved), [VALID_ENTRY])
+
+    def test_a_damaged_summaries_field_never_makes_a_chat_unreadable(self):
+        for damaged in ("junk", 5, None, {"key": "x"}, ["junk"], [[]], [{"key": 1, "start": "a"}]):
+            with self.subTest(damaged=damaged):
+                saved = self.make(("Hi", "Hello"))
+                saved["summaries"] = damaged
+                chat_store.save_chat(self.dir, saved, new=True)
+                loaded = chat_store.load_chat(self.dir, saved["id"])
+                self.assertEqual(loaded["messages"], saved["messages"])
+                self.assertEqual(chat_store.valid_summaries(loaded), [])
+                self.assertEqual([item["id"] for item in chat_store.list_chats(self.dir)].count(saved["id"]), 1)
+                chat_store.delete_chat(self.dir, saved["id"])
+
+    def test_a_chat_without_the_field_has_none_and_the_field_is_optional(self):
+        saved = self.make(("Hi", "Hello"))
+        self.assertNotIn("summaries", saved)
+        self.assertEqual(chat_store.valid_summaries(saved), [])
+        self.assertEqual(chat_store.valid_summaries("not a chat"), [])
+
+    def test_add_summaries_dedupes_by_key_and_never_touches_the_messages(self):
+        saved = self.make(("Hi", "Hello"), ("More", "Sure"))
+        before = json.dumps(saved["messages"], sort_keys=True)
+        other = {**VALID_ENTRY, "key": "b" * 64, "start": 3, "end": 5}
+        self.assertEqual(chat_store.add_summaries(saved, [VALID_ENTRY, other, VALID_ENTRY, "junk", {**VALID_ENTRY, "key": "x"}]), 2)
+        self.assertEqual(chat_store.add_summaries(saved, [VALID_ENTRY, other]), 0)
+        self.assertEqual(saved["summaries"], [VALID_ENTRY, other])
+        self.assertEqual(json.dumps(saved["messages"], sort_keys=True), before)
+        saved["summaries"] = "damaged"
+        self.assertEqual(chat_store.add_summaries(saved, [VALID_ENTRY]), 1)
+        self.assertEqual(saved["summaries"], [VALID_ENTRY])
+
+    def test_the_entries_are_copied(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.add_summaries(saved, [VALID_ENTRY])
+        saved["summaries"][0]["text"] = "changed"
+        self.assertEqual(VALID_ENTRY["text"], "They discussed alpha.")
+
+    def test_summaries_are_saved_with_the_chat_and_a_later_save_keeps_them(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.add_summaries(saved, [VALID_ENTRY])
+        chat_store.save_chat(self.dir, saved, new=True)
+        loaded = chat_store.load_chat(self.dir, saved["id"])
+        chat_store.add_turn(loaded, "Next", "Sure", language="en")
+        chat_store.save_chat(self.dir, loaded)
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["summaries"], [VALID_ENTRY])
+
+    def test_the_recorder_saves_summaries_beside_the_messages(self):
+        recorder = chat_store.Recorder(self.dir, model="m", language="en", settings={})
+        recorder.record("Hi", "Hello", language="en")
+        recorder.record("More", "Sure", language="en", summaries=[VALID_ENTRY, "junk"])
+        recorder.record("Again", "Yes", language="en", summaries=[VALID_ENTRY])
+        loaded = chat_store.load_chat(self.dir, recorder.chat["id"])
+        self.assertEqual(loaded["summaries"], [VALID_ENTRY])
+        self.assertEqual([m["content"] for m in loaded["messages"]], ["Hi", "Hello", "More", "Sure", "Again", "Yes"])
+
+
 class ReplayInputsTests(TempDirTests):
     def inputs(self, *turns, language="en", **kwargs):
         saved = self.make(language=language)
@@ -652,6 +722,7 @@ class TerminalChatTests(TempDirTests):
     def setUp(self):
         super().setUp()
         self.errors = io.StringIO()
+        self.messages = []  # every request run_chat sent
 
     def run_chat(self, inputs, args, replies=()):
         sent = []
@@ -659,6 +730,7 @@ class TerminalChatTests(TempDirTests):
 
         def stream(args, messages, **_):
             sent.append(messages[-1]["content"])
+            self.messages.append(messages)
             text = next(replies, "Reply")
             yield text or "Part"
             if text is None:
@@ -797,6 +869,115 @@ class TerminalChatTests(TempDirTests):
         self.assertFalse(self.dir.exists())
 
 
+    def long_chat(self, turns=30, **extra):
+        """Prompts and replies long enough that the whole chat no longer fits, and arguments for them."""
+        prompts = [f"Question about {tag(100 + n)}" for n in range(turns)]
+        replies = [words(tag(n), 1400) for n in range(turns)]
+        return prompts, replies, terminal_args(chats=self.dir, **extra)
+
+    def compacting(self, **extra):
+        return {"compact": True, "summarizer": FakeSummarizer(), "compaction_cache": SummaryCache(), **extra}
+
+    def test_a_long_chat_is_summarized_with_a_notice_and_the_summaries_are_saved(self):
+        prompts, replies, args = self.long_chat(**self.compacting())
+        sent, output, _ = self.run_chat([*prompts, "/exit"], args, replies)
+        self.assertEqual(sent, prompts)
+        self.assertGreaterEqual(output.count("Summarizing earlier messages…"), 1)
+        notice = output.index("Summarizing earlier messages…")
+        self.assertLess(notice, output.index("Bot> ", notice))
+        self.assertNotIn("Bot> ", output[output.rindex("\n", 0, notice) + 1:notice])  # printed before that turn's reply
+        (saved,) = self.saved()
+        # The saved messages are the whole conversation, untouched.
+        self.assertEqual([m["content"] for m in saved["messages"]], [text for pair in zip(prompts, replies) for text in pair])
+        self.assertTrue(chat_store.valid_summaries(saved))
+        self.assertEqual(len(compaction.stored_summaries(saved, DEFAULT_MODEL, chat_store.valid_summaries)), len(saved["summaries"]))
+        # The last request carries the record of the older messages and fewer exchanges word for word.
+        last = self.messages[-1]
+        self.assertTrue(last[1]["content"].startswith(MEMORY_HEADER))
+        self.assertLess(len(last), len(saved["messages"]))
+
+    def test_no_compact_keeps_todays_trimmed_history_and_saves_no_summaries(self):
+        prompts, replies, args = self.long_chat(compact=False, summarizer=FakeSummarizer())
+        sent, output, _ = self.run_chat([*prompts, "/exit"], args, replies)
+        self.assertNotIn("Summarizing", output)
+        self.assertEqual(args.summarizer.calls, [])
+        (saved,) = self.saved()
+        self.assertNotIn("summaries", saved)
+        self.assertEqual(len(saved["messages"]), 2 * len(prompts))
+        for messages in self.messages:
+            self.assertEqual([m["role"] for m in messages if m["role"] == "system"], ["system"])
+        self.assertLess(len(self.messages[-1]), len(saved["messages"]))  # old exchanges were dropped, as before
+        self.assertNotIn(prompts[0], [message["content"] for message in self.messages[-1]])
+
+    def test_the_whole_history_is_kept_with_compaction_and_trimmed_without(self):
+        kept = {}
+        for compact in (True, False):
+            lengths = []
+
+            def spy(history, *rest, **keywords):
+                lengths.append(len(history))
+                return real(history, *rest, **keywords)
+
+            real = chat_messages
+            prompts, replies, args = self.long_chat(**(self.compacting() if compact else {"compact": False}))
+            with patch("csoulgpt.terminal.chat_messages", side_effect=spy):
+                self.run_chat([*prompts, "/exit"], args, replies)
+            kept[compact] = lengths
+            for saved in self.saved():
+                chat_store.delete_chat(self.dir, saved["id"])
+        self.assertEqual(kept[True], list(range(0, 2 * len(kept[True]), 2)))
+        self.assertLess(max(kept[False]), 2 * (len(kept[False]) - 1))  # the trimmed history stopped growing
+
+    def test_a_chat_that_fits_is_not_summarized(self):
+        args = terminal_args(chats=self.dir, **self.compacting())
+        sent, output, _ = self.run_chat(["One", "Two", "Three", "/exit"], args)
+        self.assertEqual(args.summarizer.calls, [])
+        self.assertNotIn("Summarizing", output)
+        self.assertEqual(self.saved()[0].get("summaries"), None)
+        self.assertTrue(all(len(messages) <= 6 and messages[1]["role"] != "system" for messages in self.messages))
+
+    def test_stop_during_summarizing_cancels_the_turn_and_saves_nothing_of_it(self):
+        calls = []
+
+        def interrupted(args, messages, **_):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            return "They discussed alpha."
+
+        prompts, replies, args = self.long_chat(**self.compacting(summarizer=interrupted))
+        self.run_chat([*prompts, "/exit"], args, replies)
+        self.assertIn("Reply cancelled.", self.errors.getvalue())
+        (saved,) = self.saved()
+        self.assertEqual(len(saved["messages"]), 2 * (len(prompts) - 1))  # the cancelled prompt is not in the chat
+        self.assertTrue(chat_store.valid_summaries(saved))  # the next turn tried again and succeeded
+
+    def test_summaries_that_no_longer_match_the_saved_messages_are_not_written(self):
+        prompts, replies, args = self.long_chat(**self.compacting())
+        wrong = {**VALID_ENTRY, "end": 3}
+        with patch.object(compaction.Compaction, "unsaved", return_value=[wrong]):
+            self.run_chat([*prompts, "/exit"], args, replies)
+        (saved,) = self.saved()
+        self.assertNotIn("summaries", saved)
+
+    def test_saved_summaries_are_reused_when_a_chat_continues(self):
+        prompts, replies, args = self.long_chat(**self.compacting())
+        self.run_chat([*prompts[:20], "/exit"], args, replies)
+        (saved,) = self.saved()
+        calls = len(args.summarizer.calls)
+        self.assertGreater(calls, 0)
+        # A second session for the same chat: a fresh cache, but the saved summaries cover the start.
+        (first_id,) = [item["id"] for item in chat_store.list_chats(self.dir)]
+        self.assertEqual(first_id, saved["id"])
+        fresh = SimpleNamespace(**{**vars(args), "compaction_cache": SummaryCache(), "summarizer": FakeSummarizer()})
+        view = compaction.prepare(
+            [{"role": m["role"], "content": m["content"]} for m in saved["messages"]], 0, args=fresh,
+            store_summaries=compaction.stored_summaries(saved, DEFAULT_MODEL, chat_store.valid_summaries),
+        )
+        self.assertEqual(fresh.summarizer.calls, [])
+        self.assertTrue(view.summaries)
+
+
 class BrowserTests(TempDirTests):
     HOST = "127.0.0.1:8000"
 
@@ -805,7 +986,7 @@ class BrowserTests(TempDirTests):
             prompt=None, model="m", max_tokens=256, temperature=0.7, think=True, **{"chats": self.dir, **extra},
         )
 
-    def request(self, method, path, payload=None, args=None, headers=None):
+    def request(self, method, path, payload=None, args=None, headers=None, gone=False):
         from browser_chat import ChatHandler
 
         body = json.dumps(payload).encode() if payload is not None else b""
@@ -819,7 +1000,7 @@ class BrowserTests(TempDirTests):
         client.sendall.side_effect = output.write
         if not hasattr(self, "server"):
             self.server = SimpleNamespace(server_port=8000)
-        with patch.object(ChatHandler, "client_gone", Mock(return_value=False)):
+        with patch.object(ChatHandler, "client_gone", Mock(return_value=gone)):
             ChatHandler(client, ("127.0.0.1", 1234), self.server, args=args or self.args())
         head, _, content = output.getvalue().partition(b"\r\n\r\n")
         status = int(re.match(rb"HTTP/1\.\d (\d+)", head).group(1))
@@ -1194,6 +1375,145 @@ class BrowserTests(TempDirTests):
         (self.dir / "20260101-000000-aaaaaa.json").write_text('{"not": "a chat"}', encoding="utf-8")
         self.assertEqual(self.request("DELETE", "/api/chats/20260101-000000-aaaaaa")[0], 404)
         self.assertTrue((self.dir / "20260101-000000-aaaaaa.json").exists())
+
+
+    # Compaction in the browser.
+
+    def long_saved_chat(self, turns=22):
+        saved = chat_store.new_chat(model="m", language="en", source="browser")
+        for n in range(turns):
+            chat_store.add_turn(saved, f"Question about {tag(100 + n)}", words(tag(n), 1400), language="en")
+        chat_store.save_chat(self.dir, saved, new=True)
+        return saved
+
+    def compacting_args(self, summarizer=None, **extra):
+        summarizer = summarizer or FakeSummarizer(lambda messages, unsupported: f"They discussed {messages[1]['content'].split()[0]}.")
+        return self.args(compact=True, summarizer=summarizer, compaction_cache=SummaryCache(), **extra)
+
+    @staticmethod
+    def page_history(saved, offset=0):
+        return [{"role": m["role"], "content": m["content"]} for m in saved["messages"]][offset:]
+
+    def post_seen(self, payload, args, gone=False):
+        """Post a chat request and return (events, the messages that went to the model, or None)."""
+        seen = []
+
+        def stream(_args, messages, **__):
+            seen.append(messages)
+            yield "ok"
+
+        with patch("browser_chat.stream_reply", side_effect=stream), patch("browser_chat.APPROVED_LANGUAGES", LANGUAGES):
+            status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args, gone=gone)
+        self.assertEqual(status, 200)
+        return [json.loads(line) for line in content.splitlines()], (seen[0] if seen else None)
+
+    def test_compacting_is_announced_before_the_reply_and_the_summaries_are_saved_beside_untouched_messages(self):
+        saved = self.long_saved_chat()
+        before = json.dumps(saved["messages"], sort_keys=True)
+        args = self.compacting_args()
+        events, messages = self.post_seen({"prompt": "Next", "history": self.page_history(saved), "chat": saved["id"]}, args)
+        self.assertEqual(events[0], {"status": "compacting"})
+        self.assertEqual([next(iter(event)) for event in events], ["status", "text", "done"])
+        self.assertEqual(events[-1], {"done": True, "chat": saved["id"]})
+        self.assertTrue(messages[1]["content"].startswith(MEMORY_HEADER))
+        reloaded = chat_store.load_chat(self.dir, saved["id"])
+        self.assertEqual(json.dumps(reloaded["messages"][:-2], sort_keys=True), before)
+        self.assertEqual([m["content"] for m in reloaded["messages"][-2:]], ["Next", "ok"])
+        entries = chat_store.valid_summaries(reloaded)
+        self.assertEqual(len(entries), len(args.summarizer.calls))
+        self.assertEqual(len(compaction.stored_summaries(reloaded, "m", chat_store.valid_summaries)), len(entries))
+
+    def test_nothing_is_announced_or_saved_when_the_chat_fits_or_compaction_is_off(self):
+        saved = self.long_saved_chat(turns=3)
+        events, messages = self.post_seen(
+            {"prompt": "Next", "history": self.page_history(saved), "chat": saved["id"]}, self.compacting_args(),
+        )
+        self.assertEqual([next(iter(event)) for event in events], ["text", "done"])
+        self.assertEqual(len(messages), 1 + 6 + 1)
+        long = self.long_saved_chat()
+        off = self.args(summarizer=FakeSummarizer())
+        events, messages = self.post_seen({"prompt": "Next", "history": self.page_history(long), "chat": long["id"]}, off)
+        self.assertEqual([next(iter(event)) for event in events], ["text", "done"])
+        self.assertEqual(off.summarizer.calls, [])
+        self.assertNotIn("summaries", chat_store.load_chat(self.dir, long["id"]))
+        self.assertFalse(any(m["content"].startswith(MEMORY_HEADER) for m in messages))
+
+    def test_a_chat_that_is_not_saved_is_still_compacted(self):
+        saved = self.long_saved_chat()
+        args = self.compacting_args(chats=None)
+        events, messages = self.post_seen({"prompt": "Next", "history": self.page_history(saved)}, args)
+        self.assertEqual(events[0], {"status": "compacting"})
+        self.assertEqual(events[-1], {"done": True})
+        self.assertTrue(messages[1]["content"].startswith(MEMORY_HEADER))
+
+    def test_history_offset_is_validated(self):
+        error = [{"error": "The message could not be read or was too large. Try a shorter message."}]
+        with patch("browser_chat.stream_reply") as stream:
+            for offset in (1, 3, -2, 2.0, "2", True, None, [2]):
+                with self.subTest(offset=offset):
+                    status, _, content = self.request("POST", "/api/chat", {"prompt": "Hi", "history": [], "history_offset": offset})
+                    self.assertEqual([json.loads(line) for line in content.splitlines()], error)
+            stream.assert_not_called()
+        for offset in (0, 2, 10, 1000):
+            with self.subTest(offset=offset):
+                events = self.post({"prompt": "Hi", "history_offset": offset})
+                self.assertEqual(events[0], {"text": "ok"})
+
+    def test_a_page_that_left_out_old_messages_still_gets_the_saved_summaries(self):
+        saved = self.long_saved_chat()
+        args = self.compacting_args()
+        self.post_seen({"prompt": "Next", "history": self.page_history(saved), "chat": saved["id"]}, args)
+        reloaded = chat_store.load_chat(self.dir, saved["id"])
+        entries = chat_store.valid_summaries(reloaded)
+        first = min(entries, key=lambda entry: entry["start"])
+        offset = 2 * first["end"]
+        later = self.compacting_args()
+        events, messages = self.post_seen(
+            {"prompt": "Again", "history": self.page_history(reloaded, offset), "history_offset": offset, "chat": saved["id"]}, later,
+        )
+        self.assertIn(first["text"], messages[1]["content"])
+        asked = [call[0]["content"] for call, _ in later.summarizer.calls]
+        self.assertNotIn(reloaded["messages"][0]["content"], asked)
+        # Only the page's own part was summarized again, and what was saved is still all there.
+        self.assertGreaterEqual(len(chat_store.valid_summaries(chat_store.load_chat(self.dir, saved["id"]))), len(entries))
+
+    def test_summaries_of_messages_that_differ_from_the_saved_chat_are_not_written(self):
+        saved = self.long_saved_chat()
+        history = self.page_history(saved)
+        history[0] = {**history[0], "content": "A question that was edited"}
+        args = self.compacting_args()
+        self.post_seen({"prompt": "Next", "history": history, "chat": saved["id"]}, args)
+        reloaded = chat_store.load_chat(self.dir, saved["id"])
+        entries = chat_store.valid_summaries(reloaded)
+        self.assertTrue(entries)
+        self.assertNotIn(0, [entry["start"] for entry in entries])  # the chunk with the edited message
+        self.assertEqual(reloaded["messages"][0]["content"], saved["messages"][0]["content"])
+
+    def test_malformed_summaries_in_a_saved_chat_are_ignored(self):
+        saved = self.long_saved_chat()
+        saved["summaries"] = ["junk", {"key": 5}, {**VALID_ENTRY, "text": None}, None]
+        chat_store.save_chat(self.dir, saved)
+        status, _, content = self.request("GET", f"/api/chats/{saved['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(content)["messages"]), len(saved["messages"]))
+        events, messages = self.post_seen(
+            {"prompt": "Next", "history": self.page_history(saved), "chat": saved["id"]}, self.compacting_args(),
+        )
+        self.assertEqual(events[-1], {"done": True, "chat": saved["id"]})
+        entries = chat_store.valid_summaries(chat_store.load_chat(self.dir, saved["id"]))
+        self.assertTrue(entries)
+
+    def test_stopping_during_summarizing_sends_nothing_and_saves_nothing(self):
+        saved = self.long_saved_chat()
+        args = self.compacting_args()
+        events, messages = self.post_seen(
+            {"prompt": "Next", "history": self.page_history(saved), "chat": saved["id"]}, args, gone=True,
+        )
+        self.assertEqual(events, [])
+        self.assertIsNone(messages)
+        self.assertEqual(args.summarizer.calls, [])
+        self.assertEqual(len(args.compaction_cache), 0)
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"]), saved)
 
 
 class CommandLineTests(TempDirTests):

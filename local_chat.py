@@ -11,6 +11,7 @@ local_chat.stream_reply, for example, still changes the function the terminal ch
 import sys
 import types
 
+import csoulgpt.compaction
 import csoulgpt.errors
 import csoulgpt.language
 import csoulgpt.ollama
@@ -20,7 +21,8 @@ import csoulgpt.terminal
 
 
 MODULES = (
-    csoulgpt.errors, csoulgpt.language, csoulgpt.prompts, csoulgpt.ollama, csoulgpt.replies, csoulgpt.terminal,
+    csoulgpt.errors, csoulgpt.language, csoulgpt.prompts, csoulgpt.ollama, csoulgpt.replies, csoulgpt.compaction,
+    csoulgpt.terminal,
 )
 _MISSING = object()
 

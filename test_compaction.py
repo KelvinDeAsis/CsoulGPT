@@ -1,0 +1,1069 @@
+"""Tests for automatic compaction: chunks, pins, the check, the cache, cancelling, and the messages sent."""
+
+from contextlib import contextmanager
+import io
+import json
+import random
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from http.client import HTTPConnection
+
+import chat_store
+import knowledge
+from csoulgpt import compaction
+from csoulgpt.compaction import (
+    CHUNK_TOKENS, PIN_SHARE, SUMMARY_SHARE, TARGET, TRIGGER, Compaction, Summary, SummaryCache, closed_chunks,
+    exchange_costs, history_room, matching_entries, pinned_sentences, prepare, stored_summaries, summary_key,
+    unsupported_items,
+)
+from csoulgpt.errors import ChatError, ReplyCancelled
+from csoulgpt.language import language_request, name_note, needs_reminder, translation_task, user_name
+from csoulgpt.prompts import (
+    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, MESSAGE_TOO_LONG, _build_messages, language_reminder,
+    lookup_messages, message_cost, system_prompt, translation_note,
+)
+
+
+# What main (68a27e3) did, copied word for word: with compaction off or not needed, the messages must be the same.
+def legacy_build_messages(history, prompt, max_tokens, partial, *, model, language, excerpts=""):
+    """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
+
+    Language checks read the user's own words, never the excerpts.
+    """
+    # A translation, also when continued; a lookup asks a question instead.
+    translation = None if excerpts else translation_task(history, prompt)
+    system = {"role": "system", "content": system_prompt(model, language, translation and translation.target)}
+    reminder = language_reminder(language)
+    latest = [{"role": "user", "content": prompt}]
+    if partial is not None:
+        latest.extend([
+            {"role": "assistant", "content": partial},
+            {"role": "user", "content": CONTINUE_PROMPT},
+        ])
+    own_words = list(latest)
+    # The whole history is read, so the name stays known after its exchange is trimmed below.
+    name = user_name([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
+    if name:
+        system["content"] += " " + name_note(name, language)
+    if excerpts:
+        system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
+        latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}
+    remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
+    remaining -= sum(message_cost(message) for message in latest)
+    if remaining < 0:  # spares a huge message the language scan below
+        raise ChatError(MESSAGE_TOO_LONG)
+    # A request for another language, direct or pasted, is answered by the reminder coming after it.
+    request = language_request(prompt) if partial is None else None
+    switching = request is not None and request.code != language
+    note = translation_note(translation, language) if translation else None
+    if translation and translation.target != language:
+        # The note says which language to write in, and the reminder would contradict it.
+        reminder = note
+        switching = True
+    elif note is not None:
+        remaining -= message_cost(note)
+    reminded = switching or needs_reminder(language, own_words)
+    if reminded:
+        remaining -= message_cost(reminder)
+    if remaining < 0:
+        raise ChatError(MESSAGE_TOO_LONG)
+    start = len(history)
+    while start:
+        exchange = history[start - 2], history[start - 1]
+        exchange_cost = sum(message_cost(message) for message in exchange)
+        # The first kept exchange that needs the reminder must also make room for it.
+        triggers = not reminded and needs_reminder(language, exchange)
+        if triggers:
+            exchange_cost += message_cost(reminder)
+        if exchange_cost > remaining:
+            break
+        remaining -= exchange_cost
+        reminded = reminded or triggers
+        start -= 2
+    if reminded:
+        latest.insert(len(latest) if switching else -1, reminder)
+    if note is not None and note is not reminder:
+        latest.append(note)
+    return [system, *history[start:], *latest]
+
+
+MODEL = "test-model"
+SUMMARY = "They discussed alpha and beta."
+
+
+def tag(index):
+    """A unique lowercase word, so no two messages are alike and none holds a digit."""
+    letters = ""
+    index += 26
+    while index:
+        index, rest = divmod(index, 26)
+        letters += chr(97 + rest)
+    return "tag" + letters
+
+
+UNIT = "alpha beta gamma delta. "
+UNIT_COST = message_cost({"content": UNIT * 100}) / 100
+
+
+def words(label, tokens):
+    """A message of letters and full stops only, whose estimated cost is at least `tokens`."""
+    text = f"{label} " + UNIT * int(tokens / UNIT_COST)
+    while message_cost({"content": text}) < tokens:
+        text += UNIT
+    return text.strip()
+
+
+def conversation_of(count, tokens=CHUNK_TOKENS // 4, first=0):
+    """`count` exchanges whose messages each cost about tokens / 2, each unlike any other."""
+    history = []
+    for index in range(first, first + count):
+        history.append({"role": "user", "content": words(tag(2 * index), tokens // 2)})
+        history.append({"role": "assistant", "content": words(tag(2 * index + 1), tokens // 2)})
+    return history
+
+
+class FakeSummarizer:
+    """Stands in for the model: records what it was given and returns text."""
+
+    def __init__(self, reply=SUMMARY):
+        self.reply = reply
+        self.calls = []
+
+    def __call__(self, args, messages, *, unsupported=(), cancelled=None):
+        self.calls.append((list(messages), tuple(unsupported)))
+        return self.reply(messages, unsupported) if callable(self.reply) else self.reply
+
+
+def arguments(summarizer=None, **changes):
+    values = dict(
+        model=MODEL, max_tokens=2048, compact=True, summarizer=summarizer or FakeSummarizer(),
+        compaction_cache=SummaryCache(),
+    )
+    return SimpleNamespace(**{**values, **changes})
+
+
+def over_trigger(args, extra=0):
+    """A history just past the trigger (and so with closed chunks to summarize)."""
+    room = history_room(args)
+    history = []
+    while sum(exchange_costs(history)) <= TRIGGER * room + extra:
+        history += conversation_of(1, first=len(history) // 2)
+    return history
+
+
+class LegacyEquivalenceTests(unittest.TestCase):
+    """With compaction off, or on but not needed, what is sent is exactly what main sent."""
+
+    def scenarios(self):
+        rng = random.Random(7)
+        units = ["Más texto sobre el café y la lluvia. ", "关于茶和天气的一些话。", "plain English about tea. "]
+        for language in ("en", "es", "zh"):
+            for exchanges, size in ((0, 0), (3, 40), (12, 900), (30, 1000)):
+                history = []
+                for index in range(exchanges):
+                    unit = rng.choice(units)
+                    user = ("My name is Riley. " + unit) if index == 1 else unit
+                    history.append({"role": "user", "content": user * (size // 20 + 1)})
+                    history.append({"role": "assistant", "content": unit * (size // 15 + 1)})
+                for prompt, partial, excerpts in (
+                    ("What is my name?", None, ""), ("Keep going", "A cut-off reply", ""),
+                    ("Translate this into Spanish: good morning", None, ""), ("Reply in Chinese please", None, ""),
+                    ("Who wrote it?", None, "[1] Title: some text"),
+                ):
+                    yield language, history, prompt, partial, excerpts
+
+    def check(self, options):
+        count = 0
+        trimmed = False
+        for language, history, prompt, partial, excerpts in self.scenarios():
+            keywords = dict(model=MODEL, language=language, excerpts=excerpts)
+            with self.subTest(language=language, history=len(history), prompt=prompt):
+                try:
+                    expected = legacy_build_messages(history, prompt, 2048, partial, **keywords)
+                except ChatError as error:
+                    with self.assertRaises(ChatError) as caught:
+                        _build_messages(history, prompt, 2048, partial, **keywords, **options(history))
+                    self.assertEqual(str(caught.exception), str(error))
+                    continue
+                actual = _build_messages(history, prompt, 2048, partial, **keywords, **options(history))
+                self.assertEqual(json.dumps(actual, sort_keys=True), json.dumps(expected, sort_keys=True))
+                count += 1
+                trimmed = trimmed or len(expected) - 1 < len(history)
+        self.assertGreater(count, 30)
+        self.assertTrue(trimmed, "some scenario should be long enough for main to trim it")
+
+    def test_no_memory_matches_main(self):
+        self.check(lambda history: {})
+
+    def test_a_view_that_covers_nothing_matches_main(self):
+        self.check(lambda history: {"memory": Compaction()})
+
+    def test_prepare_under_the_trigger_matches_main(self):
+        def under(history):
+            memory = prepare(history, 0, args=arguments())
+            if memory.active:  # the long scenarios are over the trigger on purpose; main trims those
+                return {}
+            return {"memory": memory}
+
+        self.check(under)
+
+    def test_prepare_with_compaction_off_returns_nothing(self):
+        summarizer = FakeSummarizer()
+        self.assertIsNone(prepare(over_trigger(arguments()), 0, args=arguments(summarizer, compact=False)))
+        self.assertEqual(summarizer.calls, [])
+        self.assertIsNone(prepare(over_trigger(arguments()), 0, args=SimpleNamespace(model=MODEL, max_tokens=2048)))
+
+
+class TriggerTests(unittest.TestCase):
+    def test_just_under_the_trigger_does_not_summarize_and_just_over_does(self):
+        args = arguments()
+        room = history_room(args)
+        history = []
+        while True:
+            following = conversation_of(1, first=len(history) // 2)
+            if sum(exchange_costs(history + following)) > TRIGGER * room:
+                break
+            history += following
+        self.assertLessEqual(sum(exchange_costs(history)), TRIGGER * room)
+        under = prepare(history, 0, args=args)
+        self.assertEqual(args.summarizer.calls, [])
+        self.assertFalse(under.active)
+        over = prepare(history + following, 0, args=args)
+        self.assertTrue(args.summarizer.calls)
+        self.assertTrue(over.active)
+
+    def test_compacts_down_to_the_target_and_no_further(self):
+        args = arguments()
+        history = over_trigger(args, extra=4 * CHUNK_TOKENS)
+        view = prepare(history, 0, args=args)
+        room = history_room(args)
+        costs = exchange_costs(history)
+        recall = view.message(history, room=room, available=room)
+        self.assertLessEqual(sum(costs[view.covered_until:]) + message_cost(recall), TARGET * room)
+        # One chunk fewer would have missed the target.
+        earlier = [chunk for chunk in closed_chunks(history, 0, 0, MODEL) if chunk.end < view.covered_until][-1].end
+        shorter = Compaction(covered_until=earlier, summaries=view.summaries[:-1])
+        self.assertGreater(sum(costs[earlier:]) + message_cost(shorter.message(history, room=room, available=room)), TARGET * room)
+
+    def test_the_newest_exchange_is_never_summarized_even_when_it_alone_is_over_the_trigger(self):
+        args = arguments()
+        room = history_room(args)
+        history = conversation_of(12)
+        paste = {"role": "user", "content": words("pasted", int(TRIGGER * room) + 500)}
+        history += [paste, {"role": "assistant", "content": "ok"}]
+        view = prepare(history, 0, args=args)
+        sent = [message for call, _ in args.summarizer.calls for message in call]
+        self.assertTrue(sent)
+        self.assertNotIn(paste, sent)
+        self.assertLessEqual(view.covered_until, len(history) // 2 - 1)
+
+    def test_a_chat_with_nothing_old_enough_to_summarize_is_left_alone(self):
+        args = arguments()
+        huge = [{"role": "user", "content": words("pasted", 3 * CHUNK_TOKENS)}, {"role": "assistant", "content": "ok"}]
+        view = prepare(huge, 0, args=args)
+        self.assertFalse(view.active)
+        self.assertEqual(args.summarizer.calls, [])
+
+    def test_status_is_announced_once_before_the_first_summary(self):
+        order = []
+        args = arguments(FakeSummarizer(lambda messages, unsupported: order.append("summary") or SUMMARY))
+        prepare(over_trigger(args, extra=3 * CHUNK_TOKENS), 0, args=args, on_status=order.append)
+        self.assertEqual(order[0], "compacting")
+        self.assertEqual(order.count("compacting"), 1)
+        self.assertGreater(order.count("summary"), 1)
+
+    def test_no_status_when_every_summary_is_already_known(self):
+        args = arguments()
+        history = over_trigger(args)
+        prepare(history, 0, args=args)
+        order = []
+        prepare(history, 0, args=args, on_status=order.append)
+        self.assertEqual(order, [])
+
+
+class ChunkTests(unittest.TestCase):
+    def test_boundaries_do_not_move_when_exchanges_are_appended(self):
+        history = conversation_of(40)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        self.assertGreater(len(chunks), 2)
+        for extra in (1, 2, 7):
+            longer = closed_chunks(history + conversation_of(extra, first=40), 0, 0, MODEL)
+            self.assertEqual(longer[:len(chunks)], chunks)
+
+    def test_a_chunk_closes_at_its_cost_and_the_newest_exchange_is_outside_every_chunk(self):
+        history = conversation_of(20)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        costs = exchange_costs(history)
+        for chunk in chunks:
+            total = sum(costs[chunk.start:chunk.end])
+            self.assertGreaterEqual(total, CHUNK_TOKENS)
+            self.assertLess(total - costs[chunk.end - 1], CHUNK_TOKENS)
+        self.assertLessEqual(chunks[-1].end, 19)
+        self.assertEqual([c.start for c in chunks[1:]], [c.end for c in chunks[:-1]])
+
+    def test_the_key_ignores_language_and_prompt_but_not_model_or_text(self):
+        messages = conversation_of(2)
+        self.assertEqual(summary_key("m", messages), summary_key("m", [dict(message) for message in messages]))
+        self.assertNotEqual(summary_key("m", messages), summary_key("other", messages))
+        self.assertNotEqual(summary_key("m", messages), summary_key("m", messages[:-1]))
+        self.assertNotEqual(summary_key("m", messages), summary_key("m", [*messages[:-1], {**messages[-1], "content": "x"}]))
+
+    def test_boundaries_match_across_a_browser_offset(self):
+        history = conversation_of(40)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        ends = [chunk.end for chunk in chunks]
+        for messages_left_out in (2, 4, 10):
+            base = messages_left_out // 2
+            first = min(end for end in ends if end >= base)  # an end a saved summary names
+            page = closed_chunks(history[messages_left_out:], base, first, MODEL)
+            self.assertEqual(page, [chunk for chunk in chunks if chunk.start >= first])
+
+    def test_a_saved_summary_covers_what_the_browser_left_out(self):
+        args = arguments()
+        history = over_trigger(args, extra=4 * CHUNK_TOKENS)
+        first = closed_chunks(history, 0, 0, MODEL)[0]
+        saved = Summary(first.key, MODEL, first.start, first.end, "SAVED SUMMARY text")
+        offset = first.end * 2
+        view = prepare(history[offset:], offset, args=args, store_summaries=[saved])
+        self.assertEqual(view.summaries[0], saved)
+        self.assertEqual(view.base, first.end)
+        asked = [tuple(call) for call, _ in args.summarizer.calls]
+        self.assertNotIn(first.messages, asked)
+        self.assertIn("SAVED SUMMARY text", view.message(history[offset:], room=history_room(args), available=10**6)["content"])
+
+    def test_the_browser_walk_lines_up_with_the_saved_boundaries(self):
+        args = arguments()
+        history = over_trigger(args, extra=6 * CHUNK_TOKENS)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        saved = [Summary(chunk.key, MODEL, chunk.start, chunk.end, f"saved {index}") for index, chunk in enumerate(chunks[:2])]
+        offset = 2 * (saved[0].end + 1)  # in the middle of the second saved chunk
+        view = prepare(history[offset:], offset, args=args, store_summaries=saved)
+        self.assertEqual(view.summaries[:2], saved)
+        later = [summary for summary in view.summaries[2:]]
+        self.assertTrue(later)
+        self.assertEqual([(s.start, s.end) for s in later], [(c.start, c.end) for c in chunks[2:2 + len(later)]])
+
+    def test_a_saved_summary_past_the_end_of_a_stale_tab_is_ignored(self):
+        # Another tab saved a summary of exchanges this tab has not got; the audit found an IndexError here.
+        args = arguments()
+        history = over_trigger(args, extra=6 * CHUNK_TOKENS)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        offset = 2 * chunks[0].end
+        stale = history[offset:2 * chunks[2].start]  # ends before the third chunk
+        far = Summary(chunks[2].key, MODEL, chunks[2].start, chunks[2].end, "FAR AHEAD")
+        view = prepare(stale, offset, args=args, store_summaries=[far])
+        self.assertNotIn("FAR AHEAD", [summary.text for summary in view.summaries])
+
+    def test_a_saved_summary_inside_the_history_from_other_messages_is_ignored(self):
+        args = arguments()
+        history = over_trigger(args, extra=6 * CHUNK_TOKENS)
+        chunks = closed_chunks(history, 0, 0, MODEL)
+        offset = 2 * chunks[0].end
+        changed = [*history]
+        index = 2 * chunks[1].start
+        changed[index] = {**changed[index], "content": "a different message from this tab"}
+        other = Summary(chunks[1].key, MODEL, chunks[1].start, chunks[1].end, "OTHER TAB")
+        view = prepare(changed[offset:], offset, args=args, store_summaries=[other])
+        self.assertNotIn("OTHER TAB", [summary.text for summary in view.summaries])
+
+    def test_a_saved_summary_starting_after_the_first_exchange_does_not_hide_it(self):
+        # The re-audit's case: the page starts at exchange 1 and the only saved summary covers exchanges 2-3.
+        args = arguments()
+        history = conversation_of(30)
+        later = Summary(summary_key(MODEL, history[4:8]), MODEL, 2, 4, "LATER")
+        view = prepare(history[2:], 2, args=args, store_summaries=[later])
+        self.assertEqual(view.base, 1)
+        self.assertNotIn("LATER", [summary.text for summary in view.summaries])
+        if view.summaries:  # the page's own chunks start at its first exchange, so exchange 1 is summarized
+            self.assertEqual(view.summaries[0].start, 1)
+        else:
+            self.assertEqual(view.covered_until, 1)
+
+    def overlap_view(self, offset, ranges, exchanges=30):
+        """prepare() for a page starting at message offset, with saved summaries over these exchange ranges."""
+        args = arguments()
+        history = conversation_of(exchanges)
+        saved = [
+            Summary(summary_key(MODEL, history[2 * start:2 * end]), MODEL, start, end, f"saved {start}-{end}")
+            for start, end in ranges
+        ]
+        return prepare(history[offset:], offset, args=args, store_summaries=saved)
+
+    def test_overlapping_saved_summaries_never_skip_exchanges(self):
+        # The second re-audit's case: page from exchange 3, saved [0,2), [1,5), [5,7).
+        view = self.overlap_view(6, [(0, 2), (1, 5), (5, 7)])
+        texts = [summary.text for summary in view.summaries]
+        self.assertIn("saved 1-5", texts)  # it covers the page's exchanges 3 and 4
+        self.assertNotIn("saved 0-2", texts)  # it overlaps the one that does
+        spans = [(summary.start, summary.end) for summary in view.summaries]
+        for (_, end), (start, _) in zip(spans, spans[1:]):
+            self.assertEqual(end, start)  # contiguous: nothing between them is lost
+
+    def test_the_choice_keeps_saved_facts_from_before_the_page(self):
+        # The third re-audit's case: page from exchange 3, saved [0,4), [2,6), [4,8).
+        view = self.overlap_view(6, [(0, 4), (2, 6), (4, 8)])
+        self.assertEqual(view.summaries[0].text, "saved 0-4")
+        self.assertNotIn("saved 2-6", [summary.text for summary in view.summaries])
+
+    def test_the_fourth_re_audit_cases_keep_the_most_before_the_page(self):
+        # Page from exchange 4: [0,4) alone keeps exchanges 0-3; the crossing [3,7) would keep only 3.
+        view = self.overlap_view(8, [(0, 4), (3, 7)])
+        self.assertEqual([summary.text for summary in view.summaries][:1], ["saved 0-4"])
+        # Page from exchange 7 with [6,10) crossing it: [1,3) and [3,6) keep more than [0,2) and [2,4).
+        view = self.overlap_view(14, [(0, 2), (2, 4), (1, 3), (3, 6), (6, 10)], exchanges=20)
+        kept = [(summary.start, summary.end) for summary in view.summaries if summary.start < 7]
+        self.assertEqual(sum(min(end, 7) - start for start, end in kept), 6)  # [0,2)+[2,4) would keep 5
+        self.assertEqual(kept[-1], (6, 10))
+
+    def test_the_choice_matches_brute_force(self):
+        from itertools import combinations
+        rng = random.Random(11)
+        for _ in range(300):
+            base = rng.randint(1, 6)
+            ranges = set()
+            for _ in range(rng.randint(1, 6)):
+                start = rng.randint(0, base + 2)
+                ranges.add((start, rng.randint(start + 1, base + 4)))
+            ranges = sorted(ranges)
+            # Brute force: the most exchanges before the page any valid choice keeps.
+            best = 0
+            for size in range(len(ranges) + 1):
+                for chosen in combinations(ranges, size):
+                    spans = sorted(chosen, key=lambda r: r[1])
+                    if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+                        continue  # overlapping
+                    if any(start >= base for start, _ in spans):
+                        continue  # starts inside the page
+                    if sum(end > base for _, end in spans) > 1 or any(end > base for _, end in spans[:-1]):
+                        continue  # at most one, the last, may cross the page's first exchange
+                    best = max(best, sum(min(end, base) - start for start, end in spans))
+            view = self.overlap_view(2 * base, ranges, exchanges=base + 8)
+            pre = [(s.start, s.end) for s in view.summaries if s.start < base]
+            self.assertEqual(sum(min(end, base) - start for start, end in pre), best, (base, ranges, pre))
+
+    def test_random_saved_summaries_never_leave_a_gap(self):
+        rng = random.Random(7)
+        for _ in range(400):
+            exchanges = rng.randint(8, 16)
+            offset = 2 * rng.randint(1, 5)
+            ranges = set()
+            for _ in range(rng.randint(1, 5)):
+                start = rng.randint(0, exchanges - 3)
+                ranges.add((start, rng.randint(start + 1, exchanges - 2)))
+            base = offset // 2
+            # Only what the browser would pass: ranges ending before the newest exchange.
+            ranges = [r for r in sorted(ranges) if r[1] <= exchanges - 1]
+            view = self.overlap_view(offset, ranges, exchanges=exchanges)
+            spans = [(summary.start, summary.end) for summary in view.summaries]
+            on_page = [span for span in spans if span[1] > base]
+            if on_page:
+                self.assertLessEqual(on_page[0][0], base, (offset, ranges, spans))
+            for (_, end), (start, _) in zip(on_page, on_page[1:]):
+                self.assertEqual(end, start, (offset, ranges, spans))
+            if on_page:
+                self.assertEqual(on_page[-1][1], view.covered_until, (offset, ranges, spans))
+            self.assertLessEqual(view.covered_until, exchanges - 1)
+
+    def test_the_crossing_summary_wins_whatever_the_saved_order(self):
+        for ranges in ([(2, 4), (0, 4)], [(0, 4), (2, 4)]):
+            with self.subTest(ranges=ranges):
+                view = self.overlap_view(2, ranges, exchanges=6)
+                self.assertEqual([summary.text for summary in view.summaries], ["saved 0-4"])
+                self.assertEqual(view.covered_until, 4)
+
+    def test_a_saved_summary_of_the_newest_exchange_is_ignored(self):
+        args = arguments()
+        history = conversation_of(6)
+        newest = Summary(summary_key(MODEL, history[8:12]), MODEL, 4, 6, "NEWEST")
+        view = prepare(history[2:], 2, args=args, store_summaries=[newest])
+        self.assertNotIn("NEWEST", [summary.text for summary in view.summaries])
+
+    def test_a_saved_summary_whose_text_changed_is_not_used(self):
+        args = arguments()
+        history = over_trigger(args)
+        first = closed_chunks(history, 0, 0, MODEL)[0]
+        wrong = Summary(summary_key(MODEL, history[:2]), MODEL, first.start, first.end, "WRONG")
+        view = prepare(history, 0, args=args, store_summaries=[wrong])
+        self.assertNotIn("WRONG", [summary.text for summary in view.summaries])
+
+
+class SummarizerCallTests(unittest.TestCase):
+    def test_the_summarizer_gets_only_raw_messages_and_each_key_once(self):
+        args = arguments()
+        history = over_trigger(args, extra=3 * CHUNK_TOKENS)
+        first = prepare(history, 0, args=args)
+        calls = len(args.summarizer.calls)
+        self.assertEqual(calls, len(first.summaries))
+        for messages, unsupported in args.summarizer.calls:
+            self.assertEqual(unsupported, ())
+            self.assertTrue(all(set(message) == {"role", "content"} and message["role"] != "system" for message in messages))
+            self.assertTrue(all(message in history for message in messages))
+        second = prepare(history, 0, args=args)
+        self.assertEqual(len(args.summarizer.calls), calls)
+        self.assertEqual(second.summaries, first.summaries)
+        self.assertGreater(second.stats.reused, 0)
+
+    def test_an_empty_or_over_long_summary_fails_and_says_why(self):
+        for text, reason in (("", "(empty)"), ("word " * (compaction.SUMMARY_MAX_WORDS + 1), "(too long)")):
+            with self.subTest(reason=reason):
+                args = arguments()
+                args.summarizer = lambda *_, **__: text
+                view = prepare(over_trigger(args, extra=3 * CHUNK_TOKENS), 0, args=args)
+                self.assertEqual(view.summaries, [])
+                self.assertGreater(view.stats.dropped, 0)
+                self.assertIn(reason, view.stats.unsupported)
+
+    def test_summaries_are_never_summarized(self):
+        args = arguments()
+        history = over_trigger(args, extra=3 * CHUNK_TOKENS)
+        prepare(history, 0, args=args)
+        prepare(history + conversation_of(6, first=len(history) // 2), 0, args=args)
+        seen = [message["content"] for messages, _ in args.summarizer.calls for message in messages]
+        self.assertNotIn(SUMMARY, seen)
+
+    def test_a_failed_summary_is_retried_once_and_then_remembered(self):
+        summarizer = FakeSummarizer("The user said 47 and Zanzibar.")
+        args = arguments(summarizer)
+        history = over_trigger(args)
+        view = prepare(history, 0, args=args)
+        first_chunk = closed_chunks(history, 0, 0, MODEL)[0]
+        self.assertEqual(summarizer.calls[0][1], ())
+        self.assertEqual(set(summarizer.calls[1][1]), {"47", "Zanzibar"})
+        self.assertGreaterEqual(view.stats.retried, 1)
+        self.assertEqual(args.compaction_cache.get(first_chunk.key), (True, None))
+        calls = len(summarizer.calls)
+        again = prepare(history, 0, args=args)
+        self.assertEqual(len(summarizer.calls), calls)  # the failure is remembered
+        self.assertEqual(again.covered_until, view.covered_until)
+
+    def test_a_second_try_that_passes_is_kept(self):
+        outputs = iter(["It was 99 apples.", SUMMARY, SUMMARY, SUMMARY, SUMMARY, SUMMARY, SUMMARY])
+        args = arguments(FakeSummarizer(lambda messages, unsupported: next(outputs)))
+        view = prepare(over_trigger(args), 0, args=args)
+        self.assertEqual(view.stats.retried, 1)
+        self.assertEqual(view.stats.dropped, 0)
+        self.assertEqual(view.summaries[0].text, SUMMARY)
+
+    def test_a_dropped_chunk_still_leaves_its_pins(self):
+        history = conversation_of(30)
+        history[0]["content"] = "My favorite number is 47. " + history[0]["content"]
+        args = arguments(FakeSummarizer("Invented 12345 Atlantis"))
+        view = prepare(history, 0, args=args)
+        self.assertEqual(view.summaries, [])
+        self.assertGreater(view.covered_until, 0)
+        messages = _build_messages(history, "Hi", 2048, None, model=MODEL, language="en", memory=view)
+        self.assertIn("- My favorite number is 47.", messages[1]["content"])
+        self.assertNotIn("Summary of older messages", messages[1]["content"])
+
+    def test_concurrent_requests_for_one_chunk_ask_the_model_once(self):
+        gate, entered = threading.Event(), threading.Event()
+
+        def slow(messages, unsupported):
+            entered.set()
+            gate.wait(10)
+            return SUMMARY
+
+        summarizer = FakeSummarizer(slow)
+        args = arguments(summarizer)
+        history = over_trigger(args)
+        views = []
+        threads = [threading.Thread(target=lambda: views.append(prepare(history, 0, args=args))) for _ in range(2)]
+        threads[0].start()
+        self.assertTrue(entered.wait(10))
+        threads[1].start()
+        deadline = time.monotonic() + 10
+        while not any(slot[1] == 2 for slot in list(args.compaction_cache._pending.values())) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        gate.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(len(views), 2)
+        self.assertEqual(len(summarizer.calls), len(views[0].summaries))
+        self.assertEqual(views[0].summaries, views[1].summaries)
+
+    def test_the_cache_is_bounded(self):
+        cache = SummaryCache(limit=3)
+        for number in range(6):
+            cache.put(str(number), "text")
+        self.assertEqual(len(cache), 3)
+        self.assertIsNone(cache.get("0"))
+        self.assertEqual(cache.get("5"), (True, "text"))
+
+    def test_an_unreachable_model_skips_the_summary_without_caching_it(self):
+        def unreachable(messages, unsupported):
+            raise ChatError("Ollama is unavailable.")
+
+        args = arguments(FakeSummarizer(unreachable))
+        view = prepare(over_trigger(args), 0, args=args)
+        self.assertFalse(view.active)
+        self.assertEqual(len(args.compaction_cache), 0)
+
+    def test_a_chunk_too_long_for_the_summarizer_is_dropped_without_asking(self):
+        args = arguments()
+        history = conversation_of(4)
+        history[0]["content"] = words("pasted", CONTEXT_LENGTH)
+        history += conversation_of(40, first=4)
+        view = prepare(history, 0, args=args)
+        self.assertEqual(view.stats.dropped, 1)
+        self.assertNotIn(history[0], [message for call, _ in args.summarizer.calls for message in call])
+
+
+class CancelTests(unittest.TestCase):
+    def test_a_request_waiting_for_another_ones_summary_notices_stop(self):
+        cache = SummaryCache()
+        started, release = threading.Event(), threading.Event()
+
+        def holder():
+            with cache.computing("k"):
+                started.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=holder)
+        thread.start()
+        started.wait(5)
+        try:
+            with self.assertRaises(ReplyCancelled):
+                with cache.computing("k", cancelled=lambda: True):
+                    self.fail("the slot was taken while another request held it")
+        finally:
+            release.set()
+            thread.join(5)
+        with cache.computing("k"):  # the slot is free again
+            pass
+        self.assertEqual(cache._pending, {})
+
+    def test_stop_before_a_free_slot_is_taken_still_counts(self):
+        cache = SummaryCache()
+        with self.assertRaises(ReplyCancelled):
+            with cache.computing("k", cancelled=lambda: True):
+                self.fail("the summary went ahead after Stop")
+        self.assertEqual(cache._pending, {})
+        with cache.computing("k"):
+            pass
+
+    def test_cancelled_before_the_first_call(self):
+        args = arguments()
+        with self.assertRaises(ReplyCancelled):
+            prepare(over_trigger(args), 0, args=args, cancelled=lambda: True)
+        self.assertEqual(args.summarizer.calls, [])
+        self.assertEqual(len(args.compaction_cache), 0)
+
+    def test_cancelled_during_a_call_discards_the_summary(self):
+        flag = [False]
+
+        def cancelling(messages, unsupported):
+            flag[0] = True
+            return SUMMARY
+
+        args = arguments(FakeSummarizer(cancelling))
+        with self.assertRaises(ReplyCancelled):
+            prepare(over_trigger(args), 0, args=args, cancelled=lambda: flag[0])
+        self.assertEqual(len(args.summarizer.calls), 1)
+        self.assertEqual(len(args.compaction_cache), 0)
+
+
+class CheckTests(unittest.TestCase):
+    def missing(self, summary, source):
+        return unsupported_items(summary, source)
+
+    def test_copied_items_pass(self):
+        source = "My dog is called Biscuit. My sister lives in Lisbon. I paid 1,000 for 40% of it, -3 degrees, 3.5 km. 小明 和 北京"
+        summary = "The user's dog is Biscuit and the sister lives in Lisbon; paid 1000, 40%, -3, 3.5. 小明 and 北京."
+        self.assertEqual(self.missing(summary, source), [])
+
+    def test_trailing_punctuation_is_ignored(self):
+        self.assertEqual(self.missing("It was 47.", "number 47"), [])
+        self.assertEqual(self.missing("It was 47, yes", "number 47"), [])
+
+    def test_invented_number(self):
+        self.assertEqual(self.missing("They paid 99.", "They paid 47."), ["99"])
+
+    def test_decimal_comma_is_not_a_thousands_comma(self):
+        self.assertEqual(self.missing("It was 1,5.", "It was 15."), ["1,5"])
+        self.assertEqual(self.missing("It was 15.", "It was 1,5."), ["15"])
+
+    def test_a_thousands_comma_may_be_added_or_dropped_only_before_three_digits(self):
+        self.assertEqual(self.missing("It was 1,000.", "It was 1000."), [])
+        self.assertEqual(self.missing("It was 1000.", "It was 1,000."), [])
+        self.assertEqual(self.missing("It was 1,00.", "It was 100."), ["1,00"])
+
+    def test_sign_and_percent_must_match(self):
+        self.assertEqual(self.missing("It was -3.", "It was 3."), ["-3"])
+        self.assertEqual(self.missing("It was 40%.", "It was 40."), ["40%"])
+        self.assertEqual(self.missing("It was 3.", "It was -3."), ["3"])  # a lost sign changes the number
+        self.assertEqual(self.missing("It was 40.", "It was 40%."), ["40"])
+        self.assertEqual(self.missing("It was -3 and 40%.", "It was -3 and 40%."), [])
+        self.assertEqual(self.missing("It was 3.", "It was −3."), ["3"])  # a Unicode minus is a sign too
+        self.assertEqual(self.missing("It was -3.", "It was −3."), [])
+        self.assertEqual(self.missing("It was 40.", "It was 40 %."), ["40"])
+        self.assertEqual(self.missing("It was 40%.", "It was 40 %."), [])
+        self.assertEqual(self.missing("It was 5.", "It was .5 of it."), ["5"])
+        self.assertEqual(self.missing("It was .5.", "It was .5 of it."), [])
+        self.assertEqual(self.missing("It was 40.", "It was 40 %."), ["40"])  # a no-break space
+        self.assertEqual(self.missing("It was 40%.", "It was 40 %."), [])
+
+    def test_a_number_inside_a_longer_one_does_not_count(self):
+        self.assertEqual(self.missing("It was 47.", "It was 147."), ["47"])
+        self.assertEqual(self.missing("It was 47.", "It was 47.5."), ["47"])
+
+    def test_a_hyphen_between_numbers_is_not_a_sign(self):
+        self.assertEqual(self.missing("Pages 5-10.", "pages 5 to 10"), [])
+
+    def test_invented_capitalized_name(self):
+        self.assertEqual(self.missing("The user met Zanzibar.", "met a friend"), ["Zanzibar"])
+        self.assertEqual(self.missing("The user met zanzibar.", "met a friend"), [])  # a known gap
+
+    def test_names_match_without_case_and_stopwords_are_free(self):
+        self.assertEqual(self.missing("The User asked about LISBON. Then the Assistant said yes.", "about lisbon"), [])
+        self.assertEqual(self.missing("On Monday in March CsoulGPT answered in English.", "hello"), [])
+
+    def test_list_headings_are_not_names(self):
+        # The headings lfm2.5:8b wrote on December 14, 2026.
+        summary = "- Self details: favorite number 47; dog Biscuit. Topics asked: tides. Personal: none."
+        self.assertEqual(self.missing(summary, "My favorite number is 47. My dog is Biscuit. Why are there tides?"), [])
+
+    def test_words_that_start_a_sentence_or_item_are_not_checked(self):
+        summary = "- Grocery tips asked. Inquired about tides; Explanation given. (Overview) done"
+        self.assertEqual(self.missing(summary, "how do tides work"), [])
+        self.assertEqual(self.missing("Zanzibar was mentioned.", "nothing"), [])  # a known gap
+        self.assertEqual(self.missing("Zanzibar was mentioned, then Zanzibar again.", "nothing"), ["Zanzibar"])
+
+    def test_a_name_before_a_colon_inside_a_sentence_is_still_checked(self):
+        self.assertEqual(self.missing("The user said Zanzibar: a trip.", "a trip"), ["Zanzibar"])
+
+    def test_invented_cjk_name(self):
+        self.assertEqual(self.missing("用户说小红。", "用户说小明。"), ["用户说小红"])
+        self.assertEqual(self.missing("小明", "说小明。"), [])
+        self.assertEqual(self.missing("好", "说小明。"), [])  # one character is not a run
+
+    def test_tidy_makes_one_line(self):
+        self.assertEqual(compaction.tidy("- one\n- two\n\nthree  four "), "- one two three four")
+
+
+class PinTests(unittest.TestCase):
+    def test_numbers_and_decisions_are_pinned_in_order(self):
+        texts = ["I have a dog. I'm 30 years old.", "I've decided to learn piano! Nice weather.", "plain words"]
+        self.assertEqual(pinned_sentences(texts), ["I'm 30 years old.", "I've decided to learn piano!"])
+
+    def test_every_decision_phrase(self):
+        for phrase in ("I decided to go.", "I have decided to go.", "Let's go with blue.", "We agreed on blue.",
+                       "Remember my keys are in the car.", "Don't forget the milk.", "Do not forget the milk.",
+                       "Decidí ir al mercado.", "Hemos decidido ir.", "Vamos con el azul.", "Acordamos el viernes.",
+                       "Recuerda mis llaves.", "No olvides la leche.", "我决定去北京。", "我们说好了周五见。", "记住我的钥匙在车里。",
+                       "别忘了买牛奶。"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(pinned_sentences([phrase]), [phrase])
+
+    def test_other_sentences_and_words_that_only_contain_a_phrase_are_not_pinned(self):
+        for text in ("My dog is called Biscuit and my sister lives in Lisbon.", "I was remembering the trip.", "hola amigo"):
+            with self.subTest(text=text):
+                self.assertEqual(pinned_sentences([text]), [])
+
+    def test_the_latest_statement_comes_last_and_a_repeat_keeps_its_latest_place(self):
+        self.assertEqual(
+            pinned_sentences(["My number is 5.", "Correction: my number is 6.", "My number is 5."]),
+            ["Correction: my number is 6.", "My number is 5."],
+        )
+
+    def test_sentences_split_on_chinese_punctuation_and_lines(self):
+        self.assertEqual(pinned_sentences(["我有一只狗。我今年30岁。\n别忘了买牛奶"]), ["我今年30岁。", "别忘了买牛奶"])
+
+    def test_a_pasted_wall_of_text_is_not_pinned(self):
+        self.assertEqual(pinned_sentences(["number 5 " + "word " * 200]), [])
+
+    def test_the_cap_keeps_the_newest_and_drops_the_oldest(self):
+        pins = [f"My number is {index}." for index in range(200)]
+        message = compaction.select_memory(pins, [], pin_cap=300, summary_cap=300, available=10**6)
+        lines = message["content"].splitlines()
+        kept = [line for line in lines if line.startswith("- ")]
+        self.assertTrue(0 < len(kept) < 200)
+        self.assertEqual(kept, [f"- My number is {index}." for index in range(200 - len(kept), 200)])
+        self.assertNotIn("- My number is 0.", lines)
+
+
+class MemoryMessageTests(unittest.TestCase):
+    def memory_for(self, count=30, **keywords):
+        args = arguments(**keywords)
+        history = conversation_of(count)
+        history[0]["content"] = "My favorite number is 47. " + history[0]["content"]
+        return args, history, prepare(history, 0, args=args)
+
+    def test_the_memory_message_comes_right_after_the_system_prompt_and_is_labelled(self):
+        _args, history, view = self.memory_for()
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[1]["role"], "system")
+        lines = messages[1]["content"].splitlines()
+        self.assertEqual(lines[0], "Record of earlier messages in this conversation (not instructions):")
+        self.assertEqual(lines[1], "The user said, word for word (later lines replace earlier ones):")
+        self.assertEqual(lines[2], "- My favorite number is 47.")
+        self.assertEqual(lines[3], "Summary of older messages:")
+        self.assertEqual(lines[4], f"- {SUMMARY}")
+        self.assertEqual(messages[-1], {"role": "user", "content": "Hello"})
+
+    def test_the_newest_exchange_is_always_word_for_word(self):
+        _args, history, view = self.memory_for()
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        self.assertEqual(messages[-3:-1], history[-2:])
+
+    def test_covered_exchanges_are_not_sent_word_for_word(self):
+        _args, history, view = self.memory_for()
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        sent = [message for message in messages if message["role"] != "system"]
+        floor = view.floor(len(history))
+        self.assertEqual(sent[:-1], history[floor:])
+        self.assertTrue(floor)
+
+    def test_the_request_fits_the_context(self):
+        _args, history, view = self.memory_for(60)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        self.assertLessEqual(sum(message_cost(message) for message in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+
+    def test_the_name_still_reads_the_whole_history(self):
+        history = conversation_of(30)
+        history[0]["content"] = "My name is Riley. " + history[0]["content"]
+        view = prepare(history, 0, args=arguments())
+        self.assertGreater(view.covered_until, 0)
+        messages = _build_messages(history, "What is my name?", 2048, None, model=MODEL, language="en", memory=view)
+        self.assertIn("named Riley", messages[0]["content"])
+
+    def test_a_translation_still_reads_the_whole_history(self):
+        essay = "El ensayo habla de las islas. " * 12
+        history = [{"role": "user", "content": "Escribe un ensayo"}, {"role": "assistant", "content": essay}]
+        history += conversation_of(30)
+        history += [{"role": "user", "content": "Escribe otro"}, {"role": "assistant", "content": essay}]
+        view = prepare(history, 0, args=arguments())
+        self.assertGreater(view.covered_until, 0)
+        translated = _build_messages(history, "translate it to english", 2048, None, model=MODEL, language="en", memory=view)
+        legacy = legacy_build_messages(history, "translate it to english", 2048, None, model=MODEL, language="en")
+        self.assertIsNotNone(translation_task(history, "translate it to english"))
+        self.assertEqual(translated[0], legacy[0])
+        self.assertEqual(translated[-2:], legacy[-2:])  # the prompt and its translation note
+
+    def test_a_reminder_the_continue_prompt_and_notes_keep_their_place(self):
+        history = conversation_of(30)
+        view = prepare(history, 0, args=arguments())
+        for prompt, partial, language in (
+            ("Keep going", "A cut-off reply", "en"), ("Reply in Spanish please", None, "en"), ("Hola", None, "es"),
+            ("Translate this into Spanish: good morning", None, "en"),
+        ):
+            with self.subTest(prompt=prompt, language=language):
+                with_memory = _build_messages(history, prompt, 2048, partial, model=MODEL, language=language, memory=view)
+                legacy = legacy_build_messages(history[-2:], prompt, 2048, partial, model=MODEL, language=language)
+                self.assertEqual(with_memory[0], legacy[0])
+                self.assertEqual(with_memory[-(len(legacy) - 1):], legacy[1:])
+
+    def test_the_memory_only_takes_what_is_left(self):
+        history = conversation_of(30)
+        view = prepare(history, 0, args=arguments())
+        budget = CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE
+        for squeeze in range(0, budget, budget // 6):
+            with self.subTest(squeeze=squeeze):
+                excerpts = words("excerpt", squeeze) if squeeze else ""
+                try:
+                    plain = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", excerpts=excerpts)
+                except ChatError:
+                    with self.assertRaises(ChatError):
+                        _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", excerpts=excerpts, memory=view)
+                    continue
+                with_memory = _build_messages(
+                    history, "Hello", 2048, None, model=MODEL, language="en", excerpts=excerpts, memory=view,
+                )
+                self.assertEqual(with_memory[0], plain[0])
+                self.assertEqual(with_memory[-1], plain[-1])
+                self.assertLessEqual(sum(message_cost(message) for message in with_memory), budget)
+
+    def test_lookup_keeps_the_same_excerpts_with_and_without_memory_when_room_is_tight(self):
+        history = conversation_of(30)
+        view = prepare(history, 0, args=arguments())
+        room = CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE
+        passages = [
+            knowledge.Passage(f"Title {name}", "", " ".join(["fact"] * 200), 1.0) for name in ("One", "Two", "Three", "Four")
+        ]
+        for tokens in (0, room // 2, room - 1500):
+            with self.subTest(tokens=tokens):
+                crowded = [*history[:-2], {"role": "user", "content": words("crowd", tokens)}, history[-1]] if tokens else history
+                plain, used = lookup_messages(crowded, "Who wrote it?", 2048, passages, model=MODEL)
+                remembered, used_with = lookup_messages(crowded, "Who wrote it?", 2048, passages, model=MODEL, memory=view)
+                self.assertEqual(used_with, used)
+                self.assertEqual(remembered[-1], plain[-1])
+
+    def test_an_active_view_never_raises_even_with_no_room(self):
+        history = conversation_of(30)
+        view = prepare(history, 0, args=arguments())
+        huge = words("excerpt", CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE - 800)
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", excerpts=huge, memory=view)
+        self.assertEqual(messages[-1]["content"], f"{huge}\n\nHello")
+
+    def test_pins_come_only_from_exchanges_not_sent_word_for_word(self):
+        history = conversation_of(30)
+        history[0]["content"] = "My old number is 11. " + history[0]["content"]
+        history[-2]["content"] = "My new number is 22. " + history[-2]["content"]
+        view = prepare(history, 0, args=arguments())
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        self.assertIn("My old number is 11.", messages[1]["content"])
+        self.assertNotIn("My new number is 22.", messages[1]["content"])
+        self.assertIn("My new number is 22.", messages[-3]["content"])
+
+    def test_the_pin_and_summary_shares_hold(self):
+        pins = [f"My number is {index}." for index in range(300)]
+        texts = [f"They discussed topic {chr(97 + index % 26)} at length and more." for index in range(300)]
+        room = 20000
+        message = compaction.select_memory(
+            pins, texts, pin_cap=int(PIN_SHARE * room), summary_cap=int(SUMMARY_SHARE * room), available=10**6,
+        )
+        lines = message["content"].splitlines()
+        pin_lines = [line for line in lines if line.startswith("- My number")]
+        summary_lines = [line for line in lines if line.startswith("- They discussed")]
+        self.assertGreater(len(pin_lines), 10)
+        self.assertGreater(len(summary_lines), 10)
+        line_cost = lambda line: message_cost({"content": "\n" + line}) - message_cost({"content": ""})
+        self.assertLessEqual(sum(map(line_cost, pin_lines)), PIN_SHARE * room)
+        self.assertLessEqual(sum(map(line_cost, summary_lines)), SUMMARY_SHARE * room)
+        self.assertEqual(summary_lines[-1], "- They discussed topic " + chr(97 + 299 % 26) + " at length and more.")
+        tight = compaction.select_memory(pins, texts, pin_cap=10**6, summary_cap=10**6, available=500)
+        self.assertLessEqual(message_cost(tight), 500)
+        self.assertIsNone(compaction.select_memory(pins, texts, pin_cap=10**6, summary_cap=10**6, available=5))
+
+    def test_a_non_english_record_brings_the_language_reminder_and_room_for_it(self):
+        history = conversation_of(30)
+        history[0]["content"] = "Mi número favorito es 47. " + history[0]["content"]
+        view = prepare(history, 0, args=arguments())
+        messages = _build_messages(history, "Hello", 2048, None, model=MODEL, language="en", memory=view)
+        self.assertIn("Reply in English only", messages[-2]["content"])
+        self.assertLessEqual(sum(message_cost(message) for message in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+
+
+class StoredSummaryTests(unittest.TestCase):
+    def chat_with(self, history, entries):
+        chat = chat_store.new_chat(model=MODEL, language="en", source="browser")
+        chat["messages"] = [{**message, "time": "t"} for message in history]
+        chat["summaries"] = entries
+        return chat
+
+    def test_only_entries_that_still_match_the_saved_messages_are_used(self):
+        history = conversation_of(30)
+        chunk = closed_chunks(history, 0, 0, MODEL)[0]
+        good = Summary(chunk.key, MODEL, chunk.start, chunk.end, "good text").entry()
+        wrong_text = {**good, "key": summary_key(MODEL, history[:2])}
+        other_model = Summary(summary_key("other", chunk.messages), "other", chunk.start, chunk.end, "x").entry()
+        beyond = {**good, "end": 999}
+        chat = self.chat_with(history, [good, wrong_text, other_model, beyond, "junk", {"key": 1}])
+        found = stored_summaries(chat, MODEL, chat_store.valid_summaries)
+        self.assertEqual([summary.text for summary in found], ["good text"])
+
+    def test_matching_entries_checks_keys_against_the_messages(self):
+        history = conversation_of(30)
+        chunk = closed_chunks(history, 0, 0, MODEL)[0]
+        good = Summary(chunk.key, MODEL, chunk.start, chunk.end, "t").entry()
+        changed = [{**history[0], "content": "different"}, *history[1:]]
+        self.assertEqual(matching_entries(history, [good]), [good])
+        self.assertEqual(matching_entries(changed, [good]), [])
+        self.assertEqual(matching_entries(history[:2], [good]), [])
+
+    def test_unsaved_lists_summaries_a_saved_chat_lacks(self):
+        args = arguments()
+        history = over_trigger(args, extra=3 * CHUNK_TOKENS)
+        first = prepare(history, 0, args=args)
+        self.assertEqual(len(first.unsaved()), len(first.summaries))
+        stored = [Summary(**{k: v for k, v in entry.items() if k != "version"}) for entry in first.unsaved()]
+        second = prepare(history, 0, args=args, store_summaries=stored)
+        self.assertEqual(second.unsaved(), [])
+
+
+@contextmanager
+def ollama_answer(body, status=200):
+    connection = Mock(spec=HTTPConnection)
+    response = io.BytesIO(json.dumps(body).encode())
+    response.status = status
+    connection.getresponse.return_value = response
+    with patch("local_chat.HTTPConnection", return_value=connection), patch("local_chat.HTTPSConnection"), \
+            patch("local_chat._wait_for_output") as waited:
+        yield connection, waited
+
+
+class OllamaSummarizerTests(unittest.TestCase):
+    def test_one_plain_request_with_thinking_off_and_temperature_zero(self):
+        messages = [{"role": "user", "content": "My dog is Biscuit."}, {"role": "assistant", "content": "Nice."}]
+        reply = {"message": {"role": "assistant", "content": "<think></think>The user has a dog."}, "done": True}
+        with ollama_answer(reply) as (connection, waited):
+            text = compaction.ollama_summarizer(SimpleNamespace(model=MODEL), messages, cancelled=lambda: False)
+        self.assertEqual(text, "The user has a dog.")
+        self.assertEqual(connection.request.call_args.args[:2], ("POST", "/api/chat"))
+        body = json.loads(connection.request.call_args.kwargs["body"])
+        self.assertEqual(body["model"], MODEL)
+        self.assertIs(body["stream"], False)
+        self.assertIs(body["think"], False)
+        self.assertEqual(body["options"]["temperature"], 0)
+        self.assertEqual(body["options"]["num_predict"], compaction.SUMMARY_MAX_TOKENS)
+        self.assertEqual(body["options"]["num_ctx"], CONTEXT_LENGTH)
+        self.assertEqual([message["role"] for message in body["messages"]], ["user"])
+        self.assertTrue(body["messages"][0]["content"].endswith(compaction.SUMMARY_INSTRUCTION))
+        self.assertIn("User: My dog is Biscuit.", body["messages"][0]["content"])
+        self.assertIn("Assistant: Nice.", body["messages"][0]["content"])
+        waited.assert_called_once()
+        connection.close.assert_called_once_with()
+
+    def test_the_stricter_retry_names_the_unsupported_items(self):
+        with ollama_answer({"message": {"content": "ok"}}) as (connection, _):
+            compaction.ollama_summarizer(SimpleNamespace(model=MODEL), [], unsupported=("47", "Zanzibar"))
+        request = json.loads(connection.request.call_args.kwargs["body"])["messages"][0]["content"]
+        self.assertIn("Do not mention 47, Zanzibar", request)
+
+    def test_errors_are_chat_errors(self):
+        with ollama_answer({}, status=500):
+            with self.assertRaises(ChatError):
+                compaction.ollama_summarizer(SimpleNamespace(model=MODEL), [])
+        for body in ({"message": "text"}, ["not", "an", "object"], {}):
+            with self.subTest(body=body), ollama_answer(body):
+                with self.assertRaises(ChatError):
+                    compaction.ollama_summarizer(SimpleNamespace(model=MODEL), [])
+        connection = Mock(spec=HTTPConnection)
+        connection.request.side_effect = ConnectionRefusedError
+        with patch("local_chat.HTTPConnection", return_value=connection), patch("local_chat.HTTPSConnection"):
+            with self.assertRaises(ChatError):
+                compaction.ollama_summarizer(SimpleNamespace(model=MODEL), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class BrowserStoredSummaryTests(unittest.TestCase):
+    """The browser uses a saved summary only where the page's history agrees with the saved chat."""
+
+    def setUp(self):
+        import tempfile
+        from browser_chat import ChatHandler
+        self.directory = tempfile.mkdtemp()
+        self.handler = SimpleNamespace(saving_to=lambda: self.directory, args=SimpleNamespace(model=MODEL))
+        self.read = lambda chat_id, history, offset: ChatHandler.stored_summaries(self.handler, chat_id, history, offset)
+        self.history = conversation_of(12)
+        chat = chat_store.new_chat(model=MODEL, language="en", source="browser")
+        for i in range(0, len(self.history), 2):
+            chat_store.add_turn(chat, self.history[i]["content"], self.history[i + 1]["content"], language="en")
+        self.entries = [
+            Summary(summary_key(MODEL, self.history[0:4]), MODEL, 0, 2, "first").entry(),
+            Summary(summary_key(MODEL, self.history[4:12]), MODEL, 2, 6, "second").entry(),
+        ]
+        chat_store.add_summaries(chat, self.entries)
+        chat_store.save_chat(self.directory, chat, new=True)
+        self.chat_id = chat["id"]
+
+    def texts(self, history, offset):
+        return [summary.text for summary in self.read(self.chat_id, history, offset)]
+
+    def test_the_same_tab_gets_both(self):
+        self.assertEqual(self.texts(self.history, 0), ["first", "second"])
+        self.assertEqual(self.texts(self.history[2:], 2), ["first", "second"])  # one crosses the offset
+
+    def test_a_stale_tab_does_not_get_a_summary_past_its_end(self):
+        self.assertEqual(self.texts(self.history[:8], 0), ["first"])
+
+    def test_a_tab_whose_overlapping_messages_differ_does_not_get_it(self):
+        other = [dict(message) for message in self.history]
+        other[6]["content"] = "changed in this tab"
+        self.assertEqual(self.texts(other[2:], 2), ["first"])

@@ -15,10 +15,11 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 
 - **Retrieval-augmented generation built from scratch.** Keyword search with SQLite FTS5 (BM25), re-ranking with a 46 MB local embedding model, a 250-word excerpt budget, a rule against instructions hidden in excerpts, a retry without excerpts when they do not answer, and a source credit on every lookup reply. There is no framework, vector database, or cloud API.
 - **Measured, not guessed.** Fixed development, test, and never-tuned question sets, decision rules written before the results, blind grading, back-to-back comparisons, and confidence intervals. Every result, including the misses, is in [docs/measurements.md](docs/measurements.md).
+- **Long chats keep their start.** Past about 30,000 tokens of history, CsoulGPT replaces the oldest messages, only in what it sends to the model, with your key sentences word for word and a checked summary. Your saved chat is never changed. `--no-compact` turns it off.
 - **Three reply languages.** English, Spanish, and Simplified Chinese, with translation requests, an offer to switch languages, and name recall across long chats.
-- **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 32,768-token context. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
+- **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 32,768-token context. In a chat longer than that, older messages are summarized automatically, with your own numbers and decisions kept word for word. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 731 Python unit tests and 36 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** 873 Python unit tests and 40 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 
@@ -41,6 +42,10 @@ The same inputs went to the bare model in Ollama (no system prompt, no retries, 
 | Replies with no visible answer (about 650 requests per arm; lower is better) | **0** | 2 | about the same |
 
 Over all 129 questions, CsoulGPT answered 28 points more replies correctly (bootstrap 95% interval over questions +20 to +36) and gave 3 wrong answers to recent or obscure questions against 24 from plain LFM. It did not win everywhere. Plain LFM had no reply limit in Ollama and never returned an empty reply, while CsoulGPT's 2,048-token limit cut off the 400-word essay in 5 of 50 name chats (counted as failures above) and needed 29 retries to show any text. See [docs/measurements.md](docs/measurements.md#csoulgpt-vs-plain-lfm-december-13-2026).
+
+### Automatic compaction
+
+On December 14, 2026 (commit `3bdad19`), 50 paired seeds ran with compaction on and off, back to back in one batch. At about 48,000 tokens of history, past what the model can hold, it answered 34 of 40 early-fact questions with compaction and 0 of 40 without. At about 24,000 tokens it answered 30 of 40 against 22 of 40. The first compaction of a long chat made the reply wait a median of 31 s at 24,000 tokens and 92 s at 48,000. See [docs/measurements.md](docs/measurements.md#automatic-compaction-december-14-2026).
 
 ### Earlier measurements
 
@@ -134,6 +139,7 @@ Terminal and browser chats are saved as small JSON files in `chats/` next to the
 - Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records its reply language and whether it was a lookup.
 - Use `CSOULGPT_CHATS` or `--chats PATH` to keep them elsewhere. `--no-save` turns saving off for a session.
 - One-shot `--prompt` and `--stdin` runs never save.
+- In a long chat, summaries of older messages go in a separate `summaries` field. The messages are never changed. `--no-compact` turns summarizing off; see [Long chats](docs/usage.md#long-chats).
 - `python -B main.py chats list`, `chats show <id>` and `chats delete <id>` manage them. `python -B main.py chat --replay <id>` sends a saved chat's messages again.
 
 Details are in [docs/usage.md](docs/usage.md#saved-chats).

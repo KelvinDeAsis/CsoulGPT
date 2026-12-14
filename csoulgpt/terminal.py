@@ -6,6 +6,7 @@ import chat_store
 import knowledge
 from terminal_input import MAX_PASTE_CHARS, PASTE_COMMAND, PASTE_END, collect_paste
 
+from . import compaction
 from .errors import ChatError, ReplyTruncated
 from .language import APPROVED_LANGUAGES, LANGUAGES, shortcut_reply, suggested_language, translation_task
 from .prompts import chat_messages, conversation, lookup_messages
@@ -16,6 +17,7 @@ PASTE_HINT = f"Paste your text, then type {PASTE_END} on its own line to send it
 PASTE_TOO_LONG = f"That paste is longer than {MAX_PASTE_CHARS:,} characters, so it was not sent."
 LOOKUP_COMMAND = "/lookup"
 LOOKUP_USAGE = f"Type {LOOKUP_COMMAND} followed by a question, for example: {LOOKUP_COMMAND} What is the capital of Australia?"
+COMPACTING_NOTICE = "Summarizing earlier messages…"
 
 
 def language_command(words, current):
@@ -60,6 +62,9 @@ def chat(args):
     pack = getattr(args, "pack", None)
     recorder = None if one_shot else chat_store.recorder_for(args)  # None: saving is off
     replay = iter(getattr(args, "replay_lines", None) or ())
+    # With compaction, the whole conversation is kept and older messages are summarized when they no longer fit;
+    # without it (--no-compact), what was sent is what is kept, as before.
+    compact = getattr(args, "compact", False)
 
     def read_line(label):  # saved chat lines first, then the keyboard
         line = next(replay, None)
@@ -140,18 +145,26 @@ def chat(args):
         without_excerpts = None  # the request without its excerpts, for a reply that finds they do not answer
         # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
         previous = history[-1]["content"] if history and partial is None and not looking else None
+        memory = None
         try:
             if not prompt:
                 raise ChatError("Enter a nonempty prompt.")
             if looking:
                 passages = knowledge.lookup(pack, prompt, embed=getattr(args, "embed", None))
+            if compact and history:
+                saved = recorder.chat if recorder is not None and recorder.chat is not None else None
+                memory = compaction.prepare(
+                    history, 0, args=args, on_status=lambda status: print(COMPACTING_NOTICE, flush=True),
+                    store_summaries=compaction.stored_summaries(saved, args.model, chat_store.valid_summaries) if saved else (),
+                )
             if passages is None:
                 messages = chat_messages(
-                    history, prompt, args.max_tokens, partial, model=args.model, language=turn_language,
+                    history, prompt, args.max_tokens, partial, model=args.model, language=turn_language, memory=memory,
                 )
             else:
                 messages, used = lookup_messages(
                     history, prompt, args.max_tokens, passages, partial, model=args.model, language=turn_language,
+                    memory=memory,
                 )
                 # A continuation may drop excerpts to make room, but the reply as a whole still used them all.
                 note = knowledge.sources_note(used if looking else passages)
@@ -159,7 +172,7 @@ def chat(args):
                     passages = used  # what /continue sends again
                     if used:
                         without_excerpts = chat_messages(
-                            history, prompt, args.max_tokens, model=args.model, language=turn_language,
+                            history, prompt, args.max_tokens, model=args.model, language=turn_language, memory=memory,
                         )
             translation = translation_task(history, prompt) if partial is None and passages is None else None
 
@@ -218,9 +231,9 @@ def chat(args):
         turns = conversation(messages)
         if partial is not None:
             turns = turns[:-2]  # the cut-off part and the continue request
-        if passages is not None:
+        if passages is not None or compact:
             # Keep the user's own words, and every earlier exchange: the excerpts that crowded
-            # some out of this request are not sent again.
+            # some out of this request are not sent again, and with compaction nothing is trimmed away.
             turns = [*history, {"role": "user", "content": prompt}]
         if partial is not None:
             answer = f"{partial}\n{answer}"
@@ -228,5 +241,8 @@ def chat(args):
             print_language_tip(prompt, turn_language)
         history = [*turns, {"role": "assistant", "content": answer}]
         if recorder:
-            recorder.record(prompt, answer, language=turn_language, lookup=passages is not None)
+            summaries = ()
+            if memory is not None and recorder.chat is not None:  # only what still matches the saved messages
+                summaries = compaction.matching_entries(recorder.chat["messages"], memory.unsaved())
+            recorder.record(prompt, answer, language=turn_language, lookup=passages is not None, summaries=summaries)
         pending = None

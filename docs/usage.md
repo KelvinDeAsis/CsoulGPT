@@ -16,7 +16,7 @@ Finished replies format Markdown headings, nested lists, list continuation lines
 
 “Say that again”, “repítelo”, and “再说一遍” return the previous reply word for word without calling Ollama. A request like “Say that again but shorter” goes to Ollama. To count Unicode letters in the last reply, ask “How many letters does it have?”, “How many letters does your last reply have?”, “¿Cuántas letras tiene tu última respuesta?”, “¿Cuántas letras hay en tu última respuesta?”, or “你上一条回复有多少个字母？”. Spaces, digits, and punctuation are excluded. A Chinese request about characters (多少个字) goes to Ollama.
 
-The browser sends only the newest complete exchanges that fit within 256 KiB of serialized request data. A prompt and partial reply may exceed that budget with no history. If the request without history exceeds 1,000,000 bytes, the browser shows “That message is too long. Shorten it and try again.” Chat titles use up to 46 whole characters in current browsers, keeping emoji together.
+The browser sends only the newest complete exchanges that fit within 900 KiB of serialized request data, and tells the server how many older messages it left out (`history_offset`) so saved summaries stay matched to the right messages. A prompt and partial reply may exceed that budget with no history. If the request without history exceeds 1,000,000 bytes, the browser shows “That message is too long. Shorten it and try again.” Chat titles use up to 46 whole characters in current browsers, keeping emoji together.
 
 While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server checks for a browser disconnect before each Ollama request, while waiting for Ollama’s first output and on every streamed line, including reasoning, and closes the Ollama connection when it detects Stop. In earlier December 4 reasoning tests with an abort at 2 s, Ollama’s request time fell from 12.34–12.52 s to 2.02–2.06 s, with the GPU idle within 0.6 s of the abort. A browser Stop click at 2.02 s ended the Ollama request in 2.01 s and showed “Reply stopped.” with Retry.
 
@@ -33,6 +33,16 @@ A direct request for a different supported language can show **Reply in English 
 Requests on pasted role-labelled lines, in quotes or code fences, or about someone else get no offer. When the message contains no detected language request, an English chat still offers Spanish or Chinese if it detects that language in the message. Messages in other languages, including Tagalog and Portuguese, use the selected reply language.
 
 Translations are the exception. In any chat, a request such as “translate this into English”, “tradúcelo al inglés”, or “翻译成英文” gets the translation in the language asked for, when that is English, Spanish, or Chinese. The text can be pasted with the request or be the previous reply. The next reply returns to the chat's language. A translation request never shows a switch offer, even when the text to translate is in another language.
+
+### Long chats
+
+The model holds about 30,000 tokens of chat. In a longer chat, CsoulGPT compacts the oldest messages automatically, so the start of the chat is not dropped. It starts when what is sent reaches about 80% of that room and goes down to about 55%. Your newest exchange is never summarized.
+
+While it works, the browser status shows “Summarizing earlier messages…” and the terminal prints the same line. The first compaction of a long chat can make you wait: a median of 31 s at about 24,000 tokens of history and 92 s at about 48,000 (December 14, 2026). Later replies reuse the saved summaries. Stop works while it summarizes.
+
+Only what is sent to the model changes. Summaries are saved in a separate `summaries` field of the saved chat, and the messages are never changed. Your own sentences with a number or a decision, such as “I decided” or “let's go with”, are kept word for word instead of summarized. Each summary is checked: a number or name that is not in the messages it covers makes it fail, and that part is dropped as before.
+
+Add `--no-compact` to `chat` or `web` to turn this off. The model then sees only the newest messages that fit, as before. Results are in [docs/measurements.md](measurements.md#automatic-compaction-december-14-2026).
 
 ### Your name
 
@@ -232,7 +242,7 @@ The file is named `<id>.json`. The id is the UTC start time plus six random hex 
 }
 ```
 
-Each user message keeps the reply language it was sent in and whether it was a lookup. A user message from the browser also has a `turn` id, so a reply that is continued or restarted replaces the saved one instead of adding another. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list.
+Each user message keeps the reply language it was sent in and whether it was a lookup. A user message from the browser also has a `turn` id, so a reply that is continued or restarted replaces the saved one instead of adding another. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list. A long chat can also hold a `summaries` list (see [Long chats](#long-chats)). A damaged entry in it is ignored and never stops the chat from loading.
 
 ### Where they live
 

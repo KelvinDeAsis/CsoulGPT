@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const {parseReply} = require('./markdown.js');
-const {buildRequestBody, clipTitle, newChatId} = require('./chat.js');
+const {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES} = require('./chat.js');
 
 const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});
@@ -250,18 +250,50 @@ test('includes the turn id only when there is one', () => {
 });
 
 test('drops the oldest whole exchange using serialized UTF-8 bytes', () => {
-  const latest = exchange('😀'.repeat(15000));
-  const older = exchange('😀'.repeat(51000));
+  const latest = exchange('😀'.repeat(60000));
+  const older = exchange('😀'.repeat(180000));
   const request = {prompt: 'current', history: [...older, ...latest], partial: 'keep me', language: 'en'};
   const body = buildRequestBody(request);
-  assert.deepEqual(JSON.parse(body), {...request, history: latest});
+  assert.deepEqual(JSON.parse(body), {...request, history: latest, history_offset: 2});
   assert.equal(request.history.length, 4);
-  assert.ok(new TextEncoder().encode(body).length <= 256 * 1024);
+  assert.ok(new TextEncoder().encode(body).length <= 1024 * 1024);
 });
 
-test('retains a large prompt and partial after dropping all history', () => {
-  const request = {prompt: 'x'.repeat(300000), history: exchange('old'), partial: 'keep me', language: 'en'};
-  assert.deepEqual(JSON.parse(buildRequestBody(request)), {...request, history: []});
+test('caps history at 900 KB', () => {
+  assert.equal(HISTORY_CAP_BYTES, 900 * 1024);
+  const small = exchange('x'.repeat(100000));
+  const history = Array.from({length: 12}, () => small).flat();  // ~1.2 MB in all
+  const body = buildRequestBody({prompt: 'p', history, partial: null, language: 'en'});
+  const sent = JSON.parse(body);
+  assert.ok(sent.history.length < history.length);
+  assert.ok(sent.history.length > 16);  // more than the old 256 KB cap would keep
+  assert.ok(new TextEncoder().encode(body).length <= HISTORY_CAP_BYTES);
+});
+
+test('omits history_offset when nothing is dropped', () => {
+  const request = {prompt: 'current', history: exchange('earlier'), partial: null, language: 'en'};
+  assert.equal(Object.hasOwn(JSON.parse(buildRequestBody(request)), 'history_offset'), false);
+  assert.equal(buildRequestBody({...request, history: []}).includes('history_offset'), false);
+});
+
+test('history_offset counts the messages left out, always even', () => {
+  const history = Array.from({length: 12}, (_, i) => exchange(`${i}`.padEnd(100000, 'x'))).flat();
+  const sent = JSON.parse(buildRequestBody({prompt: 'p', history, partial: null, language: 'en'}));
+  assert.equal(sent.history_offset % 2, 0);
+  assert.ok(sent.history_offset > 0);
+  assert.equal(sent.history_offset + sent.history.length, history.length);
+  assert.deepEqual(sent.history, history.slice(sent.history_offset));
+});
+
+test('history_offset covers all of the history when only the prompt fits', () => {
+  const request = {prompt: 'x'.repeat(950000), history: exchange('old'), partial: 'keep me', language: 'en'};
+  assert.deepEqual(JSON.parse(buildRequestBody(request)), {...request, history: [], history_offset: 2});
+});
+
+test('shows the summarizing status only while compacting', () => {
+  assert.equal(busyStatus(true), 'Summarizing earlier messages…');
+  assert.equal(busyStatus(false), 'CsoulGPT is replying…');
+  assert.equal(busyStatus(undefined), 'CsoulGPT is replying…');
 });
 
 test('throws the local message when serialized prompt and partial exceed 1 MB', () => {

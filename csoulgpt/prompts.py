@@ -179,10 +179,33 @@ def translation_note(translation, language):
     return {"role": "system", "content": content}
 
 
-def _build_messages(history, prompt, max_tokens, partial, *, model, language, excerpts=""):
+def _keep_exchanges(history, start, floor, remaining, reminded, reminder, language):
+    """Walk back from history[start:], keeping whole exchanges that fit, none below history[floor].
+
+    Returns (start, remaining, reminded). Stops at the first exchange that does not fit.
+    """
+    while start > floor:
+        exchange = history[start - 2], history[start - 1]
+        exchange_cost = sum(message_cost(message) for message in exchange)
+        # The first kept exchange that needs the reminder must also make room for it.
+        triggers = not reminded and needs_reminder(language, exchange)
+        if triggers:
+            exchange_cost += message_cost(reminder)
+        if exchange_cost > remaining:
+            break
+        remaining -= exchange_cost
+        reminded = reminded or triggers
+        start -= 2
+    return start, remaining, reminded
+
+
+def _build_messages(history, prompt, max_tokens, partial, *, model, language, excerpts="", memory=None):
     """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
 
-    Language checks read the user's own words, never the excerpts.
+    Language checks read the user's own words, never the excerpts. memory is a compaction.Compaction: with
+    memory None, or one that covers nothing, the request is exactly what it is without compaction. Otherwise
+    the older part of the history may be replaced by one memory message that takes only the room left after
+    everything else, so it never raises an error and never displaces anything.
     """
     # A translation, also when continued; a lookup asks a question instead.
     translation = None if excerpts else translation_task(history, prompt)
@@ -222,31 +245,48 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, language, ex
     if remaining < 0:
         raise ChatError(MESSAGE_TOO_LONG)
     start = len(history)
-    while start:
-        exchange = history[start - 2], history[start - 1]
-        exchange_cost = sum(message_cost(message) for message in exchange)
-        # The first kept exchange that needs the reminder must also make room for it.
-        triggers = not reminded and needs_reminder(language, exchange)
-        if triggers:
-            exchange_cost += message_cost(reminder)
-        if exchange_cost > remaining:
-            break
-        remaining -= exchange_cost
-        reminded = reminded or triggers
-        start -= 2
+    recalled = []
+    if memory is not None and memory.active:
+        floor = memory.floor(len(history))
+        room = remaining
+        # In this order: the newest exchange word for word, the memory (pins, then summaries), then more exchanges.
+        start, remaining, reminded = _keep_exchanges(
+            history, start, max(floor, len(history) - 2), remaining, reminded, reminder, language,
+        )
+        recall = memory.message(history, room=room, available=remaining)
+        if recall is not None:
+            recall_cost = message_cost(recall)
+            if not reminded and needs_reminder(language, [recall]):
+                # The record has non-English letters, so it brings the reminder, which also needs room.
+                recall = memory.message(history, room=room, available=remaining - message_cost(reminder))
+                if recall is not None and needs_reminder(language, [recall]):
+                    recall_cost = message_cost(recall) + message_cost(reminder)
+                    reminded = True
+                elif recall is not None:
+                    recall_cost = message_cost(recall)
+            if recall is not None:
+                remaining -= recall_cost
+                recalled = [recall]
+        if start == max(len(history) - 2, 0) or len(history) < 2:
+            start, remaining, reminded = _keep_exchanges(history, start, floor, remaining, reminded, reminder, language)
+    else:
+        start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded, reminder, language)
     if reminded:
         latest.insert(len(latest) if switching else -1, reminder)
     if note is not None and note is not reminder:
         latest.append(note)
-    return [system, *history[start:], *latest]
+    return [system, *recalled, *history[start:], *latest]
 
 
-def chat_messages(history, prompt, max_tokens, partial=None, *, model, language="en"):
-    """Return the messages to send for a prompt, or to continue its cut-off reply `partial`."""
-    return _build_messages(history, prompt, max_tokens, partial, model=model, language=language)
+def chat_messages(history, prompt, max_tokens, partial=None, *, model, language="en", memory=None):
+    """Return the messages to send for a prompt, or to continue its cut-off reply `partial`.
+
+    memory is the compaction.Compaction for this history, or None (see _build_messages).
+    """
+    return _build_messages(history, prompt, max_tokens, partial, model=model, language=language, memory=memory)
 
 
-def lookup_messages(history, prompt, max_tokens, passages, partial=None, *, model, language="en"):
+def lookup_messages(history, prompt, max_tokens, passages, partial=None, *, model, language="en", memory=None):
     """Return (messages, used): chat_messages() with looked-up passages, and the passages it includes.
 
     The excerpts go with the original question, also when continuing, and take their room before
@@ -261,12 +301,13 @@ def lookup_messages(history, prompt, max_tokens, passages, partial=None, *, mode
         try:
             messages = _build_messages(
                 history, prompt, max_tokens, partial, model=model, language=language, excerpts=excerpts,
+                memory=memory,
             )
         except ChatError:
             used = used[:-1]
         else:
             return messages, used
-    return chat_messages(history, prompt, max_tokens, partial, model=model, language=language), []
+    return chat_messages(history, prompt, max_tokens, partial, model=model, language=language, memory=memory), []
 
 
 def conversation(messages):

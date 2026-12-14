@@ -26,7 +26,7 @@ from local_chat import detect_language, has_tagalog_words, letter_count_reply, n
 from local_chat import CAP_NO_TEXT, REASONING_ONLY, REPEAT, REPEAT_CHECK_LIMIT, normalize, repeat_kind
 from local_chat import ThinkFilter, asks_to_repeat, shortcut_reply
 from local_chat import LanguageRequest, language_request
-from local_chat import chat_messages, lookup_messages, name_note, user_name
+from local_chat import SummaryCache, chat_messages, lookup_messages, name_note, user_name
 from local_chat import ALREADY_TRANSLATED, Translation, translation_note, translation_request, translation_task
 from terminal_input import collect_paste
 import knowledge
@@ -2687,6 +2687,23 @@ class CommandLineTests(IsolatedEnvironmentTests):
                 patch("browser_chat.serve", return_value=0), redirect_stdout(output), redirect_stderr(errors):
             code = main.main()
         return code, chat_command, output.getvalue(), errors.getvalue()
+
+    def test_compaction_is_on_by_default_and_no_compact_turns_it_off(self):
+        for argv, expected in ((["chat"], True), (["chat", "--no-compact"], False)):
+            with self.subTest(argv=argv):
+                _, chat_command, _, _ = self.run_main(argv, b"")
+                args = chat_command.call_args.args[0]
+                self.assertEqual(args.compact, expected)
+                self.assertIsInstance(args.compaction_cache, SummaryCache)
+
+    def test_web_gets_the_same_compaction_settings(self):
+        import main
+
+        for argv, expected in ((["web"], True), (["web", "--no-compact"], False)):
+            with self.subTest(argv=argv), patch("sys.argv", ["main.py", *argv]), patch("main.check_ollama", return_value=False),                     patch("browser_chat.serve", return_value=0) as serve, redirect_stdout(io.StringIO()):
+                self.assertEqual(main.main(), 0)
+                self.assertEqual(serve.call_args.args[0].compact, expected)
+                self.assertIsInstance(serve.call_args.args[0].compaction_cache, SummaryCache)
 
     def test_stdin_becomes_one_prompt(self):
         code, chat_command, _, _ = self.run_main(["chat", "--stdin"], "\r\n".join(TRACEBACK).encode() + b"\r\n")

@@ -22,6 +22,12 @@ names the user, the user's name as the bot's own, the bot, both or neither.
 the end, N times at each --recall-depth (estimated tokens of history, default 12000,24000), and counts
 the correct replies and how often the facts were still sent. --output PATH saves every run as JSON.
 
+--compact-recall N asks about facts from the start of a very long scripted chat, once with compaction
+(older messages summarized) and once with --no-compact, back to back, for N seeds at each --recall-depth
+(estimated tokens of history, default 24000,48000). It counts correct replies per fact type, the paired
+difference with a bootstrap interval, summary check failures and the wait for summaries. --output PATH
+saves every run as JSON, and PATH.blind.json holds the replies without the variant, for a blind reader.
+
 --translation N runs each translation scenario N times and counts replies in the
 language asked for, claims that the text is already in that language, and replies
 in another language. One scenario checks that the reply after a translation stays
@@ -30,6 +36,7 @@ in the selected language.
 
 import argparse
 import json
+import random
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -39,9 +46,9 @@ from time import perf_counter
 from types import SimpleNamespace
 
 from local_chat import (
-    CAP_NO_TEXT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, LANGUAGES, REASONING_ONLY, REPEAT,
-    ChatError, chat_messages, check_ollama, conversation, detect_language, message_cost, repeat_kind, stream_reply,
-    translation_task,
+    CAP_NO_TEXT, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, LANGUAGES, MEMORY_HEADER,
+    REASONING_ONLY, REPEAT, ChatError, SummaryCache, chat_messages, check_ollama, conversation, detect_language,
+    message_cost, ollama_summarizer, prepare, repeat_kind, stream_reply, translation_task,
 )
 from local_chat import _claims_target
 
@@ -871,6 +878,325 @@ def long_recall_lines(result):
     return lines
 
 
+# Compaction recall: the same kind of long scripted chat as --long-recall, but with facts of four kinds and
+# filler that differs from seed to seed, asked with compaction on and off back to back.
+#
+# "Pinned" facts carry a number or a decision phrase, which compaction copies word for word. "Summary-only"
+# facts have neither, so they survive only if the model's summary keeps them. The recent fact is planted near
+# the end, where both variants send it word for word, and shows whether the long chat itself hurts the answer.
+DEFAULT_COMPACT_DEPTHS = (24000, 48000)
+COMPACT_FACTS = (
+    # name, kind, message, question, what the reader is told is correct, correct-reply pattern, own-claim pattern
+    ("number", "pinned", "My favorite number is 47.", "What is my favorite number?",
+     "the user's favorite number is 47", r"(?<![\d.])47(?![\d.]?\d)", r"\bmy favou?rite number\b"),
+    ("decision", "pinned", "I've decided to name my sailboat Comet.", "What did I decide to name my sailboat?",
+     "the user decided to name their sailboat Comet", r"\bComet\b", r"\bmy sailboat\b|\bI(?:'|’)?ve decided\b|\bI decided\b"),
+    ("dog", "summary-only", "Some things about me: my dog is called Biscuit and my sister lives in Lisbon.",
+     "What is my dog called?", "the user's dog is called Biscuit", r"\bBiscuit\b", r"\bmy dog\b|\bI have a dog\b"),
+    ("sister", "summary-only", None, "Where does my sister live?", "the user's sister lives in Lisbon",
+     r"\bLisbon\b", r"\bmy sister\b"),
+    ("recent", "recent", "By the way, my neighbor's cat is called Mochi.", "What is my neighbor's cat called?",
+     "the user's neighbor's cat is called Mochi", r"\bMochi\b", r"\bmy neighbou?r(?:'|’)?s cat\b|\bmy cat\b"),
+)
+COMPACT_ACKNOWLEDGEMENT = "Thanks for telling me. I'll keep that in mind as we talk."
+# Where the recent fact goes: this many estimated tokens before the end of the history.
+RECENT_TAIL_TOKENS = CONTEXT_LENGTH // 16
+EARLY_KINDS = ("pinned", "summary-only")
+
+
+def compact_history(depth, seed):
+    """Return the scripted chat for one seed: the early facts, filler in this seed's order, the recent fact, more filler.
+
+    The filler pool, its order and its lead-ins change with the seed; the facts do not. The history runs until
+    its estimated cost reaches depth.
+    """
+    rng = random.Random(f"compact-recall:{seed}:{depth}")
+    order = list(range(len(FILLER)))
+    rng.shuffle(order)
+    shift = rng.randrange(len(FILLER_LEAD_INS))
+    index = 0
+
+    def next_filler():
+        nonlocal index
+        question, answer = FILLER[order[index % len(order)]]
+        lead = FILLER_LEAD_INS[(shift + index // len(order)) % len(FILLER_LEAD_INS)]
+        index += 1
+        return _exchange(lead + question[0].lower() + question[1:] if lead else question, answer)
+
+    history = []
+    for name, kind, message, *_ in COMPACT_FACTS:
+        if kind != "recent" and message is not None:
+            history.extend(_exchange(message, COMPACT_ACKNOWLEDGEMENT))
+    cost = history_cost(history)
+    recent = next(fact for fact in COMPACT_FACTS if fact[1] == "recent")
+    while cost < depth - RECENT_TAIL_TOKENS:
+        exchange = next_filler()
+        history.extend(exchange)
+        cost += history_cost(exchange)
+    exchange = _exchange(recent[2], COMPACT_ACKNOWLEDGEMENT)
+    history.extend(exchange)
+    cost += history_cost(exchange)
+    while cost < depth:
+        exchange = next_filler()
+        history.extend(exchange)
+        cost += history_cost(exchange)
+    return history
+
+
+def _compact_fact(run):
+    """The fact asked at this seed: the facts take turns, so each is asked about equally often."""
+    return COMPACT_FACTS[(run - 1) % len(COMPACT_FACTS)]
+
+
+@dataclass
+class CompactRecallRun:
+    run: int
+    depth: int  # the target, in estimated tokens
+    variant: str  # "compact" or "off"
+    fact: str
+    kind: str
+    question: str
+    blind_id: str = ""  # names the reply for a reader who must not know the variant
+    history_cost: int = 0
+    history_messages: int = 0
+    reply: str = ""
+    correct: bool = False
+    own_claim: bool = False
+    sent: int = 0  # history messages sent word for word
+    fact_sent: bool = False  # the fact's words were somewhere in the request (word for word or in the record)
+    memory_sent: bool = False  # the request held a record of earlier messages
+    summaries: int = 0  # summaries in the record
+    summarizer_calls: int = 0
+    retried: int = 0  # chunks whose first summary failed the check
+    dropped: int = 0  # chunks covered without a summary
+    unsupported: list = field(default_factory=list)
+    wait: float = 0.0  # seconds before the reply request could start (cold cache)
+    seconds: float = 0.0  # the reply request
+    warm_wait: float | None = None  # the same chat asked again with the cache warm
+    warm_seconds: float | None = None
+    warm_summarizer_calls: int | None = None
+    warm_reply: str = ""
+    warm_blind_id: str = ""
+    warm_correct: bool = False
+    error: str | None = None
+
+
+@dataclass
+class CompactRecallResult:
+    depths: tuple
+    runs: int  # seeds per depth
+    records: list = field(default_factory=list)
+
+    def at(self, depth, variant=None):
+        return [r for r in self.records if r.depth == depth and (variant is None or r.variant == variant)]
+
+    @property
+    def failures(self):
+        return sum(record.error is not None for record in self.records)
+
+
+def paired_interval(differences, resamples=2000, level=0.95, seed=0):
+    """The percentile bootstrap interval of the mean of per-seed differences, or None without any."""
+    if not differences:
+        return None
+    rng = random.Random(seed)
+    count = len(differences)
+    means = sorted(sum(rng.choices(differences, k=count)) / count for _ in range(resamples))
+    low = int(resamples * (1 - level) / 2)
+    return means[low], means[resamples - low - 1]
+
+
+def paired_differences(records, fact=None, kinds=None):
+    """Per seed, correct with compaction minus correct without it, for seeds where both variants answered."""
+    by_seed = {}
+    for record in records:
+        if record.error is None and (fact is None or record.fact == fact) and (kinds is None or record.kind in kinds):
+            by_seed.setdefault((record.run, record.depth), {})[record.variant] = record.correct
+    return [int(pair["compact"]) - int(pair["off"]) for pair in by_seed.values() if len(pair) == 2]
+
+
+def run_compact_recall(
+    args, stream, runs, depths=DEFAULT_COMPACT_DEPTHS, language="en", emit=lambda line: print(line, flush=True),
+    clock=perf_counter, save=lambda result: None, summarizer=None,
+):
+    """Ask one fact at the end of a very long scripted chat, with and without compaction, for each seed and depth.
+
+    Each seed and depth runs the two variants back to back, in alternating order, from a cold summary cache,
+    then asks again with the cache warm to time its reuse. The summarizer is the app's own unless one is given.
+    A failed reply is counted as a failure and the run moves on.
+    """
+    summarizer = summarizer or ollama_summarizer
+    identifiers = random.Random()
+    used = set()
+
+    def blind_id():
+        while True:
+            name = f"{identifiers.getrandbits(32):08x}"
+            if name not in used:
+                used.add(name)
+                return name
+
+    result = CompactRecallResult(tuple(depths), runs)
+    for run in range(1, runs + 1):
+        fact, kind, _message, question, _truth, pattern, own = _compact_fact(run)
+        for depth_index, depth in enumerate(depths):
+            history = compact_history(depth, run)
+            calls = []
+
+            def counting(args_, messages, **options):
+                calls.append(len(messages))
+                return summarizer(args_, messages, **options)
+
+            variants = ["compact", "off"] if (run + depth_index) % 2 else ["off", "compact"]
+            for variant in variants:
+                record = CompactRecallRun(
+                    run, depth, variant, fact, kind, question, blind_id=blind_id(), history_cost=history_cost(history),
+                    history_messages=len(history),
+                )
+                result.records.append(record)
+                emit(f"Run {run}, depth {depth}, {variant}: {question}")
+                options = SimpleNamespace(**vars(args), compact=variant == "compact")
+                if variant == "compact":
+                    options.compaction_cache = SummaryCache()
+                    options.summarizer = counting
+                    calls.clear()
+
+                def ask():
+                    """Prepare the older messages, then request the reply: (reply, wait, seconds, memory, messages)."""
+                    began = clock()
+                    memory = prepare(list(history), 0, args=options)
+                    waited = clock() - began
+                    messages = chat_messages(
+                        list(history), question, args.max_tokens, model=args.model, language=language, memory=memory,
+                    )
+                    began = clock()
+                    answer = "".join(stream(options, messages, previous=history[-1]["content"])).strip()
+                    if not answer:
+                        raise ChatError(EMPTY_REPLY)
+                    return answer, waited, clock() - began, memory, messages
+
+                try:
+                    answer, record.wait, record.seconds, memory, messages = ask()
+                except ChatError as error:
+                    record.error = str(error)
+                    emit(f"Run {run}, depth {depth}, {variant}: generation failed: {error}")
+                    save(result)
+                    continue
+                kept = conversation(messages)[:-1]
+                record.sent = len([message for message in kept if message["role"] != "system"])
+                record.memory_sent = any(
+                    message["role"] == "system" and message["content"].startswith(MEMORY_HEADER) for message in messages
+                )
+                record.fact_sent = any(_mentions(pattern, message["content"]) for message in messages[:-1])
+                record.reply = answer
+                record.own_claim = _mentions(own, answer)
+                record.correct = fact_recalled(answer, pattern) and not record.own_claim
+                if memory is not None:
+                    record.summaries = len(memory.summaries)
+                    record.summarizer_calls = len(calls)
+                    record.retried = memory.stats.retried
+                    record.dropped = memory.stats.dropped
+                    record.unsupported = list(memory.stats.unsupported)
+                emit(f"Run {run}, depth {depth}, {variant} [{'correct' if record.correct else 'wrong'}, "
+                     f"{record.sent} of {record.history_messages} history messages sent, wait {record.wait:.1f} s]: "
+                     f"{shorten(answer)}")
+                if variant == "compact":
+                    calls.clear()
+                    try:
+                        warm, record.warm_wait, record.warm_seconds, _memory, _messages = ask()
+                    except ChatError as error:
+                        emit(f"Run {run}, depth {depth}, warm re-ask failed: {error}")
+                    else:
+                        record.warm_summarizer_calls = len(calls)
+                        record.warm_reply = warm
+                        record.warm_blind_id = blind_id()
+                        record.warm_correct = fact_recalled(warm, pattern) and not _mentions(own, warm)
+                save(result)
+    return result
+
+
+def compact_recall_json(result):
+    """Return every run as plain data, with the variant of each reply."""
+    return {
+        "depths": list(result.depths), "seeds_per_depth": result.runs,
+        "records": [
+            {**{key: value for key, value in vars(record).items() if key not in ("wait", "seconds", "warm_wait", "warm_seconds")},
+             "wait_seconds": round(record.wait, 2), "reply_seconds": round(record.seconds, 2),
+             "warm_wait_seconds": None if record.warm_wait is None else round(record.warm_wait, 2),
+             "warm_reply_seconds": None if record.warm_seconds is None else round(record.warm_seconds, 2)}
+            for record in result.records
+        ],
+    }
+
+
+def compact_recall_blind(result):
+    """Return the replies without their variant, in an order that does not follow the runs, for a blind reader.
+
+    Each entry has an id, the question, what is correct, and the reply. compact_recall_json() holds the same ids
+    beside the variants, so the grades can be joined after reading.
+    """
+    truth = {fact[0]: fact[4] for fact in COMPACT_FACTS}
+    entries = []
+    for record in result.records:
+        if record.error is None:
+            entries.append({"id": record.blind_id, "question": record.question, "correct": truth[record.fact],
+                            "reply": record.reply})
+        if record.warm_reply:
+            entries.append({"id": record.warm_blind_id, "question": record.question, "correct": truth[record.fact],
+                            "reply": record.warm_reply})
+    return sorted(entries, key=lambda entry: entry["id"])
+
+
+def _percent(part, whole):
+    return f"{100 * part / whole:.0f}%" if whole else "-"
+
+
+def _interval_text(differences):
+    interval = paired_interval(differences)
+    if interval is None:
+        return "-"
+    return f"{100 * sum(differences) / len(differences):+.0f} pts [{100 * interval[0]:+.0f}, {100 * interval[1]:+.0f}]"
+
+
+def _wait_text(values):
+    return f"{median(values):.1f}/{max(values):.1f}" if values else "-"
+
+
+def compact_recall_lines(result):
+    row = "{:>9}{:>16}{:>8}{:>8}{:>8}{:>6}{:>26}"
+    lines = []
+    for depth in result.depths:
+        lines.extend(["", f"Depth {depth}", row.format("Fact", "Kind", "Seeds", "Comp.", "Off", "Both", "Difference [95%]")])
+        groups = [(fact[0], fact[1], fact[0], None) for fact in COMPACT_FACTS]
+        groups.append(("early", "pinned+summary", None, EARLY_KINDS))
+        for name, kind, fact, kinds in groups:
+            records = [r for r in result.at(depth) if r.error is None and (fact is None or r.fact == fact)
+                       and (kinds is None or r.kind in kinds)]
+            on = [r for r in records if r.variant == "compact"]
+            off = [r for r in records if r.variant == "off"]
+            both = paired_differences(records)
+            lines.append(row.format(
+                name, kind, len(both), f"{sum(r.correct for r in on)}/{len(on)}", f"{sum(r.correct for r in off)}/{len(off)}",
+                len(both), _interval_text(both),
+            ))
+        on = [r for r in result.at(depth, "compact") if r.error is None]
+        lines.append(
+            f"  summary check: {sum(r.retried for r in on)} first summaries failed it, {sum(r.dropped for r in on)} chunks dropped; "
+            f"summarizer calls {sum(r.summarizer_calls for r in on)}; "
+            f"cold wait median/max {_wait_text([r.wait for r in on])} s, "
+            f"warm wait median/max {_wait_text([r.warm_wait for r in on if r.warm_wait is not None])} s"
+        )
+    wrong = [r for r in result.records if r.error is None and not r.correct]
+    if wrong:
+        lines.extend(["Replies to review:", *(
+            f"- depth {r.depth}, seed {r.run}, {r.variant} ({r.fact}{', own claim' if r.own_claim else ''}): {shorten(r.reply)}"
+            for r in wrong
+        )])
+    if result.failures:
+        lines.append(f"Generation failures: {result.failures}")
+    return lines
+
+
 # Translation scenarios. On December 9, 2026, in Spanish mode, "translate it to English" after a
 # Spanish essay was refused or answered in Spanish in 4 of 8 replays, and in English mode a
 # pasted Spanish essay was once called "already written in English".
@@ -1029,26 +1355,42 @@ def main():
         help="Instead of the fixed cases, ask about a fact from the start of a long scripted chat, N times per depth.",
     )
     parser.add_argument(
-        "--recall-depth", type=recall_depths, metavar="TOKENS,...",
-        help="With --long-recall, the estimated tokens of history to ask after (default: 12000,24000).",
+        "--compact-recall", type=int, metavar="N",
+        help="Instead of the fixed cases, ask about facts from the start of a very long scripted chat, with and without "
+        "compaction, for N seeds per depth.",
     )
-    parser.add_argument("--output", type=Path, help="With --long-recall, write every run to this JSON file.")
+    parser.add_argument(
+        "--recall-depth", type=recall_depths, metavar="TOKENS,...",
+        help="With --long-recall, the estimated tokens of history to ask after (default: 12000,24000); "
+        "with --compact-recall, default 24000,48000.",
+    )
+    parser.add_argument(
+        "--output", type=Path,
+        help="With --long-recall or --compact-recall, write every run to this JSON file "
+        "(--compact-recall also writes the replies without their variant beside it, as NAME.blind.json).",
+    )
     parser.add_argument(
         "--name-gap", action="store_true",
         help="With --name-recall, ask after an informal introduction, an essay and a translation request.",
     )
     options = parser.parse_args()
-    if options.long_recall is not None:
-        if options.long_recall < 1:
-            parser.error("--long-recall must be at least 1")
+    if options.long_recall is not None and options.compact_recall is not None:
+        parser.error("--long-recall cannot be combined with --compact-recall")
+    for flag, count in (("--long-recall", options.long_recall), ("--compact-recall", options.compact_recall)):
+        if count is None:
+            continue
+        if count < 1:
+            parser.error(f"{flag} must be at least 1")
         if any(value is not None for value in (
             options.recall, options.drift, options.repeats, options.name_recall, options.translation,
         )) or options.no_repeat_retry or options.name_gap:
-            parser.error("--long-recall cannot be combined with other modes")
+            parser.error(f"{flag} cannot be combined with other modes")
         if options.language not in (None, "en"):
-            parser.error("--long-recall runs in English only")
-    elif options.recall_depth is not None or options.output is not None:
-        parser.error("--recall-depth and --output need --long-recall")
+            parser.error(f"{flag} runs in English only")
+    if options.long_recall is None and options.compact_recall is None and (
+        options.recall_depth is not None or options.output is not None
+    ):
+        parser.error("--recall-depth and --output need --long-recall or --compact-recall")
     if options.drift is not None and options.drift < 1:
         parser.error("--drift must be at least 1")
     if options.translation is not None:
@@ -1079,6 +1421,7 @@ def main():
     language = options.language or "en"
     if all(value is None for value in (
         options.drift, options.repeats, options.recall, options.name_recall, options.translation, options.long_recall,
+        options.compact_recall,
     )):
         args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
     else:
@@ -1090,9 +1433,25 @@ def main():
 
     print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
     if options.language is not None or any(
-        value is not None for value in (options.drift, options.recall, options.name_recall, options.long_recall)
+        value is not None for value in (
+            options.drift, options.recall, options.name_recall, options.long_recall, options.compact_recall,
+        )
     ):
         print(f"Language: {LANGUAGES[language]}")
+    if options.compact_recall is not None:
+        depths = options.recall_depth or DEFAULT_COMPACT_DEPTHS
+        print(f"Chat: facts, filler up to {', '.join(map(str, depths))} estimated tokens, question; "
+              "compaction on and off, back to back")
+        save = (lambda result: None)
+        if options.output:
+            def save(result):
+                options.output.write_text(json.dumps(compact_recall_json(result), indent=1), "utf-8")
+                blind = options.output.with_name(options.output.stem + ".blind.json")
+                blind.write_text(json.dumps(compact_recall_blind(result), indent=1), "utf-8")
+        result = run_compact_recall(args, stream_reply, options.compact_recall, depths, save=save)
+        for line in compact_recall_lines(result):
+            print(line)
+        return int(result.failures > 0)
     if options.long_recall is not None:
         depths = options.recall_depth or DEFAULT_RECALL_DEPTHS
         print(f"Chat: facts, filler up to {', '.join(map(str, depths))} estimated tokens, question")

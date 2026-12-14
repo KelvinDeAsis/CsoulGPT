@@ -378,6 +378,53 @@ def load_chat(directory, chat_id):
     return chat
 
 
+SUMMARY_KEY = re.compile(r"[0-9a-f]{64}")
+
+
+def _valid_summary(entry):
+    """Whether one entry of a chat's summaries has the shape compaction writes."""
+    if not isinstance(entry, dict):
+        return False
+    start, end = entry.get("start"), entry.get("end")
+    return (
+        isinstance(entry.get("key"), str) and SUMMARY_KEY.fullmatch(entry["key"]) is not None
+        and isinstance(entry.get("model"), str)
+        and isinstance(entry.get("text"), str) and bool(entry["text"].strip())
+        and all(isinstance(value, int) and not isinstance(value, bool) for value in (start, end))
+        and 0 <= start < end
+    )
+
+
+def valid_summaries(chat):
+    """The well-formed entries of the chat's `summaries` field: older text compaction wrote for the model.
+
+    A field that is missing, is not a list, or holds a malformed entry is ignored entry by entry; it never
+    makes the chat unreadable, because the messages do not depend on it. Entries are plain dicts with the
+    key, model, start and end (absolute exchange indices) and text.
+    """
+    entries = chat.get("summaries") if isinstance(chat, dict) else None
+    return [entry for entry in entries if _valid_summary(entry)] if isinstance(entries, list) else []
+
+
+def add_summaries(chat, entries):
+    """Add summary entries a chat does not hold yet (by key) and return how many were added.
+
+    Never touches the chat's messages, and adds no field when there is nothing to add. A `summaries`
+    field that is not a list is replaced when something is added.
+    """
+    known = {entry["key"] for entry in valid_summaries(chat)}
+    fresh = []
+    for entry in entries:
+        if _valid_summary(entry) and entry["key"] not in known:
+            fresh.append(dict(entry))
+            known.add(entry["key"])
+    if fresh:
+        if not isinstance(chat.get("summaries"), list):
+            chat["summaries"] = []
+        chat["summaries"].extend(fresh)
+    return len(fresh)
+
+
 def summary(chat):
     return {
         "id": chat["id"],
@@ -476,8 +523,10 @@ class Recorder:
         """Begin a new chat with the next turn (the user typed /reset)."""
         self.chat, self.written, self.deleted = None, False, False
 
-    def record(self, prompt, reply, *, language, lookup=False, truncated=False):
+    def record(self, prompt, reply, *, language, lookup=False, truncated=False, summaries=()):
         """Add a finished turn and save the chat. Never raises.
+
+        summaries are compaction entries for the chat's older messages, saved beside them (see add_summaries).
 
         A failed save keeps the turn in memory, so the next save writes it too. A chat that was
         deleted while it was open is not saved again until /reset starts a new one.
@@ -492,6 +541,7 @@ class Recorder:
                     settings=self.settings, replay_of=self.replay_of,
                 )
             add_turn(self.chat, prompt, reply, language=language, lookup=lookup, truncated=truncated)
+            add_summaries(self.chat, summaries)
             save_chat(self.directory, self.chat, new=new or not self.written, written=self.written)
             self.written = True
         except ChatDeleted:

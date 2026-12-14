@@ -13,6 +13,7 @@ from typing import NamedTuple
 import webbrowser
 
 import chat_store
+from csoulgpt import compaction
 from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
     APPROVED_LANGUAGES, EMPTY_REPLY, EXCERPTS_LACKING, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated,
@@ -40,7 +41,8 @@ class Turn(NamedTuple):
     """What a request asked for, as far as saving it goes.
 
     partial is the cut-off reply being continued, if any. turn_id names the page's turn, so a
-    continued or restarted turn replaces its saved reply instead of adding another.
+    continued or restarted turn replaces its saved reply instead of adding another. summaries are the
+    compaction entries (plain dicts) this request used that the saved chat may not hold yet.
     """
 
     chat: str | None
@@ -49,6 +51,7 @@ class Turn(NamedTuple):
     language: str
     lookup: bool
     partial: str | None
+    summaries: tuple = ()
 
 
 class ChatHandler(BaseHTTPRequestHandler):
@@ -196,6 +199,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                     saved, turn.prompt, reply, language=turn.language, lookup=turn.lookup, truncated=truncated,
                     turn_id=turn.turn_id,
                 )
+                # Only summaries that still describe the saved messages at their positions: the chat may have
+                # been continued or restarted since. The messages themselves are never changed.
+                chat_store.add_summaries(saved, compaction.matching_entries(saved["messages"], turn.summaries))
                 chat_store.save_chat(directory, saved, new=new)
                 return {"chat": saved["id"]}
         except chat_store.ChatDeleted:
@@ -206,10 +212,41 @@ class ChatHandler(BaseHTTPRequestHandler):
                 print(f"Could not save this chat: {error}", file=sys.stderr)
             return {"chat": turn.chat} if turn.chat else {}
 
-    def read_request(self):
+    def stored_summaries(self, chat_id, history, offset):
+        """The summaries the saved browser chat holds that match both its messages and this page's history.
+
+        Another tab may have moved the saved chat on, so a summary is used only when the messages it shares with
+        the page's history (from offset on) are the same in both; none when the chat is unavailable.
+        """
+        directory = self.saving_to()
+        if directory is None or not chat_id:
+            return []
+        try:
+            saved = chat_store.load_chat(directory, chat_id)
+        except (chat_store.ChatStoreError, OSError):
+            return []
+        if saved["source"] != "browser":
+            return []
+        messages = saved["messages"]
+
+        def same(start, end):  # absolute message indices
+            return [(m["role"], m["content"]) for m in messages[start:end]] == [
+                (m["role"], m["content"]) for m in history[start - offset:end - offset]
+            ]
+
+        return [
+            summary for summary in compaction.stored_summaries(saved, self.args.model, chat_store.valid_summaries)
+            if summary.end * 2 <= offset or (
+                summary.end * 2 <= offset + len(history) and same(max(summary.start * 2, offset), summary.end * 2)
+            )
+        ]
+
+    def read_request(self, on_status=None):
         """Return (answer, messages, previous, suggestion, sources, translation, without_excerpts, turn).
 
-        turn is the Turn the request asks for, for saving it.
+        turn is the Turn the request asks for, for saving it. on_status("compacting") is called before the
+        first wait for a summary of older messages; the request may carry history_offset, the number of
+        messages (an even number) the page left out of the front of its history.
 
         answer is set when the request is answered without the model. Otherwise messages are
         what to send; for a new prompt, previous is the last reply in the history and
@@ -234,6 +271,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         if turn_id is not None and not chat_store.is_valid_turn_id(turn_id):
             raise ValueError
         language = request.get("language")
+        offset = request.get("history_offset", 0)
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or offset % 2:
+            raise ValueError
         looking = request.get("lookup", False)
         if not isinstance(looking, bool):
             raise ValueError
@@ -271,6 +311,15 @@ class ChatHandler(BaseHTTPRequestHandler):
             answer = shortcut_reply(prompt, previous, language)
             if answer is not None:
                 return answer, None, None, None, None, None, None, turn
+        # Older messages are summarized before the request is built, and the browser is told while it waits.
+        memory = None
+        if history and getattr(self.args, "compact", False):
+            memory = compaction.prepare(
+                history, offset, args=self.args, store_summaries=self.stored_summaries(chat_id, history, offset),
+                cancelled=self.client_gone, on_status=on_status,
+            )
+            if memory is not None:
+                turn = turn._replace(summaries=tuple(memory.unsaved()))
         sources = None
         without_excerpts = None  # the same request without excerpts, for a reply that finds they do not answer
         if looking:
@@ -280,14 +329,16 @@ class ChatHandler(BaseHTTPRequestHandler):
                 raise ChatError(str(error)) from error
             messages, sources = lookup_messages(
                 history, prompt, self.args.max_tokens, passages, incomplete, model=self.args.model, language=language,
+                memory=memory,
             )
             if sources and incomplete is None:
                 without_excerpts = chat_messages(
-                    history, prompt, self.args.max_tokens, model=self.args.model, language=language,
+                    history, prompt, self.args.max_tokens, model=self.args.model, language=language, memory=memory,
                 )
         else:
             messages = chat_messages(
                 history, prompt, self.args.max_tokens, incomplete, model=self.args.model, language=language,
+                memory=memory,
             )
         suggestion = suggested_language(prompt, language) if incomplete is None else None
         translation = translation_task(history, prompt) if incomplete is None and not looking else None
@@ -308,7 +359,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
             try:
-                answer, messages, previous, suggestion, sources, translation, without_excerpts, turn = self.read_request()
+                answer, messages, previous, suggestion, sources, translation, without_excerpts, turn = self.read_request(
+                    on_status=lambda status: event(status=status),
+                )
                 if answer is not None:
                     event(text=answer)
                     event(done=True, **self.save_turn(turn, answer, False))
