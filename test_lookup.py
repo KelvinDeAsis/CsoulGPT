@@ -148,9 +148,9 @@ class LookupMessagesTests(unittest.TestCase):
         question = "Where does José live?"
         messages, _ = looked_up([], question, found)
         self.assertEqual(messages[1:], [ENGLISH_REMINDER, with_block(question, found)])
-        question = "Please reply in Spanish."  # plain ASCII, so no reminder
+        question = "Please reply in Spanish."  # a request for another language: the reminder comes after it
         messages, _ = looked_up([], question, found)
-        self.assertEqual(messages[1:], [with_block(question, found)])
+        self.assertEqual(messages[1:], [with_block(question, found), ENGLISH_REMINDER])
         # A continuation keeps today's place: just before the continue request.
         messages, _ = looked_up([], "Where does José live?", found, partial="In")
         self.assertEqual(

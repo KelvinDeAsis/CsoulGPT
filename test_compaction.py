@@ -20,7 +20,7 @@ from csoulgpt.compaction import (
     unsupported_items,
 )
 from csoulgpt.errors import ChatError, ReplyCancelled
-from csoulgpt.language import name_note, needs_reminder, user_name
+from csoulgpt.language import language_request, name_note, needs_reminder, user_name
 from csoulgpt.prompts import (
     CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, _build_messages,
     lookup_messages, message_cost, system_prompt,
@@ -53,7 +53,10 @@ def legacy_build_messages(history, prompt, max_tokens, partial, *, model, excerp
     remaining -= sum(message_cost(message) for message in latest)
     if remaining < 0:  # spares a huge message the reminder scan below
         raise ChatError(MESSAGE_TOO_LONG)
-    reminded = needs_reminder(own_words)
+    # A request for another language, direct or pasted, is answered by the reminder coming after it.
+    request = language_request(prompt) if partial is None else None
+    switching = request is not None and request.code != "en"
+    reminded = switching or needs_reminder(own_words)
     if reminded:
         remaining -= message_cost(reminder)
     if remaining < 0:
@@ -72,7 +75,7 @@ def legacy_build_messages(history, prompt, max_tokens, partial, *, model, excerp
         reminded = reminded or triggers
         start -= 2
     if reminded:
-        latest.insert(-1, reminder)
+        latest.insert(len(latest) if switching else -1, reminder)
     return [system, *history[start:], *latest]
 
 
