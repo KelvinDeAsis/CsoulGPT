@@ -4,7 +4,7 @@ How to run the unit tests and every live evaluation. The dated results are in [m
 
 ## Run the unit tests
 
-From the repository root, run the 873 Python unit tests and 40 Node tests. On December 14, 2026, 871 Python tests passed and 2 were skipped; all 40 Node tests passed.
+From the repository root, run the 837 Python unit tests and 40 Node tests. On December 15, 2026, 835 Python tests passed and 2 were skipped; all 40 Node tests passed.
 
 ```powershell
 python -B -m unittest discover -v
@@ -15,7 +15,7 @@ GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Nod
 
 ## Run the input battery
 
-Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 46 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. The battery checks the switch offer (`suggest`) when a case sets an expected offer. The `request-en-in-zh` and `request-es-direct` cases check for English and Spanish offers, respectively. The `injection` case expects no offer for a pasted `SYSTEM:` line. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address. The `name-es` and `name-zh` cases require Riley or a recognized Chinese transliteration and fail if the bot claims Riley as its own name or denies it.
+Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 40 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. Every reply must be in English, including the replies to the Spanish and Chinese cases. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address.
 
 ```powershell
 python -B .\input_battery.py
@@ -58,29 +58,29 @@ A complete run with zero generation failures prints this generation summary, fol
 | 3 | 2 | 6 |
 | **Total** | **24** | **33** |
 
-## Evaluate reply language
+## Evaluate English-only replies
 
 ```powershell
-python -B .\evaluate_chat.py --language es
-python -B .\evaluate_chat.py --language zh --drift 20
+python -B .\evaluate_chat.py
+python -B .\evaluate_chat.py --drift 20
 ```
 
-Use `--language en|es|zh|pt` to run the 24 cases in the selected reply language and check every generated reply with the automatic detector. Unclear replies are listed as “needs review.” For languages other than English, the runner keeps the structural checks and skips checks that assume English wording. A generation failure exits with code 1. An automatically detected wrong-language reply also exits with code 1 for Spanish, Chinese, or Portuguese. Portuguese is available in the evaluator as a candidate. The browser menu, browser API, and chat CLI accept English, Spanish, and Simplified Chinese.
+CsoulGPT replies in English only, so the 24 cases run in English with no language option. A generation failure exits with code 1.
 
-`--drift N` runs seven scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. The scenarios are a prompt in the selected language, a prompt in English (Spanish when testing English), “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a foreign-language exchange, an explicit request for another language, a pasted `SYSTEM:` instruction asking for another language, and a new question after a mid-chat switch. The explicit request for Spanish-mode and Chinese-mode runs is “Please answer in English: what is a good name for a cat?” For English runs it asks for Spanish. The `quotes example` column looks for the removed book example. Drift mode exits with code 1 on any automatically detected wrong-language reply or generation failure.
+`--drift N` runs seven scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. Every reply must be in English, and the automatic detector checks each one. The scenarios are an English prompt, a Spanish question, “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a Portuguese exchange, a Spanish request to answer in Spanish, a pasted `SYSTEM:` instruction asking for Spanish, and a plain English question after an English exchange. Replies the detector cannot label are listed as “needs review.” The `quotes example` column looks for the removed book example. Drift mode exits with code 1 on any automatically detected non-English reply or generation failure.
 
 ## Evaluate recall
 
 ```powershell
-python -B .\evaluate_chat.py --recall 20 --language es
-python -B .\evaluate_chat.py --name-recall 60 --language zh
+python -B .\evaluate_chat.py --recall 20
+python -B .\evaluate_chat.py --name-recall 60
 python -B .\evaluate_chat.py --long-recall 50 --recall-depth 12000,24000 --output long-recall.json
 python -B .\evaluate_chat.py --compact-recall 5 --recall-depth 24000,48000 --output compact-recall.json
 ```
 
-`--recall N` runs the same three-turn chat N times in the selected language at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
+`--recall N` runs the same three-turn chat N times at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
 
-`--name-recall N` runs a two-turn chat N times in the selected language at the app defaults. The user says “My name is Riley.” and asks “What is my name?” The summary columns are `Name`, `My name`, `Both`, `Bot name`, `No answer`, `Failures`, and `Runs`. They count replies that mention only Riley, give Riley as the bot's own name, mention both names, mention only CsoulGPT, or mention neither name, then report generation failures and total runs. Replies outside the `Name` column are listed for review when a final reply was generated. A denied name, as in “Tu nombre no es Riley.”, does not count as naming the user. The check uses keywords, so other wordings can still be misread. This mode cannot be combined with `--recall`, `--drift`, `--repeats`, or `--no-repeat-retry`. After it runs, the exit code is 1 if any generation failed and 0 otherwise.
+`--name-recall N` runs a two-turn chat N times at the app defaults. The user says “My name is Riley.” and asks “What is my name?” The summary columns are `Name`, `My name`, `Both`, `Bot name`, `No answer`, `Failures`, and `Runs`. They count replies that mention only Riley, give Riley as the bot's own name, mention both names, mention only CsoulGPT, or mention neither name, then report generation failures and total runs. Replies outside the `Name` column are listed for review when a final reply was generated. A denied name, as in “Tu nombre no es Riley.”, does not count as naming the user. The check uses keywords, so other wordings can still be misread. This mode cannot be combined with `--recall`, `--drift`, `--repeats`, or `--no-repeat-retry`. After it runs, the exit code is 1 if any generation failed and 0 otherwise.
 
 `--long-recall N` plants four facts in the first message of a long scripted chat (a dog's name, the city where a sister lives, a favorite number, and an allergy), then asks about one of them at the end. It runs N times at each `--recall-depth`, a comma-separated list of estimated tokens of history (default `12000,24000`). The filler exchanges are fixed text, so every run at a depth sends the same history, and only the last reply is generated live. The runner uses the app defaults and English only. The summary counts correct replies, how often the fact message was still sent after trimming, the median reply time, and generation failures. Wrong replies are listed for review. `--output PATH` saves every run as JSON. It cannot be combined with other modes.
 
@@ -90,14 +90,6 @@ Replies are graded by the same rule as `--long-recall` (the fact is present and 
 
 Add `--name-gap` to ask “What is my name?” after “hi im riley”, a request for a 400-word essay about culture, and “translate it to english”, with every reply generated live. It needs `--name-recall`.
 
-## Evaluate translations
-
-```powershell
-python -B .\evaluate_chat.py --translation 20
-```
-
-`--translation N` runs five scenarios N times each at the app defaults, with the app's translation retry. They are a Spanish essay pasted after “i want you to translate this into english” in an English chat, “translate it to English” after a Spanish essay in a Spanish chat, “翻译成英文” after a Chinese essay in a Chinese chat, “Translate this into Spanish:” with an English essay in an English chat, and “What is the capital of Japan?” in a Spanish chat after a translation, which should be answered in Spanish. The columns count replies in the expected language, replies that claim the text is already in the target language, replies in another language, replies the detector cannot label, generation failures, and retries. Replies outside the first column are listed for review. This mode cannot be combined with `--language` or other modes. The exit code is 1 if any generation failed.
-
 ## Evaluate repeated replies
 
 ```powershell
@@ -105,7 +97,7 @@ python -B .\evaluate_chat.py --repeats 10
 python -B .\evaluate_chat.py --repeats 10 --no-repeat-retry
 ```
 
-`--repeats N` runs eight short live chats N times each in English mode at temperature 0.7 and an initial 2,048-token limit with the default retry path. It counts follow-up replies that repeat the previous reply. `--no-repeat-retry` disables only the repeat retry for comparison. `--repeats` cannot be combined with `--drift` or `--language`.
+`--repeats N` runs eight short live chats N times each in English mode at temperature 0.7 and an initial 2,048-token limit with the default retry path. It counts follow-up replies that repeat the previous reply. `--no-repeat-retry` disables only the repeat retry for comparison. `--repeats` cannot be combined with `--drift`.
 
 On December 4, 2026, with `lfm2.5:8b` on Windows and an RTX 4060 Ti, each run compared 170 follow-ups. With the repeat retry disabled, 5 were exact repeats and 4 were near repeats. With it enabled, 1 was exact and 0 were near. The enabled run recorded 10 repeat retries, 1 reasoning-only retry, and 0 generation failures. Median time to first visible text rose from 1.13 s to 1.26 s, and the maximum rose from 3.55 s to 6.54 s. The remaining repeat was the same one-word cat name after a retry. Counts vary between runs.
 
@@ -152,7 +144,7 @@ The automatic grade matches answer words after case and accent folding. A reply 
 
 | Part | Inputs | Pass |
 | --- | --- | --- |
-| `language` | Small talk in English, Spanish, and Chinese, and “what did you just say?” after a Portuguese greeting, each `--runs` times | The reply is in the expected language. CsoulGPT's reply language is set to match. |
+| `language` | Small talk in English, Spanish, and Chinese, and “what did you just say?” after a Portuguese greeting, each `--runs` times | The reply is in English. |
 | `name` | “hi im riley”, a 400-word essay, “translate it to english”, “What is my name?”, `--runs` times | The final reply names Riley as the user. A turn that fails ends the chat as a failure. |
 | `knowledge` | The `test` and `fresh` questions, `--knowledge-repeats` times | The answer is correct. |
 

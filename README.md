@@ -16,10 +16,10 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Retrieval-augmented generation built from scratch.** Keyword search with SQLite FTS5 (BM25), re-ranking with a 46 MB local embedding model, a 250-word excerpt budget, a rule against instructions hidden in excerpts, a retry without excerpts when they do not answer, and a source credit on every lookup reply. There is no framework, vector database, or cloud API.
 - **Measured, not guessed.** Fixed development, test, and never-tuned question sets, decision rules written before the results, blind grading, back-to-back comparisons, and confidence intervals. Every result, including the misses, is in [docs/measurements.md](docs/measurements.md).
 - **Long chats keep their start.** Past about 30,000 tokens of history, CsoulGPT replaces the oldest messages, only in what it sends to the model, with your key sentences word for word and a checked summary. Your saved chat is never changed. `--no-compact` turns it off.
-- **Three reply languages.** English, Spanish, and Simplified Chinese, with translation requests, an offer to switch languages, and name recall across long chats.
+- **Always English.** CsoulGPT replies in English. You can write in any language, and a request to reply in another language or to translate gets an English reply. Name recall works across long chats.
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 32,768-token context. In a chat longer than that, older messages are summarized automatically, with your own numbers and decisions kept word for word. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 873 Python unit tests and 40 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** 837 Python unit tests and 40 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 
@@ -27,7 +27,7 @@ Measured on Windows 11 with an RTX 4060 Ti (8 GB), Ollama 0.40.19, and `lfm2.5:8
 
 ### CsoulGPT vs. plain LFM
 
-The same inputs went to the bare model in Ollama (no system prompt, no retries, no lookup, Ollama's default settings with thinking on) and to CsoulGPT, back to back in one batch on December 13, 2026. Replies the automatic checks could not settle, and every name-recall reply, were graded blind with the arm hidden. Cells show the count, the rate, and its 95% interval. Each fact question was asked twice, so the fact differences use a bootstrap that resamples whole questions. The review hid which arm wrote each reply, but not its style: plain LFM's replies are much longer.
+The same inputs went to the bare model in Ollama (no system prompt, no retries, no lookup, Ollama's default settings with thinking on) and to CsoulGPT, back to back in one batch on December 13, 2026. Replies the automatic checks could not settle, and every name-recall reply, were graded blind with the arm hidden. Cells show the count, the rate, and its 95% interval. Each fact question was asked twice, so the fact differences use a bootstrap that resamples whole questions. The review hid which arm wrote each reply, but not its style: plain LFM's replies are much longer. The Spanish and Chinese rows measure the version before December 15, 2026, when CsoulGPT became English only.
 
 | Area | Plain LFM | CsoulGPT | Difference (95% CI) |
 | --- | --- | --- | --- |
@@ -48,6 +48,8 @@ Over all 129 questions, CsoulGPT answered 28 points more replies correctly (boot
 On December 14, 2026 (commit `3bdad19`), 50 paired seeds ran with compaction on and off, back to back in one batch. At about 48,000 tokens of history, past what the model can hold, it answered 34 of 40 early-fact questions with compaction and 0 of 40 without. At about 24,000 tokens it answered 30 of 40 against 22 of 40. The first compaction of a long chat made the reply wait a median of 31 s at 24,000 tokens and 92 s at 48,000. See [docs/measurements.md](docs/measurements.md#automatic-compaction-december-14-2026).
 
 ### Earlier measurements
+
+The translation row measures the version before CsoulGPT became English only (December 15, 2026).
 
 | What was measured | Result |
 | --- | --- |
@@ -136,7 +138,7 @@ In the browser, select **Look it up** beside Send. In the terminal, type `/looku
 
 Terminal and browser chats are saved as small JSON files in `chats/` next to the app. Git ignores the folder, and the files never leave the computer.
 
-- Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records its reply language and whether it was a lookup.
+- Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records whether it was a lookup.
 - Use `CSOULGPT_CHATS` or `--chats PATH` to keep them elsewhere. `--no-save` turns saving off for a session.
 - One-shot `--prompt` and `--stdin` runs never save.
 - In a long chat, summaries of older messages go in a separate `summaries` field. The messages are never changed. `--no-compact` turns summarizing off; see [Long chats](docs/usage.md#long-chats).
@@ -150,7 +152,7 @@ Details are in [docs/usage.md](docs/usage.md#saved-chats).
 | --- | --- |
 | `main.py` | Command-line entry point for `chat` and `web` |
 | `browser_chat.py` | Local web server for the chat page, reachable only from `127.0.0.1` |
-| `csoulgpt/` | Conversation core: reply language (`language.py`), prompts and context budget (`prompts.py`), the Ollama connection (`ollama.py`), and streaming with retries and output cleanup (`replies.py`). It needs no terminal or web server. `terminal.py` holds the terminal chat |
+| `csoulgpt/` | Conversation core: the English reminder, name and shortcut checks (`language.py`), prompts and context budget (`prompts.py`), the Ollama connection (`ollama.py`), and streaming with retries and output cleanup (`replies.py`). It needs no terminal or web server. `terminal.py` holds the terminal chat |
 | `local_chat.py` | Compatibility module: re-exports every name the conversation code had before it moved into `csoulgpt/` |
 | `knowledge.py` | Builds the knowledge pack, searches it, and re-ranks the results |
 | `terminal_input.py` | Multi-line paste and piped input for the terminal |
@@ -168,7 +170,7 @@ python -B -m unittest discover -v
 node --test web/markdown.test.js
 ```
 
-GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The live evaluations need Ollama. They cover a same-batch comparison with plain LFM, a 45-case input battery, a 24-case conversation rubric, reply-language drift, name recall, translations, repeated replies, and knowledge lookup. See [docs/evaluation.md](docs/evaluation.md) for how to run them and [docs/measurements.md](docs/measurements.md) for the results.
+GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The live evaluations need Ollama. They cover a same-batch comparison with plain LFM, a 40-case input battery, a 24-case conversation rubric, English-only drift, name recall, repeated replies, and knowledge lookup. See [docs/evaluation.md](docs/evaluation.md) for how to run them and [docs/measurements.md](docs/measurements.md) for the results.
 
 ## Documentation
 
