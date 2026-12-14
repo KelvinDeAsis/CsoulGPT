@@ -91,6 +91,8 @@ def new_chat(*, model, source, settings=None, replay_of=None, chat_id=None):
         "updated": stamp,
         "source": source,
         "model": model,
+        # Always English. Older versions of the app require this field, so a chat saved now still opens in them.
+        "language": "en",
         "settings": dict(settings or {}),
         "replay_of": replay_of,
         "messages": [],
@@ -322,7 +324,8 @@ def _sync_folder(directory):
         pass
 
 
-# "language" is the reply language older chats were saved with: still read, checked if present, and never written.
+# "language" on a message is the reply language older chats were saved with: still read, checked if present, and
+# never written. The chat's own "language" is now always "en".
 _MESSAGE_FIELDS = {"time": str, "language": str, "turn": str, "lookup": bool, "truncated": bool}
 
 

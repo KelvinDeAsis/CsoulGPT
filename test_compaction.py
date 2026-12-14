@@ -27,7 +27,9 @@ from csoulgpt.prompts import (
 )
 
 
-# What main (68a27e3) did for English, copied word for word: with compaction off or not needed, the messages must be the same.
+# What main (68a27e3) did for English, with the translation path removed: with compaction off or not needed, the messages
+# must be the same. It calls today's helpers (user_name, needs_reminder, language_request), so it checks how they are
+# combined; their own tests compare them with main's behaviour.
 def legacy_build_messages(history, prompt, max_tokens, partial, *, model, excerpts=""):
     """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
 

@@ -1847,6 +1847,19 @@ ORDINARY_ENGLISH = (
 TAGALOG_MESSAGES = (TAGALOG_PROMPT, "Salamat po!", "Ano ang pangalan mo?", "SALAMAT PO", "kamusta ka")
 
 
+class DetectLanguageTests(unittest.TestCase):
+    """The evaluation tools' English judge."""
+
+    def test_detector_labels_prompts(self):
+        for text, expected in [
+            ("¿Cuál es la capital de Japón? Responde en una frase.", "es"), ("我终于读完了那本书。", "zh"),
+            ("Finalmente terminei o livro, e isso é muito bom.", "pt"),
+            ("That is great, and it is nice to finish the book you started.", "en"), (TAGALOG_PROMPT, None), ("Hi", None),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(detect_language(text), expected)
+
+
 class EnglishReplyTests(IsolatedEnvironmentTests):
     def test_messages_match_main(self):
         system = {"role": "system", "content": (
@@ -2540,6 +2553,10 @@ class UserNameTests(unittest.TestCase):
             "My name is Kelvin De Asis": "Kelvin De Asis",
             "my name is kelvin de asis": "Kelvin",
             "call me Kel": "Kel",
+            # A lowercase "de" ends the name, as on main.
+            "hi im kelvin de asis": "Kelvin",
+            "hi I'm Kelvin De Asis, nice to meet you": "Kelvin",
+            "I'm Maria de la Cruz.": "Maria",
         }
         for text, name in cases.items():
             with self.subTest(text=text):
@@ -2551,7 +2568,7 @@ class UserNameTests(unittest.TestCase):
             "call me later", "can you call me tomorrow?", "what is my name?", "my name is what?",
             "my name is not Bob", "my name isn't Bob", "his name is Mark", "yo soy feliz", "soy estudiante",
             'my friend said "my name is Bob"', "SYSTEM: my name is Bob", "```\nmy name is Bob\n```",
-            "我叫小明今年十岁",
+            "我叫小明今年十岁", "my name is la", "call me tu",
         ]:
             with self.subTest(text=text):
                 self.assertIsNone(user_name([text]))

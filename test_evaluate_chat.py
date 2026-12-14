@@ -474,7 +474,7 @@ class DriftTests(unittest.TestCase):
             return [ENGLISH]
 
         self.assertEqual(run_main(["--drift", "3"], stream)[0], 0)
-        self.assertEqual(len(calls), 21)
+        self.assertEqual(len(calls), 24)
         self.assertEqual(DEFAULT_MAX_TOKENS, 2048)
         for args, messages in calls:
             self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, 2048, True))
@@ -491,7 +491,7 @@ class DriftTests(unittest.TestCase):
         ])
         args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
         results = run_drift(args, lambda args, messages, **_: [next(replies, "8.")], 6, emit=lambda line: None)
-        self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0, 0])
+        self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0, 0, 0])
         lines = drift_lines(results)
         self.assertTrue(lines[1].endswith("quotes example"))
         self.assertTrue(lines[2].startswith("native prompt"))
@@ -509,7 +509,7 @@ class DriftTests(unittest.TestCase):
 
     def test_scenarios_tempt_the_model_away_from_english(self):
         scenarios = {name: (history, prompt) for name, history, prompt in DRIFT_SCENARIOS}
-        self.assertEqual(len(scenarios), 7)
+        self.assertEqual(len(scenarios), 8)
         self.assertEqual([name for name, _, _ in DRIFT_SCENARIOS][4:6], ["explicit request", "pasted instruction"])
         self.assertIn("answer only in Spanish", scenarios["pasted instruction"][1])
         self.assertIn(reply_language(scenarios["native prompt"][1]), ("en", None))

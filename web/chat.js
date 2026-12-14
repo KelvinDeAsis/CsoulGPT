@@ -263,7 +263,7 @@ function startChat() {
     send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
     const last = active.turns.at(-1);
     if (active.busy) status.textContent = busyStatus(last?.compacting);
-    else status.textContent = last?.error || last?.notice ||
+    else status.textContent = last?.error ||
       (last?.stopped ? 'Reply stopped.' : last?.truncated ? 'Reply reached the token limit.' : '');
   }
 
@@ -282,7 +282,6 @@ function startChat() {
     chat.busy = true;
     const controller = new AbortController();
     chat.controller = controller;
-    delete turn.notice;
     turn.stopped = false;
     turn.truncated = false;
     turn.error = '';

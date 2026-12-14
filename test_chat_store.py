@@ -693,12 +693,13 @@ class RecorderTests(TempDirTests):
         recorder.record("Three", "3")
         self.assertEqual(len(chat_store.load_chat(self.dir, recorder.chat["id"])["messages"]), 6)
 
-    def test_a_new_chat_carries_no_language_fields(self):
+    def test_a_new_chat_is_marked_english_and_its_messages_carry_no_language(self):
         recorder = self.recorder()
         recorder.record("Hola", "Hello")
         recorder.record("你好", "Hello again", lookup=True)
         saved = chat_store.load_chat(self.dir, recorder.chat["id"])
-        self.assertNotIn("language", saved)
+        # Always "en", so an older app that requires the field still reads the chat after a rollback.
+        self.assertEqual(saved["language"], "en")
         self.assertTrue(all("language" not in message for message in saved["messages"]))
         self.assertEqual(chat_store.replay_inputs(saved), ["Hola", "/lookup 你好"])
 
@@ -749,7 +750,7 @@ class TerminalChatTests(TempDirTests):
         self.run_chat(["Hello there", "Hola", "/exit"], terminal_args(chats=self.dir), ["First", "Second"])
         (saved,) = self.saved()
         self.assertEqual([m["content"] for m in saved["messages"]], ["Hello there", "First", "Hola", "Second"])
-        self.assertNotIn("language", saved)
+        self.assertEqual(saved["language"], "en")
         self.assertTrue(all("language" not in message for message in saved["messages"]))
         self.assertEqual((saved["title"], saved["source"], saved["model"]), ("Hello there", "terminal", DEFAULT_MODEL))
         self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
@@ -1037,7 +1038,7 @@ class BrowserTests(TempDirTests):
         self.assertEqual(events[-1], {"done": True, "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
         self.assertEqual((saved["source"], saved["model"], saved["title"]), ("browser", "m", "Hello"))
-        self.assertNotIn("language", saved)
+        self.assertEqual(saved["language"], "en")
         self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
         self.assertEqual([(m["role"], m["content"]) for m in saved["messages"]], [("user", "Hello"), ("assistant", "ok")])
         self.assertNotIn("language", saved["messages"][0])
@@ -1561,7 +1562,7 @@ class CommandLineTests(TempDirTests):
             unused.assert_not_called()
         code, *_, output, errors = self.run_main(["chats", "show", second["id"], "--chats", str(self.dir)])
         self.assertEqual(code, 0)
-        self.assertEqual(output.splitlines()[0], f"{second['id']}  m  {second['created']}")
+        self.assertEqual(output.splitlines()[0], f"{second['id']}  m  en  {second['created']}")
         self.assertIn("You> Newer chat\nmore\n", output)
         self.assertIn("Bot> Reply two\n", output)
         code, *_, output, errors = self.run_main(["chats", "delete", first["id"], "--chats", str(self.dir)])
@@ -1792,7 +1793,7 @@ class OldChatsWithALanguageTests(TempDirTests):
                 self.assertNotIn("/language", output)
                 self.assertNotIn(ENGLISH_ONLY.format("/language"), output)
 
-    def test_the_files_are_never_rewritten_and_new_chats_have_no_language(self):
+    def test_the_files_are_never_rewritten_and_new_chats_are_english(self):
         saved_bytes = {chat_id: self.install(chat_id) for chat_id in (SPANISH_CHAT, CHINESE_CHAT)}
         for chat_id in saved_bytes:
             chat_store.load_chat(self.dir, chat_id)
@@ -1809,7 +1810,7 @@ class OldChatsWithALanguageTests(TempDirTests):
         ]
         self.assertEqual({copy["replay_of"] for copy in copies}, set(saved_bytes))
         for copy in copies:
-            self.assertNotIn("language", copy)
+            self.assertEqual(copy["language"], "en")
             self.assertTrue(all("language" not in message for message in copy["messages"]))
 
 
