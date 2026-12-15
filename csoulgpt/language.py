@@ -2,6 +2,7 @@
 gives without the model. CsoulGPT replies in English, so nothing here picks a reply language."""
 
 import re
+import unicodedata
 from typing import NamedTuple
 
 
@@ -280,20 +281,69 @@ def language_request(text):
 # On December 8, 2026, after "hi im kelvin", a long essay and one more exchange, "what is my
 # name?" got the name in 1 of 20 replies while it was still in the context; with the note
 # below, 20 of 20. Replies without it named the bot, or gave the user's name as the bot's own.
+#
+# The user's messages of one chat are read in order, a sentence at a time, and the latest clear
+# statement wins: an introduction, a correction ("actually Sammy is fine") or a withdrawal ("my name
+# isn't Jo"). A guess is worse than no name, so a sentence that is a question, a hypothetical, about
+# another person, ambiguous, quoted, pasted or text to translate says nothing.
 _NAME = r"(?P<name>[^\W\d_][\w'’-]*)"
 # Further capitalized words of a full name, as in "My name is Kelvin De Asis".
 _MORE_NAMES = r"(?P<more>(?:[ \t]+[A-Z][\w'’-]*){0,2})"
 _GREETING = r"(?:hi|hello|hey|hiya|hola|buenas)"
-# "I'm" usually describes a state ("I'm tired"), so it counts only after a greeting
-# or before a capitalized word, then only before the end of a sentence or "and" or "from".
-# "y" and "de" stay too, so a surname such as "Kelvin de Asis" or "Maria de la Cruz" still ends a name.
-_INTRO_END = r"(?=[ \t]*(?:$|[.!?,;:…]|\b(?:and|from|by the way|y|de)\b))"
+# Words that may come before a casual "im Kelvin" at the start of a line.
+_OPENER = (
+    r"(?:hi|hello|hey|hiya|hola|buenas|howdy|yo|ok|okay|so|well|um|uh|oh|hmm|anyway|also|btw|sorry|thanks|thank you|"
+    r"actually|no|nope|oops|wait|correction|good (?:morning|afternoon|evening)|there|again|everyone|friend|bot|csoulgpt)"
+)
+# "I'm" usually describes a state ("I'm tired"), so a bare "I'm" counts only at the start of a line or sentence
+# (after a greeting) and only before the end of the sentence or a short tail such as "and", "from", "btw" or a
+# greeting. "y" and "de" stay, so a surname such as "Kelvin de Asis" or "Maria de la Cruz" still ends a name.
+_INTRO_END = (
+    r"(?=[ \t]*(?:$|[.!,;:…]"
+    r"|\b(?:and|from|by the way|btw|here|y|de|please|pls|thanks|thank you|how are you|how['’]?s it going|how is it going"
+    r"|what['’]?s up|nice to meet you|pleased to meet you|good to meet you|hello|hi|hey|lol|haha)\b))"
+)
 _NAME_PATTERNS = (
     # Case is ignored in the phrase only, so _MORE_NAMES still needs capitals.
     re.compile(rf"\b(?i:my name is|my name['’]s)[ \t]+{_NAME}{_MORE_NAMES}"),
     re.compile(rf"\bcall me[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
     re.compile(rf"\b{_GREETING}[ \t,!.]+(?:i am|i['’]?m)[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
-    re.compile(rf"(?:^|(?<=[.!?,;:][ \t]))(?:I am|I['’]?m)[ \t]+(?P<name>[A-Z][\w'’-]*){_INTRO_END}"),
+    # At the start of the line or sentence, behind greetings and the like, in any case: "im kelvin".
+    re.compile(rf"^[ \t>*#-]*(?:{_OPENER}\b[ \t,!.:;-]*)*(?:i am|i['’]?m|im)[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
+    # A capitalized name after a comma or colon, as in "Well, I'm Kelvin".
+    re.compile(rf"(?:^|(?<=[,:][ \t]))(?:I am|I['’]?m)[ \t]+(?P<name>[A-Z][\w'’-]*){_INTRO_END}"),
+)
+_REPLACEMENT = (
+    r"(?:[ \t]*[,;.]?[ \t]*(?:but[ \t]+|actually[ \t]+)?(?:it['’]?s|it is|its|i['’]?m|i am|im|call me|my name is|my name['’]s)[ \t]+"
+    r"(?P<new>[^\W\d_][\w'’-]*))?"
+)
+_WITHDRAWALS = (
+    re.compile(rf"\bmy name (?:is not|isn['’]?t|is n['’]t|ain['’]?t)[ \t]+{_NAME}{_REPLACEMENT}", re.IGNORECASE),
+    re.compile(rf"\bmy name['’]s not[ \t]+{_NAME}{_REPLACEMENT}", re.IGNORECASE),
+    re.compile(
+        rf"\b(?:do not|don['’]?t|dont|never|stop|no need to)[ \t]+(?:ever[ \t]+|again[ \t]+)?call(?:ing)?[ \t]+me[ \t]+{_NAME}{_REPLACEMENT}",
+        re.IGNORECASE,
+    ),
+    re.compile(rf"\b(?:i am|i['’]?m|im)[ \t]+not[ \t]+{_NAME}{_REPLACEMENT}", re.IGNORECASE),
+    # "that's not my name": the name in use, whatever it is.
+    re.compile(
+        r"\b(?:that|this|it)(?:['’]?s|[ \t]+is)[ \t]+not[ \t]+my[ \t]+(?:real[ \t]+)?name\b"
+        r"|\b(?:that|this|it)[ \t]+(?:isn['’]?t|is not)[ \t]+my[ \t]+(?:real[ \t]+)?name\b",
+        re.IGNORECASE,
+    ),
+)
+# A correction is the whole sentence and its name is capitalized: "actually Sammy is fine", "make that Samuel".
+# Only "actually" may come right before the name; after "sorry" or "oops" it needs words like "it's" or "make that",
+# so "sorry Dave" (to someone else) changes nothing.
+_FIX_WORDS = r"(?:it['’]?s|it is|its|that['’]?s|that is|make (?:that|it)|change (?:it|that|my name) to|i meant|should be)"
+_CORRECTION = re.compile(
+    r"(?:(?:no|well|um|uh|ok|okay|wait|oh|hmm)[ \t,.!-]*)*"
+    rf"(?:actually[ \t,:!.-]*(?:{_FIX_WORDS}[ \t]+)?"
+    rf"|(?:oops|sorry|correction|my mistake|my bad)[ \t,:!.-]*{_FIX_WORDS}[ \t]+"
+    r"|(?:make (?:that|it)|change (?:it|that|my name) to|i meant|should be|it['’]?s (?:actually|really))[ \t]+)"
+    r"(?P<name>[^\W\d_][\w'’-]*)"
+    r"(?:[ \t]+is[ \t]+(?:fine|good|better|okay|ok|right|correct|perfect|great))?(?:[ \t]+(?:please|pls|thanks))?[.!]*",
+    re.IGNORECASE,
 )
 # Words after "I'm", "call me" or "my name is" that are not names.
 _NOT_NAMES = frozenset(
@@ -308,52 +358,237 @@ _NOT_NAMES = frozenset(
     # Nationalities and languages, which English capitalizes.
     "filipino filipina pinoy pinay american canadian mexican british english spanish chinese japanese korean "
     "indian german french italian russian brazilian australian asian european african latino latina "
-    "español española mexicano mexicana chino china".split()
+    "español española mexicano mexicana chino china "
+    # States and feelings.
+    "exhausted unemployed employed jobless joking kidding serious angry annoyed anxious ashamed awake awesome bad "
+    "broke calm careful cold cranky dead depressed disappointed drunk dying embarrassed empty frustrated furious "
+    "grateful guilty hot hurt hyped jealous lazy leaving lonely mad nervous nauseous offline online out overwhelmed "
+    "proud relaxed relieved rich safe satisfied shocked shy single sleepy slow smart sober stressed surprised "
+    "thirsty thrilled tough ugly upset wrong right positive negative fluent old young married engaged divorced "
+    "retired pregnant finished fed beat blessed flattered grumpy hopeful hopeless horrible terrible terrific fantastic "
+    "amazing wonderful lucky unlucky unhappy unwell ill fit fat thin tall bald broken bummed jetlagged stoked "
+    "determined desperate dizzy dumb stupid silly nice kind rude mean polite honest 18 "
+    # Jobs, roles and kinds of person.
+    "student teacher professor engineer nurse developer doctor programmer designer lawyer writer artist musician "
+    "manager parent mom dad mother father boy girl man woman guy human robot person kid child adult teen teenager "
+    "freelancer intern beginner expert noob newbie fan vet driver cook chef barista cashier farmer mechanic plumber "
+    "pilot soldier sailor scientist researcher analyst accountant consultant banker cop officer waiter waitress "
+    "receptionist secretary assistant athlete player gamer streamer youtuber vlogger blogger author poet singer "
+    "dancer actor actress photographer tutor trainer coach vegan vegetarian gay straight atheist christian muslim "
+    "jewish hindu buddhist catholic founder owner boss leader member user customer client visitor guest stranger "
+    "friend fiend bot ai nobody somebody someone everyone anonymous unknown private "
+    # Pronouns, answers, greetings and time words.
+    "i he she it we they this that these those yes yeah yep nope nah please thanks thank hello hi hey sir madam "
+    "monday tuesday wednesday thursday friday saturday sunday january february march april may june july august "
+    "september october november december today tonight yesterday morning evening afternoon either neither both "
+    "dr mr mrs ms mx prof".split()
 )
+_ING = re.compile(r"[^\W\d_]{2,}ing$")
 
 
-def _introductions(line):
-    """Yield (position, name) for each introduction of the speaker in one line."""
+def _title(word):
+    """The name as shown: a lowercase or all-capital word gets its first letter capitalized only."""
+    if word.isupper() and len(word) > 2:
+        word = word.lower()
+    return word[0].upper() + word[1:]
+
+
+def _plausible(word):
+    """Whether a word can be a name at all: not a state, a role, a pronoun, a possessive or a lowercase -ing word."""
+    lowered = word.lower()
+    if lowered in _NOT_NAMES or lowered.endswith(("'s", "’s")) or word.isdigit():
+        return False
+    return not (len(word) >= 5 and word.islower() and _ING.fullmatch(word))
+
+
+def _same_name(first, second):
+    first, second = first.casefold(), second.casefold()
+    return first == second or first.split()[0] == second.split()[0]
+
+
+# Sentences end at . ! ? ; … (a colon, comma or dash does not end one).
+_SENTENCE = re.compile(r"[^.!?;…\n]+[.!?;…]*|[.!?;…]+")
+_QUESTION = re.compile(
+    r"\W*(?:(?:so|and|but|ok|okay|hey|hi|hello|well|um|uh)\W+)?"
+    r"(?:is|was|are|am|do|does|did|can|could|would|should|will|what|who|whom|whose|why|how|when|where|which)\b",
+    re.IGNORECASE,
+)
+_HYPOTHETICAL = re.compile(
+    r"\b(?:pretend\w*|imagin\w*|suppos\w*|hypothetic\w*|role-?play\w*|let['’]?s say|what if|as if|if (?:my name|i)\b)",
+    re.IGNORECASE,
+)
+# A sentence that sets up a game for the next one: "Let's play pretend. My name is Jo."
+_SETS_UP_PRETENDING = re.compile(r"\b(?:pretend\w*|imagin\w*|role-?play\w*|let['’]?s say|hypothetic\w*)", re.IGNORECASE)
+_INSTRUCTION = (
+    r"(?:translat\w*|rewrit\w*|rewrote|rephras\w*|proofread\w*|paraphras\w*|reword\w*|summari[sz]\w*"
+    r"|(?:edit|fix|improve|polish|correct|check)[ \t]+(?:this|the following|the text|the grammar|my (?:text|sentence|essay|paragraph|grammar))"
+    r"|grammar[ \t-]?check|spell[ \t-]?check)"
+)
+_INSTRUCTED = re.compile(rf"\b{_INSTRUCTION}\b", re.IGNORECASE)
+# A line that introduces text to work on, with the text on the lines that follow.
+_PASTE_INTRO = re.compile(rf"\b{_INSTRUCTION}\b[^\n]*[:：][ \t]*$", re.IGNORECASE)
+_ANOTHER_PERSON = re.compile(
+    r"\b(?:he|she|they|him|her|his|their|theirs|friend|brother|sister|mom|mother|dad|father|wife|husband|son|daughter|cousin|boss"
+    r"|teacher|colleague|coworker|neighbou?r|boyfriend|girlfriend|partner|uncle|aunt|grandma|grandpa|said|says|told|wrote|asked|named|called)\b",
+    re.IGNORECASE,
+)
+_UNSURE = re.compile(r"\b(?:maybe|perhaps|either|not sure|unsure|probably|might|possibly)\b", re.IGNORECASE)
+_NEGATED_BEFORE = re.compile(
+    r"(?:n['’]t|\b(?:not|never|dont|stop|cannot|cant|wont|no need to))\b(?:[ \t]+[\w'’-]+){0,2}[ \t]*$", re.IGNORECASE
+)
+_CLAUSE_BREAK = re.compile(r"[,;:]|\b(?:and|but)\b", re.IGNORECASE)
+_GIVEN, _CORRECTED, _WITHDRAWN = "given", "corrected", "withdrawn"
+
+
+# How far before a statement the clause checks look, which keeps the scan linear.
+_NAME_LOOK_BACK = 120
+_OPEN_ENDED = re.compile(r"[ \t]*(?:\?|or\b|/|\|)", re.IGNORECASE)
+
+
+def _sentence_statements(sentence, masked, pretending):
+    """Yield (kind, name) for what one sentence says about the speaker's name, in order.
+
+    name is None for a withdrawal that names nobody ("that's not my name"). masked(position) tells whether a
+    position of the sentence is inside quotation marks; pretending is True when the sentence before set up a game.
+    """
+    question = sentence.rstrip()[-1:] == "?"
+    if pretending or (question and _QUESTION.match(sentence)):
+        return
+    # A game, or text to rework, runs to the end of the sentence.
+    reworked = [found.start() for found in (_HYPOTHETICAL.search(sentence), _INSTRUCTED.search(sentence)) if found]
+    reworked = min(reworked, default=len(sentence))
+
+    def clause(start):
+        return _CLAUSE_BREAK.split(sentence[max(0, start - _NAME_LOOK_BACK):start])[-1]
+
+    def blocked(start):
+        """Whether the words before a statement make it not the speaker's own: a game, text to rework, another person."""
+        before = clause(start)
+        return reworked < start or _ANOTHER_PERSON.search(before) is not None or _UNSURE.search(before) is not None
+
+    found = {}  # position in the sentence -> (kind, name); the same words matched by two patterns count once
     for pattern in _NAME_PATTERNS:
-        for match in pattern.finditer(line):
-            name = match["name"]
-            if name.lower() in _NOT_NAMES:
+        for match in pattern.finditer(sentence):
+            word, more = match["name"], match.groupdict().get("more") or ""
+            if (
+                not _plausible(word) or masked(match.start("name")) or blocked(match.start())
+                or _OPEN_ENDED.match(sentence, match.end("name") + len(more))
+                # "don't call me Jo" is a withdrawal, below.
+                or (pattern is _NAME_PATTERNS[1] and _NEGATED_BEFORE.search(clause(match.start())))
+            ):
                 continue
-            more = match.groupdict().get("more") or ""
-            full = " ".join([name, *more.split()])
-            yield match.start("name"), full[0].upper() + full[1:]
+            found.setdefault(match.start("name"), (_GIVEN, " ".join([_title(word), *more.split()])))
+    for pattern in _WITHDRAWALS:
+        for match in pattern.finditer(sentence):
+            word = match.groupdict().get("name")
+            position = match.start("name") if word else match.start()
+            if masked(position) or blocked(match.start()):
+                continue
+            found.setdefault(position, (_WITHDRAWN, word))
+            replacement = match.groupdict().get("new")
+            if replacement and _plausible(replacement) and not _OPEN_ENDED.match(sentence, match.end()):
+                found.setdefault(match.start("new"), (_GIVEN, _title(replacement)))
+    stripped = sentence.strip(" \t")
+    correction = None if question else _CORRECTION.fullmatch(stripped)
+    if correction and correction["name"][0].isupper() and _plausible(correction["name"]):
+        position = len(sentence) - len(sentence.lstrip(" \t")) + correction.start("name")
+        if not masked(position):
+            found.setdefault(position, (_CORRECTED, correction["name"]))
+    for position in sorted(found):
+        yield found[position]
+
+
+def _statements(text):
+    """Yield (kind, name) for each statement about the speaker's name in a message, in order."""
+    fenced = False
+    pasted_below = False  # text that follows "translate the following:" is not the speaker's own
+    for line in text.splitlines():
+        fence = line.lstrip().startswith("```")
+        pasted = fenced or fence or _ROLE_LINE.match(line) is not None
+        if fence and line.count("```") % 2:
+            fenced = not fenced
+        if pasted or pasted_below:
+            continue
+        mask = None
+
+        def masked_at(offset):
+            def masked(position):
+                nonlocal mask
+                if mask is None:
+                    mask = _quoted_mask(line)
+                return bool(mask[offset + position])
+            return masked
+
+        pretending = False
+        for sentence in _SENTENCE.finditer(line):
+            yield from _sentence_statements(sentence.group(), masked_at(sentence.start()), pretending)
+            pretending = _SETS_UP_PRETENDING.search(sentence.group()) is not None
+        pasted_below = _PASTE_INTRO.search(line) is not None
+
+
+class Speaker(NamedTuple):
+    name: str | None  # the name the user last gave and has not withdrawn
+    earlier: tuple  # names they gave before that were replaced or withdrawn, other than the current one
+
+
+def speaker(texts):
+    """Return the Speaker the user's messages of this chat (and no other text) describe.
+
+    Quoted text, code fences, role-labelled lines and text to translate are someone else's words, so
+    they are skipped. Introductions, corrections and withdrawals are read in order: the latest wins.
+    """
+    current = None
+    past = {}
+    for text in texts:
+        for kind, name in _statements(unicodedata.normalize("NFC", text)):
+            if kind == _WITHDRAWN:
+                if current is None or (name is not None and not _same_name(name, current)):
+                    continue
+                past.setdefault(current.casefold(), current)
+                current = None
+            elif kind == _GIVEN or current is not None:
+                if current is not None and not _same_name(name, current):
+                    past.setdefault(current.casefold(), current)
+                current = name
+    earlier = tuple(name for key, name in past.items() if current is None or not _same_name(name, current))
+    return Speaker(current, earlier)
 
 
 def user_name(texts):
-    """Return the name the user last gave for themselves in these messages, or None.
+    """Return the name the user last gave for themselves in these messages, or None."""
+    return speaker(texts).name
 
-    Quoted text, code fences and role-labelled lines are someone else's words, so they are skipped.
+
+def _listed(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def name_note(name, earlier=()):
+    """Return the system-prompt sentences that tell the model the user's name, or None when there is nothing to say.
+
+    earlier are names the user gave before that they have since replaced or withdrawn. A record of older messages
+    may still hold them, so the note says they no longer count.
     """
-    found = None
-    for text in texts:
-        fenced = False
-        for line in text.splitlines():
-            fence = line.lstrip().startswith("```")
-            pasted = fenced or fence or _ROLE_LINE.match(line) is not None
-            if fence and line.count("```") % 2:
-                fenced = not fenced
-            if pasted:
-                continue
-            quoted = None
-            for position, name in sorted(_introductions(line)):
-                if quoted is None:
-                    quoted = _quoted_mask(line)
-                if not quoted[position]:
-                    found = name
-    return found
-
-
-def name_note(name):
-    """Return the system-prompt sentences that tell the model the user's name."""
-    return (
+    if name is None:
+        if not earlier:
+            return None
+        many = len(earlier) > 1
+        return (
+            f"The user once gave the name{'s' if many else ''} {_listed(earlier)} but withdrew {'them' if many else 'it'}, "
+            "so you don't know their name. "
+            f"Ignore {'them' if many else 'it'} wherever {'they appear' if many else 'it appears'} in earlier messages or notes, "
+            f"and do not use {'them' if many else 'it'} for the user."
+        )
+    note = (
         f"The user you are talking to is named {name}. If the user asks what their name is, "
         f"answer in the second person: \"Your name is {name}.\""
     )
+    if earlier:
+        note += (
+            f" Earlier in this chat they also gave {_listed(earlier)}; that is out of date. "
+            f"Their name is {name}, whatever earlier messages or notes say."
+        )
+    return note
 
 
 # "Count the letters" questions about the previous reply, answered without the model,
@@ -429,13 +664,60 @@ def asks_to_repeat(prompt):
     return any(request.fullmatch(words) for request in _REPEAT_REQUESTS)
 
 
-def shortcut_reply(prompt, previous):
+# Direct questions about a name, matched against the whole message (after its punctuation and the lead-ins and
+# trailers below are taken off), so that anything more to the message goes to the model. "who am I?" and
+# "who are you?" are left out on purpose: they ask for a description.
+_NAME_LEAD_INS = re.compile(
+    r"(?:(?:so|ok|okay|hey|hi|hello|well|um|uh|and|but|wait|alright|right|then|quick question|one more thing|by the way|btw) )+"
+)
+_NAME_TRAILERS = re.compile(r"(?: (?:please|pls|again|now|then|right now|real quick))+$")
+_ASKS_USERS_NAME = re.compile(
+    r"what(?:'s|s| s| is) my name"
+    r"|(?:do|did) you (?:still |also )?(?:know|remember) my name"
+    r"|(?:(?:can|could|would|will) you )(?:please )?tell me my name"
+    r"|tell me my name"
+)
+_ASKS_BOT_NAME = re.compile(r"what(?:'s|s| s| is) your name")
+UNKNOWN_NAME_REPLY = "I don't know your name yet."
+BOT_NAME_REPLY = "I'm CsoulGPT."
+
+
+def _plain_question(prompt):
+    """The prompt lowercased, without apostrophe styles, punctuation at its ends, lead-ins or trailers."""
+    text = prompt.lower().replace("’", "'").replace("‘", "'")
+    text = " ".join(re.sub(r"^[\s.,!?;:¿¡]+|[\s.,!?;:¿¡]+$", "", text).split())
+    text = _NAME_LEAD_INS.sub("", re.sub(r"([,;:]) ", " ", text) + " ", count=1).strip()
+    return _NAME_TRAILERS.sub("", text)
+
+
+def name_reply(prompt, name, *, complete=True):
+    """Answer a direct question about the user's name or the assistant's, or return None.
+
+    name is the user's name in this chat, or None when they have not given one. When part of the chat may be
+    missing (complete is False), an unknown name is not claimed and the question goes to the model.
+    """
+    question = _plain_question(prompt)
+    if _ASKS_BOT_NAME.fullmatch(question):
+        return BOT_NAME_REPLY
+    if not _ASKS_USERS_NAME.fullmatch(question):
+        return None
+    if name:
+        return f"Your name is {name}."
+    return UNKNOWN_NAME_REPLY if complete else None
+
+
+def shortcut_reply(prompt, previous, user_texts=None, *, complete=True):
     """Answer without the model, or return None.
 
-    A letter count of the previous reply, or the previous reply itself when the user asks
-    for it again: the model miscounts, and asked to repeat it sometimes repeated the
-    user's own message instead.
+    A direct question about a name, when user_texts (the user's messages in this chat, which may be empty) is
+    given; a letter count of the previous reply; or the previous reply itself when the user asks for it again.
+    The model miscounts, sometimes answers a name question with a description, and asked to repeat it
+    sometimes repeated the user's own message instead.
     """
+    if user_texts is not None:
+        named = name_reply(prompt, user_name(user_texts), complete=complete)
+        if named is not None:
+            return named
     if not previous:
         return None
     counted = letter_count_reply(prompt, previous)

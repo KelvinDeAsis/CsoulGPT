@@ -300,8 +300,11 @@ class ChatHandler(BaseHTTPRequestHandler):
         # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
         previous = history[-1]["content"] if incomplete is None and history and not looking else None
         turn = Turn(chat_id, turn_id, prompt, looking or was_lookup, incomplete)
-        if previous is not None and not looking:
-            answer = shortcut_reply(prompt, previous)
+        if incomplete is None and not looking:
+            # The user's words in this page's chat, and no other: a different chat starts with an empty history.
+            # With older messages left out of the history, the name may be among them, so "unknown" is not claimed.
+            said = [message["content"] for message in history if message["role"] == "user"]
+            answer = shortcut_reply(prompt, previous, said, complete=offset == 0)
             if answer is not None:
                 return answer, None, None, None, None, turn
         # Older messages are summarized before the request is built, and the browser is told while it waits.

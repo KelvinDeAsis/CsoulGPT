@@ -914,6 +914,63 @@ class MemoryMessageTests(unittest.TestCase):
         self.assertLessEqual(sum(message_cost(message) for message in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
 
 
+class NameOutranksMemoryTests(unittest.TestCase):
+    """A pinned fact or summary may hold an older name; the name the user holds now is the one the model is told."""
+
+    def covered(self, *statements, count=30):
+        """A long history whose user messages 0, 4, 8... start with these statements, all inside the compacted part."""
+        args = arguments()
+        history = conversation_of(count)
+        for place, statement in enumerate(statements):
+            history[4 * place]["content"] = statement + " " + history[4 * place]["content"]
+        view = prepare(history, 0, args=args)
+        self.assertGreater(view.floor(len(history)), 4 * len(statements))
+        return history, view
+
+    def request(self, history, view, prompt="What is my name?"):
+        return _build_messages(history, prompt, 2048, None, model=MODEL, memory=view)
+
+    def test_a_later_name_outranks_the_one_pinned_before_it(self):
+        history, view = self.covered("Remember: my name is Jo.", "Remember: call me Ana.")
+        messages = self.request(history, view)
+        memory = messages[1]["content"]
+        self.assertIn("- Remember: my name is Jo.", memory)
+        self.assertIn("- Remember: call me Ana.", memory)
+        self.assertLess(memory.index("my name is Jo"), memory.index("call me Ana"))
+        system = messages[0]["content"]
+        self.assertTrue(system.startswith(system_prompt(MODEL) + " " + name_note("Ana")))
+        self.assertEqual(system, system_prompt(MODEL) + " " + name_note("Ana", ("Jo",)))
+        self.assertIn("out of date", system)
+
+    def test_a_withdrawn_name_is_called_out_though_a_pin_still_holds_it(self):
+        history, view = self.covered("Remember: call me Jo.", "Remember: my name isn't Jo.")
+        messages = self.request(history, view)
+        self.assertIn("- Remember: call me Jo.", messages[1]["content"])
+        system = messages[0]["content"]
+        self.assertEqual(system, system_prompt(MODEL) + " " + name_note(None, ("Jo",)))
+        self.assertNotIn("is named", system)
+
+    def test_a_name_in_a_pin_alone_is_still_told_to_the_model(self):
+        history, view = self.covered("Remember: my name is Jo.")
+        self.assertEqual(self.request(history, view)[0]["content"], system_prompt(MODEL) + " " + name_note("Jo"))
+
+    def test_a_summary_that_holds_an_older_name_is_outranked_too(self):
+        history = conversation_of(30)
+        history[0]["content"] = "Call me Jo. " + history[0]["content"]
+        history[6]["content"] = "Actually call me Ana. " + history[6]["content"]
+        view = prepare(history, 0, args=arguments(FakeSummarizer("The user said their name is Jo.")))
+        self.assertTrue(view.summaries)
+        messages = self.request(history, view)
+        self.assertIn("name is Jo", messages[1]["content"])
+        self.assertEqual(messages[0]["content"], system_prompt(MODEL) + " " + name_note("Ana", ("Jo",)))
+
+    def test_no_name_ever_given_leaves_the_request_as_it_was(self):
+        history, view = self.covered("Remember: my number is 47.", "Remember: the deadline is on the 5th.")
+        for prompt in ("What is my name?", "hello"):
+            messages = self.request(history, view, prompt)
+            self.assertEqual(messages[0], {"role": "system", "content": system_prompt(MODEL)})
+
+
 class StoredSummaryTests(unittest.TestCase):
     def chat_with(self, history, entries):
         chat = chat_store.new_chat(model=MODEL, source="browser")

@@ -6,7 +6,7 @@ import re
 import knowledge
 
 from .errors import ChatError
-from .language import language_request, name_note, needs_reminder, user_name
+from .language import language_request, name_note, needs_reminder, speaker
 
 
 CONTEXT_LENGTH = 32768
@@ -136,9 +136,10 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         ])
     own_words = list(latest)
     # The whole history is read, so the name stays known after its exchange is trimmed below.
-    name = user_name([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
-    if name:
-        system["content"] += " " + name_note(name)
+    # A name that was replaced or withdrawn is called out too: a record of older messages may still hold it.
+    note = name_note(*speaker([message["content"] for message in [*history, *own_words] if message["role"] == "user"]))
+    if note:
+        system["content"] += " " + note
     if excerpts:
         system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
         latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}

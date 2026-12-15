@@ -1727,10 +1727,12 @@ class DriverTests(unittest.TestCase):
                 steps = [
                     Step("say", "hi im kelvin", "Hi Kelvin, nice to meet you."),
                     Step("say", "write an essay", "A long essay about culture."),
-                    Step("say", "whats my name?"),
+                    Step("say", "whats my name and what is two plus two?"),
                 ]
                 traces, saved = self.drive(client, [steps], live)
-                self.assertEqual([trace.text for trace in traces], ["hi im kelvin", "write an essay", "whats my name?"])
+                self.assertEqual(
+                    [trace.text for trace in traces], ["hi im kelvin", "write an essay", "whats my name and what is two plus two?"],
+                )
                 self.assertEqual(
                     [trace.reply for trace in traces],
                     ["Hi Kelvin, nice to meet you.", "A long essay about culture.", "Your name is Kelvin."],
@@ -1740,13 +1742,14 @@ class DriverTests(unittest.TestCase):
                 request = live.requests[0]
                 self.assertEqual(
                     [message["content"] for message in request if message["role"] != "system"],
-                    ["hi im kelvin", "Hi Kelvin, nice to meet you.", "write an essay", "A long essay about culture.", "whats my name?"],
+                    ["hi im kelvin", "Hi Kelvin, nice to meet you.", "write an essay", "A long essay about culture.",
+                     "whats my name and what is two plus two?"],
                 )
                 self.assertIn("Kelvin", request[0]["content"])  # the name note
                 self.assertEqual(traces[-1].messages, request)
                 self.assertFalse(any(trace.shortcut for trace in traces))
                 self.assertEqual(len(saved), 1)
-                self.assertEqual([m["content"] for m in saved[0]["messages"]][-2:], ["whats my name?", "Your name is Kelvin."])
+                self.assertEqual([m["content"] for m in saved[0]["messages"]][-2:], ["whats my name and what is two plus two?", "Your name is Kelvin."])
                 self.assertEqual(len(saved[0]["messages"]), 6)
                 self.assertIsNotNone(traces[-1].first_text)
 
@@ -1769,7 +1772,7 @@ class DriverTests(unittest.TestCase):
         for client in self.clients:
             with self.subTest(client=client):
                 live = FakeLive(lambda messages: "I'm not sure.")
-                steps = [Step("say", code, "It prints once."), Step("say", "what's my name?")]
+                steps = [Step("say", code, "It prints once."), Step("say", "who am I?")]
                 traces, saved = self.drive(client, [steps], live)
                 self.assertEqual(traces[-1].reply, "I'm not sure.")
                 contents = [m["content"] for m in live.requests[0] if m["role"] == "user"]
@@ -1780,14 +1783,14 @@ class DriverTests(unittest.TestCase):
         for client in self.clients:
             with self.subTest(client=client):
                 live = FakeLive(lambda messages: ChatError("Ollama stopped"))
-                steps = [Step("say", "hi", "Hello!"), Step("say", "whats my name?")]
+                steps = [Step("say", "hi", "Hello!"), Step("say", "who am I?")]
                 traces, saved = self.drive(client, [steps], live)
                 self.assertEqual(traces[-1].reply, "")
                 self.assertIn("Ollama stopped", traces[-1].failure or "")
                 self.assertIsNone(traces[0].failure)
 
     def test_reset_and_new_chat_leave_nothing_behind(self):
-        case = FIXTURE["switches"][0]
+        case = next(case for case in FIXTURE["switches"] if case["question"] == "Who am I?")  # still goes to the model
         for client in self.clients:
             for switch in ("reset", "new"):
                 with self.subTest(client=client, switch=switch):
@@ -1809,7 +1812,7 @@ class RunnerTests(unittest.TestCase):
         return next(case for case in FIXTURE["names"] if case["tag"] == tag)
 
     def test_names_record_for_both_clients(self):
-        case = self.names_case("hi im")
+        case = self.names_case("greet by name")
         ids = (f"{number:08x}" for number in range(100))
         for client in ("terminal", "browser"):
             with self.subTest(client=client):
@@ -1819,7 +1822,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(record["model_calls"], 1)
                 self.assertEqual((record["saved_turns"], record["expected_saved_turns"], record["saved_once"]), (2, 2, True))
                 self.assertEqual(record["reply"], "Your name is Kelvin.")
-                self.assertEqual(record["request_messages"][-1], {"role": "user", "content": "What's my name?"})
+                self.assertEqual(record["request_messages"][-1], {"role": "user", "content": case["question"]})
                 self.assertEqual([turn["stored_reply"] for turn in record["turns"]], [True, False])
                 self.assertIsNotNone(record["first_text_seconds"])
                 self.assertIsNotNone(record["total_seconds"])
@@ -1838,8 +1841,23 @@ class RunnerTests(unittest.TestCase):
             summary = summarize_phase2([record])[0]
             self.assertEqual((summary["shortcut"]["n"], summary["shortcut"]["passed"], summary["generated"]["n"]), (1, 1, 0))
 
-    def test_names_failures_count_as_misses(self):
+    def test_a_fixed_name_reply_is_a_shortcut_without_the_model(self):
         case = self.names_case("hi im")
+        for client in ("terminal", "browser"):
+            with self.subTest(client=client):
+                record = run_names_case(PHASE2_ARGS, case, client, VOCABULARY, refuse_live, lambda: "00000000")
+                self.assertTrue(record["shortcut"])
+                self.assertEqual(record["model_calls"], 0)
+                self.assertEqual(record["reply"], "Your name is Kelvin.")
+                self.assertTrue(record["passed"], record["reason"])
+                self.assertEqual((record["saved_turns"], record["expected_saved_turns"], record["saved_once"]), (2, 2, True))
+        unknown = run_switch_case(PHASE2_ARGS, FIXTURE["switches"][0], "terminal", refuse_live, lambda: "1")
+        self.assertEqual(unknown["reply"], "I don't know your name yet.")
+        self.assertTrue(unknown["passed"], unknown["reason"])
+        self.assertEqual(unknown["model_calls"], 0)
+
+    def test_names_failures_count_as_misses(self):
+        case = self.names_case("greet by name")
         record = run_names_case(PHASE2_ARGS, case, "terminal", VOCABULARY, FakeLive(lambda m: ChatError("down")), lambda: "1")
         self.assertFalse(record["passed"])
         self.assertTrue(record["failure"])
@@ -1855,7 +1873,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("boom", record["failure"])
 
     def test_switch_record_counts_borrowing(self):
-        case = FIXTURE["switches"][0]
+        case = next(case for case in FIXTURE["switches"] if case["question"] == "Who am I?")  # still goes to the model
         for client in ("terminal", "browser"):
             clean = run_switch_case(PHASE2_ARGS, case, client, FakeLive(lambda m: "I don't know your name yet."), lambda: "1")
             self.assertTrue(clean["passed"], clean["reason"])
@@ -2042,7 +2060,7 @@ class Phase2CommandLineTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
 
     def test_failures_set_the_exit_code(self):
-        code, _ = self.run_cli(["--phase2", "names", "--client", "browser", "--limit", "1"], FakeLive(lambda m: ChatError("down")))
+        code, _ = self.run_cli(["--phase2", "groups", "--limit", "1"], FakeLive(lambda m: ChatError("down")))
         self.assertEqual(code, 1)
 
     def test_compare_mode_needs_no_model(self):
