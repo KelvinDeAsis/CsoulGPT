@@ -1,6 +1,6 @@
 # PR 2 · Recognize the speaker and follow the current request
 
-Status: Draft · Scope size: balanced proposal · `fix/conversation-follow-through` · after PR 1 sync
+Status: Approved with revisions (Kelvin's go, December 15) · Scope size: balanced · `fix/conversation-follow-through` · after PR 1 sync
 
 ## For Kelvin's approval (plain language)
 
@@ -31,9 +31,11 @@ In the three 20-case groups freeze distinct examples before tuning. A rating req
 
 | # | Slice and file owners | Done check | Status | Commit |
 |---|---|---|---|---|
-| 1 | A · `csoulgpt/language.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `browser_chat.py`, `test_local_chat.py`, `test_csoulgpt.py`, `test_chat_store.py` | Direct, ambiguous, compound, corrected and isolated name cases pass in both clients | todo | — |
-| 2 | A · same prompt and test files, `evaluate_chat.py`, `input_battery.py`, `test_evaluate_chat.py`, `test_input_battery.py`. B and lead · common docs and delivery | Paired follow-up grading, name gap, repeats and retained gates pass | todo | — |
+| 0 | A · `fixtures/conversation_phase2.json`, `evaluate_chat.py`, `test_evaluate_chat.py` (no product edits) | Frozen name, switch and four 20-case groups with tuning/holdout split; runner drives both clients; parent measured | todo | — |
+| 1 | A · `csoulgpt/language.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `browser_chat.py`, `test_local_chat.py`, `test_csoulgpt.py`, `test_chat_store.py`, `test_compaction.py` | Direct, ambiguous, compound, corrected, withdrawn and isolated name cases pass in both clients; current identity outranks pinned memory | todo | — |
+| 2 | A · same prompt files, `input_battery.py`, `test_input_battery.py`. B · `README.md`, `docs/usage.md`, `docs/evaluation.md`, `docs/measurements.md`, Word guide. Lead · spec, decisions, sign-off | Rating, correction, format and translation groups, name gate, switches, repeats, drift, battery, 24-case and compaction gates pass against the parent | todo | — |
 
 ## Revisions
 
 2026-12-15 · Narrow direct answers and quality thresholds await approval.
+2026-12-15 · Kelvin said go. Narrow direct answers and the thresholds above approved. Advisor (Astra) changes taken: withdrawals and hypotheticals, pasted text, NFC names, order-aware parsing, only whole-message `what's my name` / `do you remember my name` / `what's your name` shortcuts (`who am I` / `who are you` stay with the model), current identity outranks compaction pins. Scope revision: a fourth 20-case group makes translation requests get an English reply (locked policy deferred from Phase 1). Cases frozen before product edits with a tuning/holdout split. Compaction gate re-runs (pilot of five seeds first). GPU estimate 6–8 hours.
