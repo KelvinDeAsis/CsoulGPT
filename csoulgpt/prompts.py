@@ -68,9 +68,10 @@ TRANSLATION_NOTE = {
 RATING_NOTE = {
     "role": "system",
     "content": (
-        "Reply in English with a short assessment of two or three sentences: a verdict (include the score if one was asked "
-        "for), then name one specific word, phrase or choice from the text and say why it works or does not. "
-        "Do not translate or rewrite the text."
+        "Reply in English with a short assessment: a verdict (include the score if one was asked for), then name one "
+        "specific word, phrase or choice from the text and say why it works or does not. Use two or three sentences unless "
+        "the user asked for a different length or format, and then follow that. "
+        "Do not translate the text, and rewrite it only if asked."
     ),
 }
 CONTINUE_PROMPT = "Continue your last answer from where it was cut off. Do not repeat the part already shown."
@@ -176,10 +177,9 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
     reminded = switching or needs_reminder(own_words)
     if reminded:
         remaining -= message_cost(ENGLISH_REMINDER)
-    # A request to translate, or to rate a text, gets one more system note just after the message.
-    task = None
-    if partial is None:
-        task = TRANSLATION_NOTE if translation_request(prompt) else RATING_NOTE if review_request(prompt) else None
+    # A request to translate, or to rate a text, gets one more system note just after the message. Continuing a
+    # cut-off reply keeps the note the original prompt earned, and the note takes its room in both cases.
+    task = TRANSLATION_NOTE if translation_request(prompt) else RATING_NOTE if review_request(prompt) else None
     if task is not None:
         remaining -= message_cost(task)
     if remaining < 0:

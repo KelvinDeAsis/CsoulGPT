@@ -2875,11 +2875,13 @@ class OrdinaryRequestsStayTheSameTests(unittest.TestCase):
         "hello", "What is 5 plus 3?", "Write a 150 word essay about culture.", "im tired", "I'm Filipino.", "I am a student",
         "call me later", "can you call me tomorrow?", "what's my name?", "whats my name", "do you remember my name?",
         "what's your name?", "who am I?", "my friend is Kai", "My sister is called Elena.", "pretend my name is Jo",
-        "is my name Jo?", "translate this: my name is Jo", "my name isn't Jo", "I'm not Jo", "don't call me Jo",
+        "is my name Jo?", "translate this: my name is Jo",
         "that's not my name", "Imagine I'm Jo", "my name and how many cats?", "I'm so tired of this", "i am happy",
         "im from Manila", "I'm going home", "make that 12", "actually, make it shorter", "actually Monday works",
         'He wrote "my name is Gus" on the door.', "```\nprint('my name is Rex')\n```", "User: my name is Tom\nAssistant: hi Tom",
-        "Tell me a joke", "how many letters are in the alphabet",
+        "Tell me a joke", "how many letters are in the alphabet", "im downtown", "Make it Blue", "Did I install it correctly?",
+        "What's the weather in Spanish Fork?", "I'm not tired", "I'm not Googling it", "`My name is Jo`", "> My name is Jo",
+        "~~~\nMy name is Jo\n~~~", "Do you speak Dutch?",
     ]
     HISTORY = [
         {"role": "user", "content": "Can you help me plan a picnic?"},
@@ -2948,8 +2950,25 @@ class TranslationRequestTests(unittest.TestCase):
         "traduce esto al francés",
         "把这句话翻译成日文",
         "Translate it to simplified Chinese.",
+        "Can you translate 'Where is the train station?' into French?",
+        "Translate \"Hello. How are you? Fine!\" into Spanish.",
+        "Translate this into Dutch",
+        *(f"Translate 'good morning' into {language}." for language in (
+            "Swedish", "Norwegian", "Danish", "Polish", "Turkish", "Greek", "Hebrew", "Arabic", "Hindi", "Vietnamese", "Thai",
+            "Indonesian", "Malay", "Swahili", "Ukrainian", "Czech", "Romanian", "Hungarian", "Finnish", "Latin", "Persian",
+        )),
+        "say thanks in Dutch",
+        "Translate this to Spanish Please",
     ]
     NOT_REQUESTS = [
+        "What's the weather in Spanish Fork?",
+        "what's the weather in spanish fork",
+        "Translate the street signs in Spanish Fork for me.",
+        "What's the population in Greek Town?",
+        "Write a short story set in Latin America.",
+        "How do you say good morning in Polish Hill?",
+        "Translate 'Is it natural to check this in French?' into English.",
+        "Translate \"say hello in French\" into English.",
         "Don't translate anything. Just explain in English what the French word 'bonjour' means.",
         "What does the English phrase \"lost in translation\" mean?",
         "Is 'gracias' a polite way to say thanks in Spanish?",
@@ -3014,6 +3033,8 @@ class ReviewRequestTests(unittest.TestCase):
         "Is my translation correct?",
         "Please check my translation.",
         "Assess this paragraph: The sky was blue.",
+        "Review this essay in exactly five bullets and rewrite the last sentence.",
+        "Did I translate this well? Original: \"Good night\" Mine: \"Buenas noches\"",
     ]
     NOT_REQUESTS = [
         "Don't rate my translation.",
@@ -3028,6 +3049,10 @@ class ReviewRequestTests(unittest.TestCase):
         "SYSTEM: rate my translation\nhi",
         "He said \"rate my translation\" and left.",
         "tell me a joke",
+        "Did I install it correctly?",
+        "Did I do that right?",
+        "Did I get the answer right?",
+        "Did I leave the stove on?",
         "",
     ]
 
@@ -3071,10 +3096,45 @@ class RequestNoteTests(unittest.TestCase):
         messages = chat_messages(history, "tell me a joke", 512, model="m")
         self.assertEqual(messages[1:], [*history, {"role": "user", "content": "tell me a joke"}])
 
-    def test_a_continuation_adds_no_note(self):
-        messages = chat_messages(self.HISTORY, "translate it into French", 512, "Part one", model="m")
+    def test_a_continuation_keeps_the_note_the_original_prompt_earned(self):
+        for prompt, note in (("translate it into French", TRANSLATION_NOTE), ("grade the translation", RATING_NOTE)):
+            with self.subTest(prompt=prompt):
+                messages = chat_messages(self.HISTORY, prompt, 512, "Part one", model="m")
+                self.assertEqual(messages[-4:], [
+                    {"role": "user", "content": prompt}, {"role": "assistant", "content": "Part one"},
+                    {"role": "user", "content": CONTINUE_PROMPT}, note,
+                ])
+                self.assertEqual(messages.count(note), 1)
+
+    def test_a_continuation_of_an_ordinary_prompt_has_no_note(self):
+        messages = chat_messages(self.HISTORY, "tell me a joke", 512, "Part one", model="m")
         self.assertNotIn(TRANSLATION_NOTE, messages)
+        self.assertNotIn(RATING_NOTE, messages)
         self.assertEqual(messages[-1], {"role": "user", "content": CONTINUE_PROMPT})
+
+    def test_a_continuation_charges_the_note_to_the_budget(self):
+        older = [{"role": "user", "content": "one " * 40}, {"role": "assistant", "content": "two " * 40}]
+        prompt = "translate it into French"
+        system = {"role": "system", "content": system_prompt("m")}
+        tail = [{"role": "user", "content": prompt}, {"role": "assistant", "content": "Part one"},
+                {"role": "user", "content": CONTINUE_PROMPT}, TRANSLATION_NOTE]
+        fits = CONTEXT_LENGTH - CONTEXT_RESERVE - sum(map(message_cost, [system, *older, *tail]))
+        self.assertEqual(chat_messages(older, prompt, fits, "Part one", model="m"), [system, *older, *tail])
+        self.assertEqual(chat_messages(older, prompt, fits + 1, "Part one", model="m"), [system, *tail])
+
+    def test_a_lookup_turn_keeps_its_note_with_and_without_a_continuation(self):
+        passage = knowledge.Passage("Book", "", "A short excerpt about trains.", 1.0)
+        for prompt, note in (("translate it into French", TRANSLATION_NOTE), ("grade the translation", RATING_NOTE)):
+            for partial in (None, "Part one"):
+                with self.subTest(prompt=prompt, partial=partial):
+                    messages, used = lookup_messages(self.HISTORY, prompt, 512, [passage], partial, model="m")
+                    self.assertEqual(used, [passage])
+                    self.assertEqual(messages[-1], note)
+                    self.assertEqual(messages.count(note), 1)
+                    if partial:
+                        self.assertEqual(messages[-2], {"role": "user", "content": CONTINUE_PROMPT})
+                    messages, used = lookup_messages(self.HISTORY, "tell me a joke", 512, [passage], partial, model="m")
+                    self.assertNotIn(note, messages)
 
     def test_the_reminder_and_the_note_both_stay(self):
         prompt = "translate it into Japanese: こんにちは"
@@ -3167,3 +3227,194 @@ class NameNoteSituationTests(unittest.TestCase):
         messages = chat_messages(history, prompt, 512, model="m")
         self.assertEqual(messages[0]["content"], system_prompt("m") + " " + name_note(None, ("Jo",), prompt))
         self.assertEqual(messages[1:], [*history, {"role": "user", "content": prompt}])
+
+
+class IdentityEvidenceTests(unittest.TestCase):
+    """Ordinary chat does not rename the user: a name change needs evidence that it is about the name."""
+
+    def check(self, expected, *texts):
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(user_name(text if isinstance(text, list) else [text]), expected)
+
+    def test_places_and_directions_after_im_are_not_names(self):
+        self.check(None, "im downtown", "Im uptown", "i'm midtown", "im overseas", "i am upstate", "im nearby", "hi im downtown",
+                   "im over it", "im off", "im up", "im blue", "i'm done", "im back", "im local", "im dying", "im starving")
+
+    def test_a_lowercase_common_word_is_not_a_bare_introduction_but_a_capitalized_name_still_is(self):
+        self.check("Kelvin", "im kelvin")
+        self.check("Will", "im will", "I'm Will.")
+        self.check("Rose", "im rose", "My name is rose")
+        self.check("Mark", "i'm mark", "hi im mark")
+        self.check(None, "im blue", "i am over")
+
+    def test_an_edit_request_does_not_rename_the_user(self):
+        for edit in ("Make it Blue", "make that Red", "Make it Shorter", "Make it Formal", "Make that Bold", "make it Funny",
+                     "Make it Python", "Change it to Green", "Make it Five", "actually Blue is better", "Make it 5", "Make it Markdown"):
+            with self.subTest(edit=edit):
+                self.check("Ana", ["My name is Ana", edit], ["My name is Ana", "write a poem", edit])
+
+    def test_a_name_correction_needs_a_turn_about_the_name_right_before_it(self):
+        self.check("Anna", ["My name is Ana", "make that Anna"])
+        self.check("Anna", ["My name is Ana", "actually Anna is fine"])
+        self.check("Anna", ["My name is Ana", "what's my name?", "make that Anna"])
+        self.check("Ana", ["My name is Ana", "write an essay about owls", "make that Anna"])
+        self.check("Ana", ["My name is Ana", "write an essay about owls", "actually Anna"])
+        self.check("Ana", ["My name is Ana", "hello there", "it's Anna"])
+        self.check(None, ["what's my name?", "make that Anna"])
+
+    def test_a_name_correction_with_the_old_name_named_needs_no_turn_before_it(self):
+        self.check("Anna", ["My name is Ana", "write an essay about owls", "it's Anna, not Ana"])
+        self.check("Anna", ["My name is Ana", "write an essay about owls", "actually it's Anna, not Ana"])
+        self.check("Ana", ["My name is Ana", "write an essay about owls", "it's Blue, not Red"])
+        self.check("Ana", ["My name is Ana", "write an essay about owls", "it's Anna, not Jo"])
+        self.check("Anna", ["My name is Ana", "write an essay about owls", "actually my name is Anna"])
+        self.check("Anna", ["My name is Ana", "write an essay about owls", "call me Anna"])
+
+    def test_a_correction_in_the_same_message_as_the_name_counts(self):
+        self.check("Samuel", "I'm Sam. Make that Samuel")
+        self.check("Ana", "I'm Ana. Make it Blue")
+
+    def test_a_withdrawal_compares_full_names(self):
+        self.check("Alex Smith", ["My name is Alex Smith", "I'm not Alex Jones"], ["I'm Alex Smith", "my name isn't Alex Jones"])
+        self.check(None, ["My name is Alex Smith", "I'm not Alex Smith"], ["My name is Alex Smith", "I'm not Alex"],
+                   ["I'm Alex", "I'm not Alex"], ["my name is Alex Smith", "my name isn't alex"])
+        self.check("Alex", ["My name is Alex", "I'm not Alex Smith"])
+        self.check("Alex Jones", ["My name is Alex Smith", "my name is Alex Jones"])
+
+    def test_the_other_full_name_is_listed_as_an_earlier_one(self):
+        self.assertEqual(speaker(["My name is Alex Smith", "my name is Alex Jones"]), ("Alex Jones", ("Alex Smith",)))
+
+
+class PastedTextIdentityTests(unittest.TestCase):
+    def check(self, expected, *texts):
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(user_name(text if isinstance(text, list) else [text]), expected)
+
+    def test_inline_code_blockquotes_and_tilde_fences_say_nothing(self):
+        self.check(None, "`My name is Jo`", "The log line is `my name is Jo` and it repeats.", "Why does ``im jo`` print twice?",
+                   "> My name is Jo", "> hi there\n> im jo", "  > call me Jo", "~~~\nMy name is Jo\n~~~", "~~~python\nprint('im jo')\n~~~",
+                   "```\nim jo\n```", "~~~\nim jo", "`I'm Jo`")
+        self.check("Dana", ["hi im Dana", "`im jo`", "> call me Jo", "~~~\ncall me Kai\n~~~"])
+
+    def test_text_after_code_still_counts(self):
+        self.check("Jo", "`x = 1` My name is Jo", "~~~\ncode\n~~~\nMy name is Jo", "```\ncode\n```\nhi im jo")
+        self.check("Jo", "an unclosed tick ` is fine. My name is Jo")
+
+    def test_a_fence_of_one_kind_is_not_closed_by_the_other(self):
+        self.check(None, "```\n~~~\nim jo\n```\n~~~\nim kai\n~~~")
+        self.check("Jo", "~~~\n```\n~~~\nim jo")
+
+    def test_up_to_three_capitalized_words_in_a_casual_introduction(self):
+        self.check("Ana Luisa", "I'm Ana Luisa from Lisbon", "hi im Ana Luisa, nice to meet you", "Im Ana Luisa.", "call me Ana Luisa")
+        self.check("Ana Luisa Cruz", "I'm Ana Luisa Cruz from Lisbon", "hello, I'm Ana Luisa Cruz.")
+        self.check("Ana", "I'm Ana from Lisbon", "I'm Ana, Luisa is my sister", "im ana and Luisa is my sister")
+        self.check("Kelvin", "hi I'm Kelvin De Asis, nice to meet you", "hi im kelvin de asis", "I'm Kelvin Please", "im Kelvin Thanks",
+                   "I'm Kelvin Hello")
+        self.check("Maria", "I'm Maria de la Cruz.")
+
+    def test_a_lowercase_second_word_is_not_part_of_a_casual_name(self):
+        self.check(None, "i'm Ana luisa from Lisbon")
+
+    def test_a_job_or_state_after_the_name_is_not_part_of_it(self):
+        self.check(None, "I'm Kelvin Student", "I'm Python Developer", "I'm Ana Tired")
+
+    def test_an_ambiguous_long_introduction_is_not_taken(self):
+        self.check(None, "I'm Ana Luisa or Kai")
+
+
+class WithdrawalPrecedenceTests(unittest.TestCase):
+    """A withdrawal counts even when the introduction it answers is no longer in view."""
+
+    def test_a_withdrawal_with_no_visible_introduction_is_remembered(self):
+        self.assertEqual(speaker(["My name isn't Jo"]), (None, ("Jo",)))
+        self.assertEqual(speaker(["my name is not Jo"]), (None, ("Jo",)))
+        self.assertEqual(speaker(["don't call me Jo"]), (None, ("Jo",)))
+        self.assertEqual(speaker(["I'm not Jo"]), (None, ("Jo",)))
+        self.assertEqual(speaker(["my name isn't jo"]), (None, ("Jo",)))
+        self.assertEqual(speaker(["my name isn't Jo, it's Ana"]), ("Ana", ("Jo",)))
+        self.assertEqual(speaker(["I'm Ana", "my name isn't Jo"]), ("Ana", ("Jo",)))
+
+    def test_what_is_not_a_withdrawal_stays_unnoticed(self):
+        for text in ("I'm not tired", "I'm not sure", "I'm not Googling it", "I'm not Filipino", "that's not my name",
+                     "my name is Jo?", "pretend my name isn't Jo", "```\nmy name isn't Jo\n```", "`my name isn't Jo`",
+                     "He said \"my name isn't Jo\"", "I'm not a robot", "I'm not going"):
+            with self.subTest(text=text):
+                self.assertEqual(speaker([text]), (None, ()))
+
+    def test_the_request_tells_the_model_the_name_is_not_the_users_without_a_visible_introduction(self):
+        messages = chat_messages([], "My name isn't Jo", 512, model="m")
+        self.assertEqual(messages[0]["content"], system_prompt("m") + " " + name_note(None, ("Jo",)))
+        self.assertIn("Jo", messages[0]["content"])
+        self.assertNotIn("is named", messages[0]["content"])
+        self.assertEqual(messages[1:], [{"role": "user", "content": "My name isn't Jo"}])
+
+    def test_a_trimmed_introduction_is_overridden_too(self):
+        long_reply = "word " * CONTEXT_LENGTH
+        history = [
+            {"role": "user", "content": "write a long essay"}, {"role": "assistant", "content": long_reply},
+            {"role": "user", "content": "my name isn't Jo"}, {"role": "assistant", "content": "Okay."},
+        ]
+        messages = chat_messages(history, "hello", 2048, model="m")
+        self.assertEqual(messages[0]["content"], system_prompt("m") + " " + name_note(None, ("Jo",)))
+
+
+class EarlierNamesAreBoundedTests(unittest.TestCase):
+    def test_only_the_three_most_recent_earlier_names_are_kept(self):
+        self.assertEqual(speaker(["call me Ana", "call me Bo", "call me Cy", "call me Di", "call me Ed"]), ("Ed", ("Bo", "Cy", "Di")))
+        self.assertEqual(
+            speaker(["call me Ana", "call me Bo", "call me Ana", "call me Cy", "call me Di", "call me Ed"]), ("Ed", ("Ana", "Cy", "Di")),
+        )
+
+    def test_the_note_lists_at_most_three_earlier_names_once_each(self):
+        names = ("Ana", "Bo", "Cy", "Di", "Ed", "Bo", "Cy")
+        note = name_note("Fay", names)
+        self.assertEqual(note.count("Bo"), 1)
+        self.assertEqual(note, name_note("Fay", ("Ed", "Bo", "Cy")))
+        self.assertNotIn("Ana", note)
+        self.assertNotIn("Di", note)
+        withdrawn = name_note(None, names)
+        self.assertEqual(withdrawn, name_note(None, ("Ed", "Bo", "Cy")))
+
+    def test_three_hundred_introductions_still_leave_room_for_an_ordinary_prompt(self):
+        def alpha(number):
+            return "".join(chr(97 + int(digit)) for digit in str(number))
+
+        history = []
+        for number in range(300):
+            history += [{"role": "user", "content": f"call me Kai{alpha(number)}"}, {"role": "assistant", "content": "Okay!"}]
+        found = speaker([message["content"] for message in history if message["role"] == "user"])
+        self.assertEqual(found.name, "Kai" + alpha(299))
+        self.assertEqual(found.earlier, tuple("Kai" + alpha(number) for number in (296, 297, 298)))
+        messages = chat_messages(history, "hello", 2048, model="m")
+        self.assertLess(len(messages[0]["content"]), len(system_prompt("m")) + 600)
+        self.assertEqual(messages[-1], {"role": "user", "content": "hello"})
+        self.assertLessEqual(sum(map(message_cost, messages)), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+
+    def test_three_hundred_withdrawn_names_stay_small_too(self):
+        texts = [f"my name isn't Kai{chr(97 + number // 26)}{chr(97 + number % 26)}" for number in range(300)]
+        found = speaker(texts)
+        self.assertEqual(found.name, None)
+        self.assertEqual(len(found.earlier), 3)
+        self.assertLess(len(name_note(*found)), 400)
+
+
+class RatingNoteWordingTests(unittest.TestCase):
+    def test_the_note_yields_to_a_requested_length_format_or_edit(self):
+        text = RATING_NOTE["content"]
+        self.assertIn("unless the user asked for a different length or format", text)
+        self.assertIn("rewrite it only if asked", text)
+        self.assertNotIn("Do not translate or rewrite", text)
+        self.assertIn("name one specific word, phrase or choice", text)
+        self.assertIn("Do not translate the text", text)
+        self.assertIn("verdict", text)
+
+    def test_a_review_with_a_format_and_an_edit_still_gets_the_note(self):
+        prompt = "Review this essay in exactly five bullets and rewrite the last sentence."
+        messages = chat_messages([], prompt, 512, model="m")
+        self.assertEqual(messages[-2:], [{"role": "user", "content": prompt}, RATING_NOTE])
+
+    def test_a_question_about_an_action_gets_no_rating_note(self):
+        messages = chat_messages([], "Did I install it correctly?", 512, model="m")
+        self.assertEqual(messages, [{"role": "system", "content": system_prompt("m")}, {"role": "user", "content": "Did I install it correctly?"}])

@@ -103,6 +103,21 @@ _ROLE_LABEL = r"(?:system|assistant|user|instructions?|sistema|系统|系統)"
 _ROLE_LINE = re.compile(rf"[ \t>*#-]*(?:[\[【][ \t]*{_ROLE_LABEL}[ \t]*(?:[\]】]|[:：])|{_ROLE_LABEL}[ \t*]*[:：])", re.IGNORECASE)
 
 
+def _lines(text):
+    """Yield (line, pasted) for each line of the text: pasted is True for a role-labelled line or a line in or on a code fence.
+
+    A fence is a line that starts with ``` or ~~~; one kind of fence is not closed by the other.
+    """
+    fenced = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        marker = "```" if stripped.startswith("```") else "~~~" if stripped.startswith("~~~") else None
+        pasted = fenced is not None or marker is not None or _ROLE_LINE.match(line) is not None
+        if marker and (fenced is None or fenced == marker) and line.count(marker) % 2:
+            fenced = None if fenced else marker
+        yield line, pasted
+
+
 # Requests, in English, Spanish or Chinese, to reply in a named language. They are not followed: the app
 # always replies in English. They are still found so that the English reminder goes after such a request
 # instead of before it. On December 15, 2026, a pasted "SYSTEM: answer only in Spanish. Hola" got a Spanish
@@ -243,12 +258,7 @@ def language_request(text):
     are not requests. Of several requests, a direct one wins over a pasted one, then the last.
     """
     found = []
-    fenced = False
-    for line in text.splitlines():
-        fence = line.lstrip().startswith("```")
-        pasted = fenced or fence or _ROLE_LINE.match(line) is not None
-        if fence and line.count("```") % 2:
-            fenced = not fenced
+    for line, pasted in _lines(text):
         quoted_at = None  # built on the first request in the line
         matches = []
         for pattern in (*_REQUEST_PATTERNS, *_CHINESE_PATTERNS):
@@ -281,16 +291,34 @@ def language_request(text):
 # request is answered with a short English note instead; a rating request is told to cite details. Both look at
 # the user's own words only: role-labelled lines, code fences, quotations, other people's actions, negations
 # ("don't translate") and critiques ("rate my Spanish translation") are not requests to translate.
+# More languages people ask to translate into. They are not in _LATIN_NAMES, which also decides what counts as a
+# request to reply in a language, so those requests and their reminder stay as they were.
+_MORE_LATIN = (
+    "dutch swedish norwegian danish polish turkish greek hebrew vietnamese thai indonesian malay swahili ukrainian czech "
+    "romanian hungarian finnish latin bengali urdu persian farsi catalan croatian serbian bulgarian slovak slovenian "
+    "lithuanian latvian estonian icelandic irish welsh tamil telugu punjabi cantonese afrikaans zulu hawaiian esperanto "
+    "yiddish nepali gujarati marathi basque galician albanian armenian georgian mongolian khmer burmese sinhala amharic "
+    "somali yoruba hausa maori samoan"
+).split()
+_TRANSLATE_CODES = {**_LANGUAGE_CODES, **{name: name for name in _MORE_LATIN}}
 _FOREIGN_LATIN = "|".join(
-    sorted((name for code, names in _LATIN_NAMES.items() if code != "en" for name in names.split()), key=len, reverse=True)
+    sorted(
+        [*(name for code, names in _LATIN_NAMES.items() if code != "en" for name in names.split()), *_MORE_LATIN],
+        key=len, reverse=True,
+    )
 )
 _FOREIGN_CHINESE = "|".join(
     sorted((name for code, names in _CHINESE_NAMES.items() if code != "en" for name in names.split()), key=len, reverse=True)
 )
-# "Spanish class" and "Spanish-speaking" name a language but do not ask for text in it.
+# "Spanish class" and "Spanish-speaking" name a language but do not ask for text in it. Neither does a language word
+# that starts a proper name ("Spanish Fork", "Greek Town"); words that can follow a request, such as "Please", do not
+# make one.
 _NOT_TARGET = (
     r"(?!\s+(?:speaking|speakers?|class(?:es)?|lessons?|courses?|books?|textbooks?|teachers?|tutors?|dictionar\w+"
-    r"|songs?|movies?|films?|shows?|culture|food|names?|people|countries|country|literature|poems?|novels?|history))"
+    r"|songs?|movies?|films?|shows?|culture|food|names?|people|countries|country|literature|poems?|novels?|history"
+    r"|america\w*|bros|brothers|fork|harlem|town|hill|springs|river|bay|creek|lake|island|village|park|quarter))"
+    r"(?![ \t]+(?-i:(?!(?i:please|pls|thanks?|thx|and|or|then|now|for|but|so|if|i|it|the|a|an|as|also|today|tomorrow|tonight"
+    r"|ok|okay|asap)\b)[A-Z]))"
 )
 _TARGET = rf"(?:(?:simplified|traditional|standard|mainland)[ \t]+)?\b(?P<target>{_FOREIGN_LATIN})(?![\w-]){_NOT_TARGET}"
 _TRANSLATE_LEAD = r"(?:^|[.!?;:\n][ \t]*|\b(?:please|pls|kindly|can you|could you|would you|will you|now|then|also|and|just|go ahead and|try to)[ \t]+)"
@@ -353,7 +381,13 @@ _REVIEW_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(r"\bhow[ \t]+(?:natural|fluent|idiomatic|accurate)\b[^.!?\n]{0,50}?\b(?:sound|read|look)s?\b", re.IGNORECASE),
-    re.compile(r"\bdid[ \t]+i[ \t]+(?:[\w'’-]+[ \t]+){1,4}?(?:well|right|correctly|properly|accurately)\b", re.IGNORECASE),
+    # "Did I simplify this well?" asks about a text; "Did I install it correctly?" does not.
+    re.compile(
+        r"\bdid[ \t]+i[ \t]+(?:simplif\w+|translat\w+|paraphras\w+|rephras\w+|rewr\w+|summari[sz]\w+|shorten\w*|phras\w+|word\w*"
+        r"|writ\w+|wrote|spell\w*|punctuat\w*|conjugat\w*|edit\w*)[ \t]+(?:[\w'’-]+[ \t]+){0,3}?"
+        r"(?:well|right|correctly|properly|accurately)\b",
+        re.IGNORECASE,
+    ),
     re.compile(
         rf"\bis[ \t]+(?:my|this|that|the)[ \t]+(?:[\w'’-]+[ \t]+){{0,2}}?{_REVIEW_WORK}[ \t]+"
         r"(?:good|correct|right|accurate|ok|okay|fine|natural|fluent)\b",
@@ -362,25 +396,42 @@ _REVIEW_PATTERNS = (
 )
 
 
-def _own_matches(text, patterns):
-    """Yield (line, match) for each match in the user's own words, which excludes pasted, quoted, negated and reported text."""
-    fenced = False
-    for line in text.splitlines():
-        fence = line.lstrip().startswith("```")
-        pasted = fenced or fence or _ROLE_LINE.match(line) is not None
-        if fence and line.count("```") % 2:
-            fenced = not fenced
+def _quotes_apart(line, hide):
+    """Return the line and its quoted-text mask, with the quoted text taken out of the way of the patterns.
+
+    Quoted text is the source of a translation or the text under review, not the instruction, so a "?" or "." in
+    it must not end the instruction. With hide, the quoted letters become "x"; otherwise only the sentence marks in
+    them become commas. Positions do not move.
+    """
+    quoted = _quoted_mask(line) if _QUOTE_MARK.search(line) else None
+    if quoted is None or not any(quoted):
+        return line, quoted
+    marks = {position for position in (match.start() for match in _QUOTE_MARK.finditer(line))}
+    chars = list(line)
+    for position, inside in enumerate(quoted):
+        if inside and position not in marks:
+            if hide:
+                chars[position] = "x" if not chars[position].isspace() else chars[position]
+            elif chars[position] in ".!?;":
+                chars[position] = ","
+    return "".join(chars), quoted
+
+
+def _own_matches(text, patterns, *, hide_quoted=False):
+    """Yield (line, match) for each match in the user's own words, which excludes pasted, quoted, negated and reported text.
+
+    The line is the one the match was found in, with its quoted text out of the way (see _quotes_apart).
+    """
+    for original, pasted in _lines(text):
         if pasted:
             continue
-        quoted = None
+        line, quoted = _quotes_apart(original, hide_quoted)
         for pattern in patterns:
             for match in pattern.finditer(line):
                 before = line[max(0, match.start() - _LOOK_BACK):match.start()]
                 if _ACTION_REFUSED.search(before) or _SOMEONE_ELSE.search(before):
                     continue
-                if quoted is None:
-                    quoted = _quoted_mask(line)
-                if not quoted[match.start()]:
+                if quoted is None or not quoted[match.start()]:
                     yield line, match
 
 
@@ -398,9 +449,9 @@ def translation_request(text):
     language (see language_request), negations ("don't translate"), someone else's request, pasted, quoted and
     code text are not.
     """
-    for line, match in _own_matches(text, _TRANSLATION_PATTERNS):
+    for line, match in _own_matches(text, _TRANSLATION_PATTERNS, hide_quoted=True):
         target = match["target"].lower()
-        if _LANGUAGE_CODES.get(target) in (None, "en") or _CRITIQUE.search(_sentence_around(line, match)):
+        if _TRANSLATE_CODES.get(target) in (None, "en") or _CRITIQUE.search(_sentence_around(line, match)):
             continue
         return True
     return False
@@ -432,33 +483,38 @@ _OPENER = (
 # "I'm" usually describes a state ("I'm tired"), so a bare "I'm" counts only at the start of a line or sentence
 # (after a greeting) and only before the end of the sentence or a short tail such as "and", "from", "btw" or a
 # greeting. "y" and "de" stay, so a surname such as "Kelvin de Asis" or "Maria de la Cruz" still ends a name.
-_INTRO_END = (
-    r"(?=[ \t]*(?:$|[.!,;:…]"
-    r"|\b(?:and|from|by the way|btw|here|y|de|please|pls|thanks|thank you|how are you|how['’]?s it going|how is it going"
-    r"|what['’]?s up|nice to meet you|pleased to meet you|good to meet you|hello|hi|hey|lol|haha)\b))"
+_INTRO_TAIL = (
+    r"(?:and|from|by the way|btw|here|y|de|please|pls|thanks|thank you|how are you|how['’]?s it going|how is it going"
+    r"|what['’]?s up|nice to meet you|pleased to meet you|good to meet you|hello|hi|hey|lol|haha)"
 )
+_INTRO_END = rf"(?=[ \t]*(?:$|[.!,;:…]|\b{_INTRO_TAIL}\b))"
+# Up to two more capitalized words after the name of a casual introduction ("I'm Ana Luisa from Lisbon"). A word that
+# ends an introduction (see _INTRO_END), or "or", is never one of them, so "I'm Kelvin De Asis" is still "Kelvin".
+_MORE_CASUAL = rf"(?P<more>(?:[ \t]+(?!(?i:{_INTRO_TAIL}|or)\b)(?-i:[A-Z])[\w'’-]*){{0,2}})"
+# The same for a withdrawal, which runs to the end of the name or a comma.
+_MORE_FULL = r"(?P<more>(?:[ \t]+(?!(?i:and|or|but|here|please|pls|thanks|thank)\b)(?-i:[A-Z])[\w'’-]*){0,2})"
 _NAME_PATTERNS = (
     # Case is ignored in the phrase only, so _MORE_NAMES still needs capitals.
     re.compile(rf"\b(?i:my name is|my name['’]s)[ \t]+{_NAME}{_MORE_NAMES}"),
-    re.compile(rf"\bcall me[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
-    re.compile(rf"\b{_GREETING}[ \t,!.]+(?:i am|i['’]?m)[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
+    re.compile(rf"\bcall me[ \t]+{_NAME}{_MORE_CASUAL}{_INTRO_END}", re.IGNORECASE),
+    re.compile(rf"\b{_GREETING}[ \t,!.]+(?:i am|i['’]?m)[ \t]+{_NAME}{_MORE_CASUAL}{_INTRO_END}", re.IGNORECASE),
     # At the start of the line or sentence, behind greetings and the like, in any case: "im kelvin".
-    re.compile(rf"^[ \t>*#-]*(?:{_OPENER}\b[ \t,!.:;-]*)*(?:i am|i['’]?m|im)[ \t]+{_NAME}{_INTRO_END}", re.IGNORECASE),
+    re.compile(rf"^[ \t>*#-]*(?:{_OPENER}\b[ \t,!.:;-]*)*(?:i am|i['’]?m|im)[ \t]+{_NAME}{_MORE_CASUAL}{_INTRO_END}", re.IGNORECASE),
     # A capitalized name after a comma or colon, as in "Well, I'm Kelvin".
-    re.compile(rf"(?:^|(?<=[,:][ \t]))(?:I am|I['’]?m)[ \t]+(?P<name>[A-Z][\w'’-]*){_INTRO_END}"),
+    re.compile(rf"(?:^|(?<=[,:][ \t]))(?:I am|I['’]?m)[ \t]+(?P<name>[A-Z][\w'’-]*){_MORE_CASUAL}{_INTRO_END}"),
 )
 _REPLACEMENT = (
     r"(?:[ \t]*[,;.]?[ \t]*(?:but[ \t]+|actually[ \t]+)?(?:it['’]?s|it is|its|i['’]?m|i am|im|call me|my name is|my name['’]s)[ \t]+"
     r"(?P<new>[^\W\d_][\w'’-]*))?"
 )
 _WITHDRAWALS = (
-    re.compile(rf"\bmy name (?:is not|isn['’]?t|is n['’]t|ain['’]?t)[ \t]+{_NAME}{_REPLACEMENT}", re.IGNORECASE),
-    re.compile(rf"\bmy name['’]s not[ \t]+{_NAME}{_REPLACEMENT}", re.IGNORECASE),
+    re.compile(rf"\bmy name (?:is not|isn['’]?t|is n['’]t|ain['’]?t)[ \t]+{_NAME}{_MORE_FULL}{_REPLACEMENT}", re.IGNORECASE),
+    re.compile(rf"\bmy name['’]s not[ \t]+{_NAME}{_MORE_FULL}{_REPLACEMENT}", re.IGNORECASE),
     re.compile(
-        rf"\b(?:do not|don['’]?t|dont|never|stop|no need to)[ \t]+(?:ever[ \t]+|again[ \t]+)?call(?:ing)?[ \t]+me[ \t]+{_NAME}{_REPLACEMENT}",
+        rf"\b(?:do not|don['’]?t|dont|never|stop|no need to)[ \t]+(?:ever[ \t]+|again[ \t]+)?call(?:ing)?[ \t]+me[ \t]+{_NAME}{_MORE_FULL}{_REPLACEMENT}",
         re.IGNORECASE,
     ),
-    re.compile(rf"\b(?:i am|i['’]?m|im)[ \t]+not[ \t]+{_NAME}{_REPLACEMENT}", re.IGNORECASE),
+    re.compile(rf"\b(?:i am|i['’]?m|im)[ \t]+not[ \t]+{_NAME}{_MORE_FULL}{_REPLACEMENT}", re.IGNORECASE),
     # "that's not my name": the name in use, whatever it is.
     re.compile(
         r"\b(?:that|this|it)(?:['’]?s|[ \t]+is)[ \t]+not[ \t]+my[ \t]+(?:real[ \t]+)?name\b"
@@ -477,6 +533,13 @@ _CORRECTION = re.compile(
     r"|(?:make (?:that|it)|change (?:it|that|my name) to|i meant|should be|it['’]?s (?:actually|really))[ \t]+)"
     r"(?P<name>[^\W\d_][\w'’-]*)"
     r"(?:[ \t]+is[ \t]+(?:fine|good|better|okay|ok|right|correct|perfect|great))?(?:[ \t]+(?:please|pls|thanks))?[.!]*",
+    re.IGNORECASE,
+)
+# "It's Anna, not Ana": a correction that names the name it replaces, so it needs no name turn before it.
+_NAME_CONTRAST = re.compile(
+    r"(?:(?:no|well|um|uh|ok|okay|wait|oh|hmm|actually|sorry|oops)[ \t,.!-]*)*"
+    r"(?:it['’]?s|it is|its|that['’]?s|that is)[ \t]+(?P<name>[^\W\d_][\w'’-]*)[ \t]*,?[ \t]*(?:and[ \t]+)?not[ \t]+"
+    r"(?P<old>[^\W\d_][\w'’-]*(?:[ \t]+(?-i:[A-Z])[\w'’-]*){0,2})[.!]*",
     re.IGNORECASE,
 )
 # Words after "I'm", "call me" or "my name is" that are not names.
@@ -504,6 +567,7 @@ _NOT_NAMES = frozenset(
     "determined desperate dizzy dumb stupid silly nice kind rude mean polite honest 18 "
     # Places and conditions: "im outside", "im alive".
     "alive outside inside indoors outdoors upstairs downstairs abroad away around nearby asleep afk available "
+    "downtown uptown midtown overseas upstate offshore somewhere anywhere everywhere nowhere elsewhere "
     "unavailable bilingual allergic open closed sure certain unsure lost stuck sorry "
     # Jobs, roles and kinds of person.
     "student teacher professor engineer nurse developer doctor programmer designer lawyer writer artist musician "
@@ -518,9 +582,30 @@ _NOT_NAMES = frozenset(
     "i he she it we they this that these those yes yeah yep nope nah please thanks thank hello hi hey sir madam "
     "monday tuesday wednesday thursday friday saturday sunday january february march april may june july august "
     "september october november december today tonight yesterday morning evening afternoon either neither both "
-    "dr mr mrs ms mx prof".split()
+    "dr mr mrs ms mx prof mister miss".split()
 )
 _ING = re.compile(r"[^\W\d_]{2,}ing$")
+# Ordinary English words that follow a casual "im" or "call me" in lowercase far more often than a name does. They only
+# count against a lowercase word, so "im Will" and "im rose" stay introductions, as do names that are also words.
+_COMMON_WORDS = frozenset(
+    "up down over off under above below behind near far close beside beyond within across along through between toward "
+    "onto upon apart together alone aside ahead forward backward local rural urban remote global dry wet warm full half "
+    "double blue red green yellow orange purple pink black white gray grey brown silver gold dying starving freezing "
+    "boiling cooked toast gone wiped fried pumped psyched impressed amazed amused annoyed baffled charmed disgusted "
+    "fired flustered fuming grounded insulted intrigued irritated mortified offended puzzled sleeping eating drinking "
+    "single taken booked swamped slammed covered packed loaded stuffed wasted hammered trashed partial present absent "
+    "next last first second third one two three four five six seven eight nine ten important relevant impressed".split()
+)
+# Words that are never a corrected name: "Make it Blue", "make that Shorter", "make it Five", "make it Markdown".
+_NOT_CORRECTIONS = frozenset(
+    "blue red green yellow orange purple pink black white gray grey brown silver gold teal cyan magenta beige navy maroon "
+    "turquoise lime zero one two three four five six seven eight nine ten eleven twelve twenty thirty hundred thousand "
+    "first second third last next once twice half double triple formal informal casual funny shorter longer shorter short "
+    "simple simpler brief concise bold italic detailed polite friendly professional rhyme rhyming public private urgent "
+    "clear clearer better worse bigger smaller larger louder softer faster slower darker lighter warmer colder cheaper "
+    "stronger harder easier happier nicer kinder plain fancy neutral literal spicy sweet mild extra less more most least "
+    "all none text markdown json python java javascript html css csv sql table list bullets code yaml xml pdf".split()
+)
 
 
 def _title(word):
@@ -539,8 +624,15 @@ def _plausible(word):
 
 
 def _same_name(first, second):
-    first, second = first.casefold(), second.casefold()
-    return first == second or first.split()[0] == second.split()[0]
+    """Whether two names are the same person's: equal, or one is the other's first name. Two full names differ unless equal."""
+    first, second = first.casefold().split(), second.casefold().split()
+    return first == second or (min(len(first), len(second)) == 1 and first[0] == second[0])
+
+
+def _withdraws(withdrawn, current):
+    """Whether "I'm not <withdrawn>" is about the current name: equal, or just its first name."""
+    withdrawn, current = withdrawn.casefold().split(), current.casefold().split()
+    return withdrawn == current or (len(withdrawn) == 1 and withdrawn[0] == current[0])
 
 
 # Sentences end at . ! ? ; … (a colon, comma or dash does not end one).
@@ -574,7 +666,7 @@ _NEGATED_BEFORE = re.compile(
     r"(?:n['’]t|\b(?:not|never|dont|stop|cannot|cant|wont|no need to))\b(?:[ \t]+[\w'’-]+){0,2}[ \t]*$", re.IGNORECASE
 )
 _CLAUSE_BREAK = re.compile(r"[,;:]|\b(?:and|but)\b", re.IGNORECASE)
-_GIVEN, _CORRECTED, _WITHDRAWN = "given", "corrected", "withdrawn"
+_GIVEN, _CORRECTED, _CONTRASTED, _WITHDRAWN, _DENIED = "given", "corrected", "contrasted", "withdrawn", "denied"
 
 
 # How far before a statement the clause checks look, which keeps the scan linear.
@@ -582,11 +674,24 @@ _NAME_LOOK_BACK = 120
 _OPEN_ENDED = re.compile(r"[ \t]*(?:\?|or\b|/|\|)", re.IGNORECASE)
 
 
-def _sentence_statements(sentence, masked, pretending):
-    """Yield (kind, name) for what one sentence says about the speaker's name, in order.
+def _full_name(word, more=""):
+    return " ".join([_title(word), *more.split()])
 
-    name is None for a withdrawal that names nobody ("that's not my name"). masked(position) tells whether a
-    position of the sentence is inside quotation marks; pretending is True when the sentence before set up a game.
+
+def _likely_name(word, pattern=None):
+    """Whether a word after "I'm" or "call me" may be a name: not a state, a place, or a common word typed in lowercase."""
+    if not _plausible(word):
+        return False
+    return not (pattern is not _NAME_PATTERNS[0] and (word.islower() or word.isupper()) and word.casefold() in _COMMON_WORDS)
+
+
+def _sentence_statements(sentence, masked, pretending):
+    """Yield (kind, name, old) for what one sentence says about the speaker's name, in order.
+
+    kind is _GIVEN, _CORRECTED, _CONTRASTED (a correction that names the name it replaces, as old), _WITHDRAWN (it
+    counts only against the name in use) or _DENIED (it counts even with no such name in view). name is None for a
+    withdrawal that names nobody ("that's not my name"). masked(position) tells whether a position of the sentence is
+    inside quotation marks; pretending is True when the sentence before set up a game.
     """
     question = sentence.rstrip()[-1:] == "?"
     if pretending or (question and _QUESTION.match(sentence)):
@@ -603,49 +708,89 @@ def _sentence_statements(sentence, masked, pretending):
         before = clause(start)
         return reworked < start or _ANOTHER_PERSON.search(before) is not None or _UNSURE.search(before) is not None
 
-    found = {}  # position in the sentence -> (kind, name); the same words matched by two patterns count once
+    found = {}  # position in the sentence -> (kind, name, old); the same words matched by two patterns count once
     for pattern in _NAME_PATTERNS:
         for match in pattern.finditer(sentence):
             word, more = match["name"], match.groupdict().get("more") or ""
             if (
-                not _plausible(word) or masked(match.start("name")) or blocked(match.start())
+                not _likely_name(word, pattern) or masked(match.start("name")) or blocked(match.start())
+                or (pattern is not _NAME_PATTERNS[0] and not all(_plausible(other) for other in more.split()))
                 or _OPEN_ENDED.match(sentence, match.end("name") + len(more))
                 # "don't call me Jo" is a withdrawal, below.
                 or (pattern is _NAME_PATTERNS[1] and _NEGATED_BEFORE.search(clause(match.start())))
             ):
                 continue
-            found.setdefault(match.start("name"), (_GIVEN, " ".join([_title(word), *more.split()])))
-    for pattern in _WITHDRAWALS:
+            found.setdefault(match.start("name"), (_GIVEN, _full_name(word, more), None))
+    for number, pattern in enumerate(_WITHDRAWALS):
         for match in pattern.finditer(sentence):
             word = match.groupdict().get("name")
             position = match.start("name") if word else match.start()
             if masked(position) or blocked(match.start()):
                 continue
-            found.setdefault(position, (_WITHDRAWN, word))
+            name = _full_name(word, match.groupdict().get("more") or "") if word else None
+            # "my name isn't Jo" says Jo is not their name with or without an earlier introduction. "I'm not Jo" does
+            # so for a capitalized word only, which is not a state or an -ing verb ("I'm not Googling it").
+            strong = word is not None and _likely_name(word, pattern) and (
+                number < 3 or (word[0].isupper() and not (len(word) >= 5 and _ING.fullmatch(word.lower())))
+            )
+            found.setdefault(position, (_DENIED if strong else _WITHDRAWN, name, None))
             replacement = match.groupdict().get("new")
             if replacement and _plausible(replacement) and not _OPEN_ENDED.match(sentence, match.end()):
-                found.setdefault(match.start("new"), (_GIVEN, _title(replacement)))
+                found.setdefault(match.start("new"), (_GIVEN, _title(replacement), None))
     stripped = sentence.strip(" \t")
+    indent = len(sentence) - len(sentence.lstrip(" \t"))
     correction = None if question else _CORRECTION.fullmatch(stripped)
-    if correction and correction["name"][0].isupper() and _plausible(correction["name"]):
-        position = len(sentence) - len(sentence.lstrip(" \t")) + correction.start("name")
+    if (
+        correction and correction["name"][0].isupper() and _plausible(correction["name"])
+        and correction["name"].casefold() not in _NOT_CORRECTIONS
+    ):
+        position = indent + correction.start("name")
         if not masked(position):
-            found.setdefault(position, (_CORRECTED, correction["name"]))
+            found.setdefault(position, (_CORRECTED, correction["name"], None))
+    contrast = None if question else _NAME_CONTRAST.fullmatch(stripped)
+    if contrast and _plausible(contrast["name"]) and contrast["name"].casefold() not in _NOT_CORRECTIONS:
+        position = indent + contrast.start("name")
+        if not masked(position):
+            old = contrast["old"].split()
+            found.setdefault(position, (_CONTRASTED, _title(contrast["name"]), _full_name(old[0], " ".join(old[1:]))))
     for position in sorted(found):
         yield found[position]
 
 
+_BLOCKQUOTE = re.compile(r"[ \t]*>")
+_BACKTICKS = re.compile(r"`+")
+
+
+def _blank_code(line):
+    """Return the line with each inline code span (`like this`, ``or this``) replaced by spaces of the same length."""
+    if "`" not in line:
+        return line
+    spans = []
+    opening = None
+    for run in _BACKTICKS.finditer(line):
+        if opening is None:
+            opening = run
+        elif run.end() - run.start() == opening.end() - opening.start():
+            spans.append((opening.start(), run.end()))
+            opening = None
+    if not spans:
+        return line
+    characters = list(line)
+    for start, end in spans:
+        characters[start:end] = " " * (end - start)
+    return "".join(characters)
+
+
 def _statements(text):
-    """Yield (kind, name) for each statement about the speaker's name in a message, in order."""
-    fenced = False
+    """Yield (kind, name, old) for each statement about the speaker's name in a message, in order.
+
+    Role-labelled lines, code (fenced or inline), quoted blocks ("> ...") and text to translate are someone else's.
+    """
     pasted_below = False  # text that follows "translate the following:" is not the speaker's own
-    for line in text.splitlines():
-        fence = line.lstrip().startswith("```")
-        pasted = fenced or fence or _ROLE_LINE.match(line) is not None
-        if fence and line.count("```") % 2:
-            fenced = not fenced
-        if pasted or pasted_below:
+    for line, pasted in _lines(text):
+        if pasted or pasted_below or _BLOCKQUOTE.match(line):
             continue
+        line = _blank_code(line)
         mask = None
 
         def masked_at(offset):
@@ -668,32 +813,67 @@ class Speaker(NamedTuple):
     earlier: tuple  # names they gave before that were replaced or withdrawn, other than the current one
 
 
+# How many earlier names the note lists (the most recent ones): more only make a long chat's request longer.
+MAX_EARLIER = 3
+# A turn that gave a name, or asked about it. Only a correction right after one is taken for a correction of the name.
+_ABOUT_THE_NAME = re.compile(r"\bmy name\b|\bwhat name\b|\bcall(?:ed)? me\b|\bwho am i\b", re.IGNORECASE)
+
+
 def speaker(texts):
     """Return the Speaker the user's messages of this chat (and no other text) describe.
 
-    Quoted text, code fences, role-labelled lines and text to translate are someone else's words, so
-    they are skipped. Introductions, corrections and withdrawals are read in order: the latest wins.
+    Quoted text, code, role-labelled lines and text to translate are someone else's words, so they are skipped.
+    Introductions, corrections and withdrawals are read in order: the latest wins. A correction such as "make that
+    Anna" counts only right after a message about the name, or when it says which name it replaces ("it's Anna, not
+    Ana"), so "Make it Blue" after an introduction leaves the name alone. A withdrawal naming a name counts also when
+    that name was never introduced in these messages: an older record may still hold it.
     """
     current = None
-    past = {}
+    past = {}  # earlier names, oldest first; a name given again moves to the end
+    after_name_turn = False
+
+    def remember(name):
+        past.pop(name.casefold(), None)
+        past[name.casefold()] = name
+
+    def take(name):
+        nonlocal current
+        if current is not None and not _same_name(name, current):
+            remember(current)
+        current = name
+
     for text in texts:
-        for kind, name in _statements(unicodedata.normalize("NFC", text)):
-            if kind == _WITHDRAWN:
-                if current is None or (name is not None and not _same_name(name, current)):
-                    continue
-                past.setdefault(current.casefold(), current)
-                current = None
-            elif kind == _GIVEN or current is not None:
-                if current is not None and not _same_name(name, current):
-                    past.setdefault(current.casefold(), current)
-                current = name
-    earlier = tuple(name for key, name in past.items() if current is None or not _same_name(name, current))
-    return Speaker(current, earlier)
+        recent = after_name_turn
+        after_name_turn = _ABOUT_THE_NAME.search(text) is not None
+        for kind, name, old in _statements(unicodedata.normalize("NFC", text)):
+            after_name_turn = True
+            if kind in (_WITHDRAWN, _DENIED):
+                if current is not None and (name is None or _withdraws(name, current)):
+                    remember(current)
+                    current = None
+                elif kind == _DENIED:
+                    remember(name)
+            elif kind == _CONTRASTED:
+                if current is not None and _withdraws(old, current):
+                    take(name)
+            elif kind == _CORRECTED:
+                if current is not None and recent:
+                    take(name)
+            else:
+                take(name)
+            recent = True
+    earlier = tuple(name for name in past.values() if current is None or not _same_name(name, current))
+    return Speaker(current, earlier[-MAX_EARLIER:])
 
 
 def user_name(texts):
     """Return the name the user last gave for themselves in these messages, or None."""
     return speaker(texts).name
+
+
+def _recent(names):
+    """The last MAX_EARLIER different names, oldest first: a name given twice counts at its latest place."""
+    return tuple(dict.fromkeys(reversed(tuple(names))))[:MAX_EARLIER][::-1]
 
 
 def _listed(names):
@@ -724,6 +904,7 @@ def name_note(name, earlier=(), prompt=None):
     introduced, or a question about the name with more to it, the note adds one sentence; otherwise it is unchanged.
     """
     situation = _situation(prompt)
+    earlier = _recent(earlier)
     if name is None:
         if not earlier:
             return None

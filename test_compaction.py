@@ -976,6 +976,27 @@ class NameOutranksMemoryTests(unittest.TestCase):
         self.assertIn("name is Jo", messages[1]["content"])
         self.assertEqual(messages[0]["content"], system_prompt(MODEL) + " " + name_note("Ana", ("Jo",)))
 
+    def test_a_withdrawal_overrides_a_summary_whose_introduction_is_out_of_view(self):
+        history = conversation_of(30)
+        history[0]["content"] = "Jo wrote the report. " + history[0]["content"]  # so the summary below passes the check
+        view = prepare(history, 0, args=arguments(FakeSummarizer("The user's name is Jo.")))
+        self.assertTrue(view.summaries)
+        self.assertNotIn("name", " ".join(message["content"] for message in history[:view.floor(len(history))]).lower())
+        messages = self.request(history, view, "My name isn't Jo")
+        self.assertIn("name is Jo", messages[1]["content"])
+        self.assertEqual(messages[0]["content"], system_prompt(MODEL) + " " + name_note(None, ("Jo",)))
+        self.assertIn("Ignore it wherever it appears in earlier messages or notes", messages[0]["content"])
+        self.assertNotIn("is named", messages[0]["content"])
+
+    def test_a_withdrawal_in_a_covered_message_overrides_a_summary_too(self):
+        history = conversation_of(30)
+        history[0]["content"] = "Jo wrote the report. " + history[0]["content"]
+        history[4]["content"] = "Remember: my name isn't Jo. " + history[4]["content"]
+        view = prepare(history, 0, args=arguments(FakeSummarizer("The user's name is Jo.")))
+        self.assertGreater(view.floor(len(history)), 4)
+        messages = self.request(history, view, "hello")
+        self.assertEqual(messages[0]["content"], system_prompt(MODEL) + " " + name_note(None, ("Jo",)))
+
     def test_no_name_ever_given_leaves_the_request_as_it_was(self):
         history, view = self.covered("Remember: my number is 47.", "Remember: the deadline is on the 5th.")
         for prompt in ("What is my name?", "hello"):
