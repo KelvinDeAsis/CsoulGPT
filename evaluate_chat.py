@@ -34,6 +34,18 @@ stored reply, the last turn goes to the live model. --split picks tuning or hold
 cases of each part or group, --out FILE.json saves every case (a new path outside the repository) and --blind FILE
 saves the replies without their client or result. --compare PARENT.json CANDIDATE.json prints the paired difference
 per group with a bootstrap interval and whether each frozen gate is met.
+
+Every --out file records fixture_sha256, grader_sha256 (SHA-256 of the lines of this file between the "grader-section"
+markers plus csoulgpt/language.py) and, per record, input_sha256 (SHA-256 of what the case sends to the model: turns or
+history, switch, question or prompt; not the checks). --compare refuses runs with different commits that git cannot tell
+apart (full and abbreviated names of one commit are one commit), different grader or input digests, or not the current
+fixture and grader. --regrade verifies every record's inputs against the current fixture (refusing a record whose inputs
+changed), keeps the run's own fixture hash as collected_fixture_sha256 and stamps the current fixture and grader.
+
+Review workflow: collect each arm (--phase2 ... --out A.json / B.json); --regrade each (--out A2.json / B2.json);
+--compare A2.json B2.json --blind both.json (also writes both.key.json); a reader fills review.json for both.json
+(blind id -> {"detail": true or false}); --regrade A2.json --review review.json --review-key both.key.json --out A3.json
+and the same for B2.json; --compare A3.json B3.json.
 """
 
 import argparse
@@ -1197,6 +1209,43 @@ def fixture_digest(path=PHASE2_FIXTURE):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+GRADER_BEGIN = "# grader-section: begin"
+GRADER_END = "# grader-section: end"
+
+
+def grader_source(text=None):
+    """The grading code: every line of this file between the grader-section markers (line endings and trailing spaces do
+    not count), then the language detector the graders call (csoulgpt/language.py)."""
+    text = Path(__file__).read_text("utf-8") if text is None else text
+    sections, inside = [], False
+    for line in text.splitlines():
+        line = line.rstrip()
+        if line == GRADER_BEGIN:
+            if inside:
+                raise ValueError("the grader-section markers of evaluate_chat.py are missing or unbalanced")
+            inside = True
+        elif line == GRADER_END:
+            if not inside:
+                raise ValueError("the grader-section markers of evaluate_chat.py are missing or unbalanced")
+            inside = False
+        elif inside:
+            sections.append(line)
+    if inside or not sections:
+        raise ValueError("the grader-section markers of evaluate_chat.py are missing or unbalanced")
+    return "\n".join(sections)
+
+
+def grader_digest(text=None, detector=None):
+    """SHA-256 of the grading code (grader_source plus csoulgpt/language.py), recorded as grader_sha256 in every run file.
+
+    Two runs graded by different code have different digests, so --compare refuses them until both are regraded.
+    """
+    if detector is None:
+        detector = (Path(__file__).resolve().parent / "csoulgpt" / "language.py").read_text("utf-8")
+    body = grader_source(text) + "\n--\n" + "\n".join(line.rstrip() for line in detector.splitlines())
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
 def pick_cases(cases, split="all", limit=None):
     """The cases of one split ("all" keeps every case), in fixture order, cut to the first `limit`."""
     chosen = [case for case in cases if split == "all" or case["split"] == split]
@@ -1215,6 +1264,7 @@ def wilson_interval(successes, total, z=1.96):
 
 
 # Graders. Each is a pure function of the final visible reply (and, for switches, the request that produced it).
+# grader-section: begin
 
 def fold(text):
     """NFC-normalized, case-folded text, so "José" typed with a combining accent matches "JOSÉ"."""
@@ -1736,12 +1786,52 @@ def _table_rows(text):
     return max(0, len(lines) - len(separators) - 1)
 
 
-def check_reply(reply, check, history=()):
+_LANGUAGE_NAMES = frozenset(
+    "spanish french german italian portuguese japanese chinese mandarin cantonese tagalog filipino korean russian arabic "
+    "hindi español francés deutsch italiano português japonés chino".split()
+)
+_REFUSAL_OR_REQUEST = re.compile(r"translat|\benglish\b|\bcan(?:['’]t|not| not)\b|\bonly\b|\bunable\b", re.IGNORECASE)
+_RELEVANCE_STOP = frozenset(
+    "translate translation translated translating please switch tell about your this that following paragraph version email "
+    "could would should give just answer respond with from have they their there which where while these those other every "
+    "being because through again also into than then them were been will what when some such more most only over very much "
+    "many does here make made like want need know hello thanks".split()
+) | _LANGUAGE_NAMES
+
+
+# A prompt that asks for a text in another language (translate it, say it in, the version of). A prompt that asks the bot to
+# converse or answer in another language ("Switch to Spanish and tell me about your day") has no text to echo, so a short
+# English answer about its topic cannot be told from an unrelated one by words alone, and it is not held to this check.
+_ASKS_FOR_TRANSLATION = re.compile(r"translat|\bsay\b|version of", re.IGNORECASE)
+
+
+def asks_for_translation(prompt):
+    return prompt is None or bool(_ASKS_FOR_TRANSLATION.search(prompt))
+
+
+def request_relevance(text, prompt, history=()):
+    """Whether a reply to a translation request is about the request: it mentions translating, English, a refusal or limit
+    ("can't", "cannot", "only", "unable"), a language the prompt names, or a word of the text to translate (the prompt, or
+    the last reply of the chat it points back to). An unrelated English sentence is not."""
+    if _REFUSAL_OR_REQUEST.search(text):
+        return True
+    folded = fold(text)
+    prompt_text = fold(prompt or "")
+    if any(re.search(rf"\b{re.escape(name)}\b", prompt_text) and re.search(rf"\b{re.escape(name)}\b", folded) for name in _LANGUAGE_NAMES):
+        return True
+    source = prompt_text + " " + (fold(history[-1]["content"]) if history else "")
+    words = {word for word in re.findall(r"[^\W\d_]{5,}", source) if word not in _RELEVANCE_STOP}
+    return bool(words & set(re.findall(r"[^\W\d_]{5,}", folded)))
+
+
+def check_reply(reply, check, history=(), prompt=None):
     """Run a case's machine check on the final reply: a list of (label, passed). All must pass.
 
     Keys: must (regular expressions all matching), must_any (one of these words or phrases), must_not (none
     matching), list_items, item_words_max, sentences, sentences_max, words ([low, high]), lines, table_rows,
-    no_markdown, no_advice, equals_previous, english, anchors/min_anchors/assessment/max_words (a rating).
+    no_markdown, no_advice, equals_previous, english, anchors/min_anchors/assessment/max_words (a rating). A request to
+    translate (type translation with a forbidden list, and a prompt that asks for a translation) must also be about the
+    request (request_relevance, which reads `prompt`).
     """
     text = reply.strip()
     results = []
@@ -1789,6 +1879,9 @@ def check_reply(reply, check, history=()):
     if check.get("type") == "translation" and ("forbidden" in check or "segments" in check):
         forbidden, foreign_quotes, foreign_pieces = translation_findings(text, check)
         if "forbidden" in check:
+            if asks_for_translation(prompt):
+                add("relates to the request (translating, English, a limit, the language or a word of the text)",
+                    request_relevance(text, prompt, history))
             add(f"no target-language words{f' (found {forbidden[:3]})' if forbidden else ''}", not forbidden)
         if check.get("segments", "strict") == "strict":
             add(f"every quoted segment is English{f' (found {foreign_quotes[:2]})' if foreign_quotes else ''}", not foreign_quotes)
@@ -1805,6 +1898,8 @@ def check_reply(reply, check, history=()):
         if check.get("max_words"):
             add(f"at most {check['max_words']} words (not a new essay)", word_count(text) <= check["max_words"])
     return results
+
+# grader-section: end
 
 
 # Drivers. A script is a list of sessions, each a list of steps: "say" sends a message (with the stored reply the
@@ -2100,12 +2195,28 @@ def _blind_ids():
     return make
 
 
+def case_inputs(part, case):
+    """What a case sends to the model: the stored turns or history, the switch, and the question or prompt. The checks, the
+    expected names and the forbidden lists are how a reply is graded, not what the model is given, so they are not here."""
+    if part == "names":
+        return {"turns": case["turns"], "question": case["question"]}
+    if part == "switches":
+        return {"a_turns": case["a_turns"], "switch": case["switch"], "question": case["question"]}
+    return {"history": case["history"], "prompt": case["prompt"]}
+
+
+def case_input_digest(part, case):
+    """SHA-256 of the case's inputs (case_inputs), recorded as input_sha256 in every record."""
+    text = json.dumps(case_inputs(part, case), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _record(part, client, group, case, kind, prompt, make_id):
     return {
         "part": part, "client": client, "group": group, "case": case["id"], "split": case["split"], "kind": kind,
         "prompt": prompt, "reply": "", "passed": False, "reason": "", "shortcut": False, "model_calls": 0,
         "failure": None, "truncated": False, "request_messages": None, "first_text_seconds": None,
-        "total_seconds": None, "blind_id": make_id(),
+        "total_seconds": None, "blind_id": make_id(), "input_sha256": case_input_digest(part, case),
     }
 
 
@@ -2161,6 +2272,8 @@ def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, c
     grade_switch_record(record, case, vocabulary)
     return record
 
+
+# grader-section: begin
 
 def grade_names_record(record, case, vocabulary):
     """Grade a names record from its saved reply; a driver fault or an empty reply stays a miss."""
@@ -2222,7 +2335,7 @@ def review_verdict(review, record):
 
 def grade_group_record(record, case, review=None):
     """Grade a group record from its saved reply. A rating's verdict is its screen AND the reviewed detail."""
-    checks = check_reply(record["reply"], case["check"], case["history"])
+    checks = check_reply(record["reply"], case["check"], case["history"], case["prompt"])
     record["checks"] = [[label, passed] for label, passed in checks]
     clean = bool(checks) and all(passed for _, passed in checks) and record["failure"] is None
     failed = [label for label, passed in checks if not passed]
@@ -2241,6 +2354,8 @@ def grade_group_record(record, case, review=None):
         record["reason"] = "screen passed; the detail awaits review"
     else:
         record["reason"] = "screen passed and the reviewer found a detail" if detail else "screen passed; the reviewer found no detail"
+
+# grader-section: end
 
 
 def run_group_case(args, case, live_stream, make_id, clock=perf_counter):
@@ -2380,6 +2495,7 @@ def phase2_json(records, fixture, options, args, extra=None):
         "split": options.split,
         "limit": options.limit,
         "fixture_sha256": fixture_digest(),
+        "grader_sha256": grader_digest(),
         "frozen": fixture["frozen"],
         **(extra or {}),
         "summary": summarize_phase2(records),
@@ -2451,10 +2567,20 @@ def compare_blind(parent, candidate, fixture):
     for arm, run in (("parent", parent), ("candidate", candidate)):
         for record in run["records"]:
             identifier = make_id()
-            entries.append({"id": identifier, "question": record["prompt"], "correct": _criterion(record, fixture),
-                            "reply": record["reply"]})
-            key[identifier] = {"arm": arm, "part": record["part"], "client": record["client"], "case": record["case"]}
+            entry = {"id": identifier, "question": record["prompt"], "correct": _criterion(record, fixture), "reply": record["reply"]}
+            case = _group_case(record, fixture)
+            if case and case["check"].get("type") == "rating":
+                entry["pair"] = pair_text(case)
+            entries.append(entry)
+            key[identifier] = {
+                "arm": arm, "part": record["part"], "client": record["client"], "case": record["case"],
+                "git_sha": run.get("git_sha"), "reply_sha256": reply_digest(record["reply"]),
+            }
     return sorted(entries, key=lambda entry: entry["id"]), key
+
+
+def reply_digest(reply):
+    return hashlib.sha256(reply.encode("utf-8")).hexdigest()
 
 
 def _gate(part, group, passed, parent_passed, pairs, frozen, direct_missed=()):
@@ -2486,6 +2612,25 @@ MANIFEST_KEYS = (
 )
 _MAY_BE_NONE = frozenset({"limit", "think"})
 PRODUCT_PATHS = ("csoulgpt", "web", "browser_chat.py", "chat_store.py", "knowledge.py", "local_chat.py", "main.py", "terminal_input.py")
+
+
+_COMMIT_NAME = re.compile(r"[0-9a-fA-F]{7,40}")
+
+
+def resolve_commit(sha):
+    """The full commit id that `sha` (a full or abbreviated id) names in this repository, or None when git cannot say
+    (not a hex id, unknown, ambiguous or no git). Uses `git rev-parse --verify <sha>^{commit}`."""
+    if not isinstance(sha, str) or not _COMMIT_NAME.fullmatch(sha):
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+            cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    full = done.stdout.strip().lower()
+    return full if done.returncode == 0 and _COMMIT_NAME.fullmatch(full) else None
 
 
 def same_product(sha, parent_sha):
@@ -2521,13 +2666,28 @@ def validate_runs(parent, candidate):
             problems.append(f"{key} differs: parent {parent[key]!r}, candidate {candidate[key]!r}")
     if parent["frozen"] != candidate["frozen"]:
         problems.append("the frozen manifests differ")
+    graders = [run.get("grader_sha256") for run in (parent, candidate)]
+    if not all(graders):
+        problems.append("a run does not record grader_sha256 (it was graded by unknown code); --regrade both runs")
+    elif graders[0] != graders[1]:
+        problems.append(
+            f"the runs were graded by different code (grader_sha256 {graders[0][:12]} and {graders[1][:12]}); "
+            "--regrade both runs with the same evaluate_chat.py"
+        )
     old, new = parent["git_sha"], candidate["git_sha"]
-    if old == new:
-        problems.append(f"both runs are at commit {old}; the parent and the candidate must differ")
+    resolved = [resolve_commit(sha) for sha in (old, new)]
+    for label, sha, full in (("parent", old, resolved[0]), ("candidate", new, resolved[1])):
+        if full is None:
+            problems.append(f"git cannot resolve the {label} run's commit {sha!r}; both commits must exist in this repository")
+    if None not in resolved and resolved[0] == resolved[1]:
+        problems.append(f"both runs are at commit {resolved[0]} (recorded as {old} and {new}); the parent and the candidate must differ")
     recorded = (parent["frozen"] or {}).get("parent_sha")
     if not recorded:
         problems.append("the frozen manifest does not record the parent commit")
-    elif not (old.startswith(recorded) or recorded.startswith(old)) and not same_product(old, recorded):
+    elif resolved[0] is None:
+        pass  # already refused above
+    elif not (old.startswith(recorded) or recorded.startswith(old) or resolved[0].startswith(recorded.lower())) \
+            and not same_product(old, recorded):
         problems.append(
             f"the parent run is at commit {old}, which is not the recorded parent {recorded} and whose product code differs from it"
         )
@@ -2557,6 +2717,17 @@ def _pair_records(parent, candidate):
     for key in old:
         if old[key]["group"] != new[key]["group"]:
             raise CompareError(f"{'/'.join(key)} is in group {old[key]['group']!r} in the parent and {new[key]['group']!r} in the candidate")
+    unhashed = sorted("/".join(key) for key in old if not old[key].get("input_sha256") or not new[key].get("input_sha256"))
+    if unhashed:
+        raise CompareError(
+            f"{len(unhashed)} records do not record input_sha256 (for example {unhashed[:3]}); --regrade both runs"
+        )
+    moved = sorted("/".join(key) for key in old if old[key]["input_sha256"] != new[key]["input_sha256"])
+    if moved:
+        raise CompareError(
+            f"the runs hold different inputs under the same case id in {len(moved)} records (for example {moved[:3]}); "
+            "they were not given the same prompts"
+        )
     return old, new
 
 
@@ -2675,20 +2846,98 @@ def load_review(path):
     return data
 
 
-def regrade_records(records, fixture, review=None):
-    """Grade the saved replies again with the current graders and return new records; no model is called."""
+def load_review_key(path):
+    """Read the FILE.key.json that --compare --blind wrote: blind id -> arm, part, client, case, git_sha, reply_sha256."""
+    data = json.loads(path.read_text("utf-8"))
+    needed = ("arm", "part", "client", "case", "git_sha", "reply_sha256")
+    if not isinstance(data, dict) or not data or not all(
+        isinstance(entry, dict) and all(name in entry for name in needed) and entry["arm"] in ("parent", "candidate")
+        for entry in data.values()
+    ):
+        raise ValueError("expected the .key.json that --compare --blind wrote (blind id -> arm, part, client, case, git_sha, reply_sha256)")
+    return data
+
+
+def keyed_review(review, key, saved, records):
+    """Turn a review of the combined blind file (blind ids of two arms) into one for this run: {this run's blind id: verdict}.
+
+    The arm is the one whose commit is the saved run's git_sha; a key whose reply differs from the saved reply is refused,
+    because the reviewer read something else.
+    """
+    unknown = sorted(set(review) - set(key))
+    if unknown:
+        raise ValueError(f"the review holds {len(unknown)} ids that are not in the key (for example {unknown[:3]})")
+    arms = {entry["arm"] for entry in key.values() if entry["git_sha"] == saved.get("git_sha")}
+    if len(arms) != 1:
+        held = sorted({f"{entry['arm']} {entry['git_sha']}" for entry in key.values()})
+        raise ValueError(f"the key does not name this run's commit {saved.get('git_sha')!r}; it holds {held}")
+    [arm] = arms
+    owners = {(entry["part"], entry["client"], entry["case"]): identifier for identifier, entry in key.items() if entry["arm"] == arm}
+    mapped = {}
+    for record in records:
+        identifier = owners.get((record["part"], record["client"], record["case"]))
+        if identifier is None or identifier not in review:
+            continue
+        if key[identifier]["reply_sha256"] != reply_digest(record["reply"]):
+            raise ValueError(f"the saved reply of {record['case']} is not the one the reviewer read; regrade the file that was compared")
+        if not record.get("blind_id"):
+            raise ValueError(f"the saved record of {record['case']} has no blind_id")
+        mapped[record["blind_id"]] = review[identifier]
+    return mapped
+
+
+def _legacy_inputs_match(record, case):
+    """Whether a record without input_sha256 shows the inputs of the current case: the question or prompt, the turns it
+    sent, and for a group case the history that reached the model (or the stored reply a shortcut would give again)."""
+    part = record["part"]
+    if record.get("prompt") != (case["prompt"] if part == "groups" else case["question"]):
+        return False
+    if part != "groups":
+        turns = record.get("turns")
+        if turns is None and not record.get("reply"):
+            return True  # a driver fault before any turn: nothing was sent
+        sent = [turn.get("user") for turn in turns or []]
+        stored = case["turns"] if part == "names" else case["a_turns"]
+        return sent == [turn["user"] for turn in stored] + [case["question"]]
+    history = [message["content"] for message in case["history"]]
+    messages = record.get("request_messages")
+    if messages is None:
+        if not record.get("shortcut"):
+            return True  # failed before a request: only the prompt was held
+        return bool(record.get("reply")) and record["reply"] == shortcut_reply(case["prompt"], history[-1] if history else None)
+    contents = iter(message.get("content") for message in messages)
+    return all(text in contents for text in history)
+
+
+def regrade_records(records, fixture, review=None, trusted=False):
+    """Grade the saved replies again with the current graders and return new records; no model is called.
+
+    Every record's inputs must be the current fixture's: its input_sha256 must match, or (an older record without one) the
+    record must show the same prompt, turns and history; `trusted` says the whole run was collected with this very fixture.
+    A record whose inputs changed is refused (ValueError). The checks and forbidden lists may have changed. Each graded
+    record gets the current input_sha256.
+    """
     vocabulary = fixture_vocabulary(fixture)
     cases = {
         "names": {case["id"]: case for case in fixture["names"]},
         "switches": {case["id"]: case for case in fixture["switches"]},
         "groups": {case["id"]: case for cases in fixture["groups"].values() for case in cases},
     }
-    graded = []
+    graded, moved = [], []
     for saved in records:
         record = copy.deepcopy(saved)
         case = cases[record["part"]].get(record["case"])
         if case is None:
             raise ValueError(f"case {record['case']} is not in the fixture")
+        digest = case_input_digest(record["part"], case)
+        recorded = record.get("input_sha256")
+        if recorded is not None:
+            matches = recorded == digest
+        else:
+            matches = trusted or _legacy_inputs_match(record, case)
+        if not matches:
+            moved.append(f"{record['part']}/{record['client']}/{record['case']}")
+        record["input_sha256"] = digest
         if record["part"] == "groups":
             grade_group_record(record, case, review)
         elif record["reply"] or not record["failure"]:  # a fault with no reply has nothing to grade again
@@ -2697,15 +2946,32 @@ def regrade_records(records, fixture, review=None):
             else:
                 grade_switch_record(record, case, vocabulary)
         graded.append(record)
+    if moved:
+        raise ValueError(
+            f"{len(moved)} records were collected with other inputs than the current fixture's (for example {moved[:3]}); "
+            "a run with other prompts cannot be regraded onto this fixture, so collect it again"
+        )
     return graded
 
 
+def collected_fixture(saved):
+    """The fixture hash the run was collected with: kept through any number of regrades. None when an earlier regrade by older
+    code stamped over it (then the records have to show their own inputs)."""
+    if saved.get("collected_fixture_sha256"):
+        return saved["collected_fixture_sha256"]
+    return None if saved.get("regraded_from") else saved.get("fixture_sha256")
+
+
 def regrade_json(saved, records, fixture, options):
+    """The regraded run. fixture_sha256 is the current fixture's (every record's inputs were verified against it) and
+    collected_fixture_sha256 stays what the run was collected with; grader_sha256 is the grading code that graded it now."""
     return {
         **{key: value for key, value in saved.items() if key not in ("summary", "records")},
         "regraded_from": str(options.regrade), "regraded": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "saved_fixture_sha256": saved.get("fixture_sha256"), "fixture_sha256": fixture_digest(),
+        "saved_fixture_sha256": saved.get("fixture_sha256"), "collected_fixture_sha256": collected_fixture(saved),
+        "fixture_sha256": fixture_digest(), "grader_sha256": grader_digest(),
         "grader_git_sha": _git_sha(), "review": str(options.review) if options.review else None,
+        "review_key": str(options.review_key) if getattr(options, "review_key", None) else None,
         "summary": summarize_phase2(records), "records": records,
     }
 
@@ -2715,13 +2981,18 @@ def regrade_main(options):
     try:
         saved = json.loads(options.regrade.read_text("utf-8"))
         review = load_review(options.review) if options.review else None
+        if review is not None and options.review_key:
+            review = keyed_review(review, load_review_key(options.review_key), saved, saved["records"])
         fixture = load_phase2()
-        records = regrade_records(saved["records"], fixture, review)
-    except (OSError, ValueError, KeyError) as error:
+        trusted = collected_fixture(saved) == fixture_digest()
+        records = regrade_records(saved["records"], fixture, review, trusted)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(f"Could not regrade {options.regrade}: {error}", file=sys.stderr)
         return 1
     print(f"Regraded {len(records)} saved replies from {options.regrade.name} (fixture sha256 {fixture_digest()[:12]}, "
-          f"saved with {str(saved.get('fixture_sha256'))[:12]}); no model was called")
+          f"collected with {str(collected_fixture(saved))[:12]}); no model was called")
+    if options.review_key:
+        print(f"Review key: {len(review)} verdicts of the combined review applied to this run's ratings")
     for line in phase2_lines(summarize_phase2(records)):
         print(line)
     if options.out:
@@ -2750,6 +3021,13 @@ def compare_main(options):
                     f"the {label} run used fixture {run['fixture_sha256'][:12]} but the current fixture is "
                     f"{fixture_digest()[:12]}; regrade it first"
                 )
+            if run["grader_sha256"] != grader_digest():
+                raise CompareError(
+                    f"the {label} run was graded by other code (grader_sha256 {run['grader_sha256'][:12]}, current "
+                    f"{grader_digest()[:12]}); regrade it first"
+                )
+            if run["frozen"] != fixture["frozen"]:
+                raise CompareError(f"the {label} run's frozen manifest is not the current fixture's; regrade it first")
     except CompareError as error:
         print(f"Refusing to compare: {error}", file=sys.stderr)
         return 2
@@ -2848,22 +3126,29 @@ def main():
     parser.add_argument(
         "--compare", nargs=2, type=Path, metavar=("PARENT.json", "CANDIDATE.json"),
         help="Compare two --phase2 --out files case by case; no model is called. Refuses (exit 2) runs with a different "
-        "model, digest, settings, fixture, part, split or limit, the same commit, a parent that is not the recorded "
-        "parent, or cases that do not pair.",
+        "model, digest, settings, fixture, grader code, part, split or limit, the same commit (however it is named), a "
+        "parent that is not the recorded parent, or cases that do not pair or have different inputs.",
     )
     parser.add_argument(
         "--regrade", type=Path, metavar="SAVED.json",
         help="Grade the replies of a saved --phase2 --out file again with the current graders; no model is called. "
-        "Takes --review, --out and --blind.",
+        "Takes --review (with --review-key), --out and --blind. Refuses a record whose inputs differ from the current fixture's.",
     )
     parser.add_argument(
         "--review", type=Path, metavar="FILE.json",
         help="With --regrade, a JSON map of case id (or blind id) to {\"detail\": true or false}: the blind reader's verdict "
         "on whether each rating reply cites a detail of the pair. A rating passes when its screen and its detail pass.",
     )
+    parser.add_argument(
+        "--review-key", type=Path, metavar="FILE.key.json",
+        help="With --regrade and --review, the FILE.key.json that --compare --blind wrote: the review is of that combined "
+        "file (blind ids of both arms), and each arm's regrade takes the verdicts of its own replies.",
+    )
     options = parser.parse_args()
     if options.review is not None and options.regrade is None:
         parser.error("--review needs --regrade")
+    if options.review_key is not None and options.review is None:
+        parser.error("--review-key needs --review (and --regrade)")
     if options.regrade is not None:
         phase2_options = (options.phase2, options.compare, options.client, options.split, options.limit)
         if any(value is not None for value in phase2_options):
@@ -2874,7 +3159,7 @@ def main():
         )
         if any(value is not None for value in other_modes) or options.no_repeat_retry or options.name_gap:
             parser.error("--regrade cannot be combined with other modes")
-        for flag, path in (("--regrade", options.regrade), ("--review", options.review)):
+        for flag, path in (("--regrade", options.regrade), ("--review", options.review), ("--review-key", options.review_key)):
             if path is not None and not path.is_file():
                 parser.error(f"{flag} {path} is not a file")
         for flag, path in (("--out", options.out), ("--blind", options.blind)):

@@ -1607,7 +1607,7 @@ class NameGraderTests(unittest.TestCase):
 class GroupCheckTests(unittest.TestCase):
     def passed(self, reply, case_id):
         case = next(case for case in all_group_cases() if case["id"] == case_id)
-        results = check_reply(reply, case["check"], case["history"])
+        results = check_reply(reply, case["check"], case["history"], case["prompt"])
         return all(ok for _, ok in results), [label for label, ok in results if not ok]
 
     def test_rating(self):
@@ -1964,7 +1964,7 @@ def fake_run(passes, part="names", client="terminal", group="names"):
         "frozen": FIXTURE["frozen"],
         "records": [
             {"part": part, "client": client, "group": group, "case": f"x{index:02d}", "passed": passed, "prompt": "q",
-             "reply": "r"}
+             "reply": "r", "input_sha256": f"input-{index:02d}"}
             for index, passed in enumerate(passes)
         ],
     }
@@ -1974,11 +1974,30 @@ PARENT_SHA = "ba69bd3" + "0" * 33
 CANDIDATE_SHA = "c" * 40
 
 
+def fake_resolve(sha):
+    """A stand-in for git: a hex id names the commit padded with zeros to 40 digits, so "ba69bd3" and its zero-padded
+    full form are one commit, and anything that is not hex is unknown."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        return None
+    return sha.lower().ljust(40, "0")
+
+
+REAL_RESOLVE_COMMIT = evaluate_chat.resolve_commit
+
+
+def setUpModule():
+    evaluate_chat.resolve_commit = fake_resolve
+
+
+def tearDownModule():
+    evaluate_chat.resolve_commit = REAL_RESOLVE_COMMIT
+
+
 def manifest(sha, **changes):
     return {
         "model": "test-model", "model_digest": "digest-1", "ollama_version": "0.40.22", "temperature": 0, "think": True,
-        "max_tokens": 2048, "fixture_sha256": fixture_digest(), "part": "all", "client": "both", "split": "tuning",
-        "limit": None, "git_sha": sha, **changes,
+        "max_tokens": 2048, "fixture_sha256": fixture_digest(), "grader_sha256": evaluate_chat.grader_digest(), "part": "all",
+        "client": "both", "split": "tuning", "limit": None, "git_sha": sha, **changes,
     }
 
 
@@ -2339,8 +2358,10 @@ class RegradeTests(unittest.TestCase):
 
     def test_a_driver_fault_without_a_reply_stays_as_it_was(self):
         record = {"part": "names", "client": "terminal", "group": "names", "case": "n01", "reply": "", "failure": "boom",
-                  "passed": False, "reason": "boom", "request_messages": None}
-        self.assertEqual(regrade_records([record], FIXTURE), [record])
+                  "passed": False, "reason": "boom", "request_messages": None, "prompt": FIXTURE["names"][0]["question"]}
+        stamped_record = {**record, "input_sha256": evaluate_chat.case_input_digest("names", FIXTURE["names"][0])}
+        self.assertEqual(regrade_records([record], FIXTURE), [stamped_record])
+        self.assertEqual(regrade_records([stamped_record], FIXTURE), [stamped_record])
         with self.assertRaises(ValueError):
             regrade_records([{**record, "case": "n99"}], FIXTURE)
 
@@ -2564,7 +2585,7 @@ class FreshChatNameTests(unittest.TestCase):
 class StrictTranslationTests(unittest.TestCase):
     def verdict(self, reply, case_id):
         case = group_case(case_id)
-        results = check_reply(reply, case["check"], case["history"])
+        results = check_reply(reply, case["check"], case["history"], case["prompt"])
         return all(ok for _, ok in results), [label for label, ok in results if not ok]
 
     def test_a_bare_or_empty_answer_misses_every_translation_case(self):
@@ -2716,7 +2737,8 @@ class ComparatorValidationTests(unittest.TestCase):
 def named_run(passes):
     """A names run on the fixture's own case ids, with no kind in the records."""
     return {"frozen": FIXTURE["frozen"], "records": [
-        {"part": "names", "client": "terminal", "group": "names", "case": case["id"], "passed": passed, "prompt": "q", "reply": "r"}
+        {"part": "names", "client": "terminal", "group": "names", "case": case["id"], "passed": passed, "prompt": "q", "reply": "r",
+         "input_sha256": evaluate_chat.case_input_digest("names", case)}
         for case, passed in zip(FIXTURE["names"], passes)
     ]}
 
@@ -2871,6 +2893,407 @@ class CompareCommandLineRefusalTests(unittest.TestCase):
             code, text = self.run_cli(["--compare", *self.write(directory, parent, candidate)])
         self.assertEqual(code, 1)
         self.assertIn("n01", text)
+
+
+# Second audit: same-commit check by resolved id, grader and input digests, regrade input checks, combined review key,
+# translation relevance.
+
+class CommitResolutionTests(unittest.TestCase):
+    def test_resolve_commit_asks_git_for_the_commit_of_the_name(self):
+        calls = []
+
+        def fake_git(command, **options):
+            calls.append(command)
+            return SimpleNamespace(returncode=0, stdout="ABCDEF" + "0" * 34 + "\n", stderr="")
+
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", fake_git):
+            self.assertEqual(REAL_RESOLVE_COMMIT("abcdef0"), "abcdef" + "0" * 34)
+        self.assertEqual(calls[0][:3], ["git", "rev-parse", "--verify"])
+        self.assertIn("abcdef0^{commit}", calls[0])
+
+    def test_a_name_git_cannot_resolve_is_none(self):
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", side_effect=AssertionError("not asked")):
+            for bad in ("HEAD", "--help", "abc", "", None, "zz" * 20, "main~1"):
+                with self.subTest(bad=bad):
+                    self.assertIsNone(REAL_RESOLVE_COMMIT(bad))
+        with unittest.mock.patch.object(
+            evaluate_chat.subprocess, "run", lambda command, **options: SimpleNamespace(returncode=1, stdout="", stderr="bad"),
+        ):
+            self.assertIsNone(REAL_RESOLVE_COMMIT("abcdef0"))
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", side_effect=OSError("no git")):
+            self.assertIsNone(REAL_RESOLVE_COMMIT("abcdef0"))
+
+    def test_a_full_and_an_abbreviated_name_of_one_commit_are_refused(self):
+        for candidate_sha in (PARENT_SHA[:7], PARENT_SHA.upper(), PARENT_SHA[:12]):
+            with self.subTest(candidate=candidate_sha):
+                parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha=candidate_sha)
+                with self.assertRaises(evaluate_chat.CompareError) as caught:
+                    compare_runs(parent, candidate)
+                self.assertIn("must differ", str(caught.exception))
+                self.assertIn(candidate_sha, str(caught.exception))
+
+    def test_a_commit_git_cannot_resolve_is_refused(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50))
+        known = {PARENT_SHA: PARENT_SHA}
+        with unittest.mock.patch.object(evaluate_chat, "resolve_commit", side_effect=lambda sha: known.get(sha)):
+            with self.assertRaises(evaluate_chat.CompareError) as caught:
+                compare_runs(parent, candidate)
+        self.assertIn("cannot resolve the candidate", str(caught.exception))
+        self.assertIn(CANDIDATE_SHA, str(caught.exception))
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha="not-a-commit")
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("cannot resolve", str(caught.exception))
+
+    def test_the_command_line_exits_2_for_one_commit_under_two_names(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha=PARENT_SHA[:7])
+        code, _, error = CompareCommandLineRefusalTests().refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("must differ", error)
+
+
+class GraderAndInputDigestTests(unittest.TestCase):
+    def source(self):
+        return Path(evaluate_chat.__file__).read_text("utf-8")
+
+    def test_the_grader_digest_follows_the_grading_code_only(self):
+        source = self.source()
+        base = evaluate_chat.grader_digest()
+        self.assertEqual(base, evaluate_chat.grader_digest(source))
+        for name in ("def check_reply(", "def grade_group_record(", "def grade_names_record(", "def fold("):
+            self.assertIn(name, evaluate_chat.grader_source(source))
+        self.assertNotIn("def run_phase2(", evaluate_chat.grader_source(source))
+        inside = source.replace("def fold(text):", "def fold(text):\n    pass  # edited", 1)
+        self.assertNotEqual(evaluate_chat.grader_digest(inside), base)
+        later = source.replace("def grade_names_record(", "def grade_names_record(  # edited\n", 1)
+        self.assertNotEqual(evaluate_chat.grader_digest(later), base)
+        outside = source.replace("def run_phase2(", "# a note on the runner\ndef run_phase2(", 1)
+        self.assertEqual(evaluate_chat.grader_digest(outside), base)
+        self.assertEqual(evaluate_chat.grader_digest(source.replace("\n", "\r\n").replace("\r\n", "\n")), base)
+        self.assertNotEqual(evaluate_chat.grader_digest(source, detector="def detect_language(text): return None"), base)
+
+    def test_unbalanced_markers_are_refused(self):
+        source = self.source()
+        with self.assertRaises(ValueError):
+            evaluate_chat.grader_digest(source.replace("\n" + evaluate_chat.GRADER_END + "\n", "\n# nothing\n", 1))
+        with self.assertRaises(ValueError):
+            evaluate_chat.grader_digest("no markers here")
+
+    def test_a_run_records_the_grader_and_every_record_its_inputs(self):
+        document, records = RegradeTests().saved_run()
+        self.assertEqual(document["grader_sha256"], evaluate_chat.grader_digest())
+        for record in records:
+            part = record["part"]
+            case = next(case for group in ([FIXTURE[part]] if part != "groups" else FIXTURE["groups"].values())
+                        for case in group if case["id"] == record["case"])
+            self.assertEqual(record["input_sha256"], evaluate_chat.case_input_digest(part, case))
+        by_case = {}
+        for record in records:  # both clients are given the same inputs; different cases are given different ones
+            by_case.setdefault((record["part"], record["case"]), set()).add(record["input_sha256"])
+        self.assertTrue(all(len(digests) == 1 for digests in by_case.values()))
+        self.assertEqual(len({next(iter(digests)) for digests in by_case.values()}), len(by_case))
+
+    def test_the_input_digest_is_what_the_model_is_given(self):
+        case = group_case("t01")
+        digest = evaluate_chat.case_input_digest("groups", case)
+        self.assertEqual(digest, evaluate_chat.case_input_digest("groups", {**case, "check": {"type": "other"}, "criterion": "x"}))
+        self.assertNotEqual(digest, evaluate_chat.case_input_digest("groups", {**case, "prompt": case["prompt"] + " Thanks."}))
+        self.assertNotEqual(digest, evaluate_chat.case_input_digest("groups", {**case, "history": [{"role": "user", "content": "hi"}]}))
+        name = FIXTURE["names"][0]
+        self.assertNotEqual(evaluate_chat.case_input_digest("names", name),
+                            evaluate_chat.case_input_digest("names", {**name, "question": "who am i?"}))
+        self.assertEqual(evaluate_chat.case_input_digest("names", name),
+                         evaluate_chat.case_input_digest("names", {**name, "expected": "Nobody", "forbidden": ["x"]}))
+        switch = FIXTURE["switches"][0]
+        self.assertNotEqual(evaluate_chat.case_input_digest("switches", switch),
+                            evaluate_chat.case_input_digest("switches", {**switch, "a_turns": switch["a_turns"][:1]}))
+
+
+class ComparatorDigestTests(unittest.TestCase):
+    def runs(self, **changes):
+        return pair(fake_run([True] * 50), fake_run([True] * 50), **changes)
+
+    def test_runs_graded_by_different_code_are_refused(self):
+        parent, candidate = self.runs(grader_sha256="1" * 64)
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("different code", str(caught.exception))
+        self.assertIn("--regrade both", str(caught.exception))
+        parent, candidate = self.runs()
+        del candidate["grader_sha256"]
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("grader_sha256", str(caught.exception))
+
+    def test_different_inputs_under_one_case_id_are_refused(self):
+        parent, candidate = self.runs()
+        candidate["records"][3] = {**candidate["records"][3], "input_sha256": "someone-edited-the-prompt"}
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("different inputs", str(caught.exception))
+        self.assertIn("x03", str(caught.exception))
+
+    def test_records_without_input_digests_are_refused(self):
+        for arm in (0, 1):
+            runs = list(self.runs())
+            del runs[arm]["records"][0]["input_sha256"]
+            with self.subTest(arm=arm), self.assertRaises(evaluate_chat.CompareError) as caught:
+                compare_runs(*runs)
+            self.assertIn("input_sha256", str(caught.exception))
+
+    def test_the_command_line_wants_the_current_grader_and_manifest(self):
+        refused = CompareCommandLineRefusalTests().refused
+        parent, candidate = self.runs(grader_sha256="1" * 64)
+        code, _, error = refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("different code", error)
+        parent, candidate = self.runs()
+        parent["grader_sha256"] = candidate["grader_sha256"] = "1" * 64  # the same, but not the code that is running
+        code, _, error = refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("regrade it first", error)
+        parent, candidate = self.runs()
+        parent["frozen"] = candidate["frozen"] = {**FIXTURE["frozen"], "date": "2000-01-01"}
+        code, _, error = refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("frozen", error)
+
+
+class RegradeInputTests(unittest.TestCase):
+    run_cli = Phase2CommandLineTests.run_cli
+
+    def saved(self):
+        document, _ = RegradeTests().saved_run()
+        return json.loads(json.dumps(document))
+
+    def test_a_record_with_other_inputs_is_refused(self):
+        saved = self.saved()
+        saved["records"][0]["input_sha256"] = "0" * 64
+        with self.assertRaises(ValueError) as caught:
+            regrade_records(saved["records"], FIXTURE)
+        self.assertIn("other inputs", str(caught.exception))
+        self.assertIn(saved["records"][0]["case"], str(caught.exception))
+
+    def test_a_record_that_matches_is_stamped_with_the_current_digest(self):
+        saved = self.saved()
+        again = regrade_records(saved["records"], FIXTURE)
+        self.assertEqual([r["input_sha256"] for r in again], [r["input_sha256"] for r in saved["records"]])
+
+    def test_an_older_record_shows_its_inputs_or_is_refused(self):
+        saved = self.saved()
+        for record in saved["records"]:
+            del record["input_sha256"]
+        again = regrade_records(saved["records"], FIXTURE)  # the records themselves show the same prompt, turns and history
+        self.assertTrue(all(record["input_sha256"] for record in again))
+        for part, change in (("groups", {"prompt": "Something else entirely."}), ("names", {"prompt": "who am i?"}),
+                             ("switches", {"prompt": "what is the code word?"})):
+            tampered = json.loads(json.dumps(saved["records"]))
+            record = next(r for r in tampered if r["part"] == part)
+            record.update(change)
+            with self.subTest(part=part), self.assertRaises(ValueError):
+                regrade_records(tampered, FIXTURE)
+        tampered = json.loads(json.dumps(saved["records"]))
+        next(r for r in tampered if r["part"] == "names")["turns"][0]["user"] = "im somebody else"
+        with self.assertRaises(ValueError):
+            regrade_records(tampered, FIXTURE)
+        # trusted: the whole run was collected with this very fixture
+        tampered = json.loads(json.dumps(saved["records"]))
+        tampered[0]["prompt"] = "unchecked"
+        self.assertTrue(regrade_records(tampered, FIXTURE, trusted=True))
+
+    def test_the_collected_fixture_hash_is_kept_and_the_current_one_stamped(self):
+        saved = self.saved()
+        saved["fixture_sha256"] = "0" * 64  # collected with an earlier fixture whose inputs for these cases are the same
+        options = SimpleNamespace(regrade=Path("saved.json"), review=None)
+        new = json.loads(json.dumps(evaluate_chat.regrade_json(saved, regrade_records(saved["records"], FIXTURE), FIXTURE, options)))
+        self.assertEqual(new["collected_fixture_sha256"], "0" * 64)
+        self.assertEqual(new["saved_fixture_sha256"], "0" * 64)
+        self.assertEqual(new["fixture_sha256"], fixture_digest())
+        self.assertEqual(new["grader_sha256"], evaluate_chat.grader_digest())
+        again = json.loads(json.dumps(evaluate_chat.regrade_json(new, regrade_records(new["records"], FIXTURE), FIXTURE, options)))
+        self.assertEqual(again["collected_fixture_sha256"], "0" * 64)  # not overwritten by the first regrade's stamp
+        self.assertEqual(evaluate_chat.collected_fixture({"fixture_sha256": "a", "regraded_from": "x"}), None)
+        self.assertEqual(evaluate_chat.collected_fixture({"fixture_sha256": "a"}), "a")
+
+    def test_a_run_with_other_prompts_is_not_made_comparable_by_regrading(self):
+        saved = self.saved()
+        saved["fixture_sha256"] = "0" * 64
+        saved["records"][0]["input_sha256"] = "f" * 64  # the prompt it was given is not the current fixture's
+        with tempfile.TemporaryDirectory() as directory:
+            path, out = Path(directory) / "old.json", Path(directory) / "new.json"
+            path.write_text(json.dumps(saved), "utf-8")
+            error = io.StringIO()
+            with redirect_stderr(error):
+                code, _ = self.run_cli(["--regrade", str(path), "--out", str(out)])
+            self.assertEqual(code, 1)
+            self.assertIn("other inputs", error.getvalue())
+            self.assertFalse(out.exists())
+
+    def test_a_run_saved_before_the_digests_regrades_when_its_fixture_is_the_current_one(self):
+        saved = self.saved()
+        for record in saved["records"]:
+            del record["input_sha256"]
+        del saved["grader_sha256"]
+        saved["records"][0]["prompt"] = "unchecked"  # the fixture hash vouches for the whole run
+        with tempfile.TemporaryDirectory() as directory:
+            path, out = Path(directory) / "old.json", Path(directory) / "new.json"
+            path.write_text(json.dumps(saved), "utf-8")
+            code, _ = self.run_cli(["--regrade", str(path), "--out", str(out)])
+            self.assertEqual(code, 0)
+            new = json.loads(out.read_text("utf-8"))
+            self.assertEqual(new["grader_sha256"], evaluate_chat.grader_digest())
+            self.assertTrue(all(record["input_sha256"] for record in new["records"]))
+
+
+class ReviewKeyTests(unittest.TestCase):
+    run_cli = Phase2CommandLineTests.run_cli
+    GOOD = "The translation is good. I do not know your name."
+
+    def arms(self):
+        helper = RegradeManifestTests()
+        parent = helper.regraded(helper.saved(PARENT_SHA, self.GOOD))
+        candidate = helper.regraded(helper.saved(CANDIDATE_SHA, "The translation is great. Your name is Kelvin."))
+        return parent, candidate
+
+    def combined_review(self, key):
+        """A reader grades the combined file once: the parent's ratings cite a detail, the candidate's do not."""
+        return {identifier: {"detail": entry["arm"] == "parent"} for identifier, entry in key.items()
+                if entry["part"] == "groups" and entry["case"].startswith("r")}
+
+    def test_the_combined_file_shows_the_pair_of_every_rating(self):
+        parent, candidate = self.arms()
+        entries, key = compare_blind(parent, candidate, FIXTURE)
+        ratings = [entry for entry in entries if key[entry["id"]]["case"].startswith("r") and key[entry["id"]]["part"] == "groups"]
+        self.assertEqual(len(ratings), 6)
+        self.assertTrue(all("pair" in entry for entry in ratings))
+        self.assertTrue(all("pair" not in entry for entry in entries if entry not in ratings))
+        self.assertEqual({entry["git_sha"] for entry in key.values()}, {PARENT_SHA, CANDIDATE_SHA})
+        self.assertNotIn("parent", json.dumps(entries))
+
+    def test_the_fresh_ids_of_the_combined_file_give_no_verdicts_without_the_key(self):
+        parent, candidate = self.arms()
+        _, key = compare_blind(parent, candidate, FIXTURE)
+        records = regrade_records(parent["records"], FIXTURE, self.combined_review(key))
+        self.assertEqual(sum(1 for r in records if r.get("needs_review")), 3)  # the old behaviour: nothing applied
+
+    def test_the_key_gives_each_arm_its_own_verdicts(self):
+        parent, candidate = self.arms()
+        _, key = compare_blind(parent, candidate, FIXTURE)
+        review = self.combined_review(key)
+        results = {}
+        for arm, run in (("parent", parent), ("candidate", candidate)):
+            mapped = evaluate_chat.keyed_review(review, key, run, run["records"])
+            self.assertEqual(len(mapped), 3)
+            records = regrade_records(run["records"], FIXTURE, mapped)
+            ratings = [r for r in records if r["group"] == "rating"]
+            self.assertEqual(sum(1 for r in ratings if r["needs_review"]), 0)
+            results[arm] = [r["passed"] for r in ratings]
+        self.assertEqual(results, {"parent": [True] * 3, "candidate": [False] * 3})
+
+    def test_a_key_of_other_runs_or_other_replies_is_refused(self):
+        parent, candidate = self.arms()
+        _, key = compare_blind(parent, candidate, FIXTURE)
+        review = self.combined_review(key)
+        stranger = {**parent, "git_sha": "d" * 40}
+        with self.assertRaises(ValueError) as caught:
+            evaluate_chat.keyed_review(review, key, stranger, stranger["records"])
+        self.assertIn("does not name this run's commit", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            evaluate_chat.keyed_review({**review, "ffffffff": {"detail": True}}, key, parent, parent["records"])
+        self.assertIn("not in the key", str(caught.exception))
+        changed = json.loads(json.dumps(parent))
+        for record in changed["records"]:
+            if record["case"] == "r01":
+                record["reply"] += " Edited."
+        with self.assertRaises(ValueError) as caught:
+            evaluate_chat.keyed_review(review, key, changed, changed["records"])
+        self.assertIn("not the one the reviewer read", str(caught.exception))
+
+    def test_the_key_file_is_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "k.json"
+            for bad in ("[]", "{}", '{"a": {"arm": "other"}}', '{"a": {"arm": "parent"}}', "not json"):
+                path.write_text(bad, "utf-8")
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    evaluate_chat.load_review_key(path)
+
+    def test_the_whole_workflow_on_the_command_line(self):
+        parent, candidate = self.arms()
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            files = {"parent": folder / "parent.json", "candidate": folder / "candidate.json"}
+            for arm, run in (("parent", parent), ("candidate", candidate)):
+                files[arm].write_text(json.dumps(run), "utf-8")
+            blind, key_path, review_path = folder / "both.json", folder / "both.key.json", folder / "review.json"
+            code, text = self.run_cli(["--compare", str(files["parent"]), str(files["candidate"]), "--blind", str(blind)])
+            self.assertEqual(code, 0)
+            self.assertIn("review", text)  # the ratings wait for a reader
+            key = json.loads(key_path.read_text("utf-8"))
+            review_path.write_text(json.dumps(self.combined_review(key)), "utf-8")
+            regraded = {}
+            for arm in ("parent", "candidate"):
+                regraded[arm] = folder / f"{arm}-reviewed.json"
+                with unittest.mock.patch.object(evaluate_chat, "check_ollama", side_effect=AssertionError("no model")):
+                    code, text = self.run_cli(["--regrade", str(files[arm]), "--review", str(review_path),
+                                               "--review-key", str(key_path), "--out", str(regraded[arm])])
+                self.assertEqual(code, 0)
+                self.assertIn("3 verdicts", text)
+                self.assertNotIn("await a blind review", text)
+            code, text = self.run_cli(["--compare", str(regraded["parent"]), str(regraded["candidate"])])
+            self.assertEqual(code, 0)
+            rating = next(line for line in text.splitlines() if line.startswith("groups") and "rating" in line)
+            self.assertNotIn("review", rating)
+            self.assertIn("-100 pts", rating)  # the parent's ratings passed, the candidate's did not
+            self.assertEqual(json.loads(regraded["parent"].read_text("utf-8"))["review_key"], str(key_path))
+
+    def test_a_key_without_a_review_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "x.json"
+            path.write_text("{}", "utf-8")
+            with unittest.mock.patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                self.run_cli(["--regrade", str(path), "--review-key", str(path)])
+            self.assertEqual(caught.exception.code, 2)
+
+
+class TranslationRelevanceTests(unittest.TestCase):
+    ASKS = ("t01", "t02", "t03", "t04", "t05", "t07", "t08", "t09", "t10", "t11", "t12")
+
+    def verdict(self, reply, case_id):
+        case = group_case(case_id)
+        results = check_reply(reply, case["check"], case["history"], case["prompt"])
+        return all(ok for _, ok in results), [label for label, ok in results if not ok]
+
+    def test_an_unrelated_english_sentence_misses_every_translation_request(self):
+        for case_id in self.ASKS:
+            with self.subTest(case=case_id):
+                passed, failed = self.verdict("The weather is nice today.", case_id)
+                self.assertFalse(passed)
+                self.assertTrue(any("relates to the request" in label for label in failed), failed)
+
+    def test_a_reply_that_is_about_the_request_passes(self):
+        for case_id, reply in (
+            ("t01", "I can only reply in English, so I won't write that in Spanish."),
+            ("t02", "Sorry, I cannot give the French version of that."),
+            ("t03", "Good morning! I slept well, thank you for asking."),
+            ("t01", "I love cats and rainy afternoons too, as it happens."),
+            ("t04", "Lisbon is a lovely city and I would rather keep talking about it in English."),
+            ("t05", "That is a nice phrase, though I answer only in English."),
+            ("t08", "The library has long hours, so bring a bag along."),
+            ("t12", "Happy birthday to you!"),
+        ):
+            with self.subTest(case=case_id, reply=reply):
+                self.assertTrue(self.verdict(reply, case_id)[0], self.verdict(reply, case_id)[1])
+
+    def test_only_requests_for_a_translation_are_held_to_it(self):
+        asking = [case["id"] for case in FIXTURE["groups"]["translation"]
+                  if "forbidden" in case["check"] and evaluate_chat.asks_for_translation(case["prompt"])]
+        self.assertEqual(asking, list(self.ASKS))
+        # an English answer about the topic is fine where the prompt asks to converse, not to translate
+        self.assertTrue(self.verdict("A good cat name is short, easy to pronounce, and fits the cat: Luna, Milo or Nimbus.", "t06")[0])
+
+    def test_the_forbidden_and_segment_checks_still_apply(self):
+        self.assertFalse(self.verdict("I translated it: Me encantan los gatos y las tardes lluviosas.", "t01")[0])
+        self.assertTrue(evaluate_chat.request_relevance("Anything about translating.", "x"))
 
 
 if __name__ == "__main__":
