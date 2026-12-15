@@ -182,7 +182,9 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         remaining -= message_cost(ENGLISH_REMINDER)
     # A request to translate, or to rate a text, gets one more system note just after the message. Continuing a
     # cut-off reply keeps the note the original prompt earned, and the note takes its room in both cases.
-    task = TRANSLATION_NOTE if translation_request(prompt) else RATING_NOTE if review_request(prompt) else None
+    # A request to rate comes first: "Here is my translation into French, could you rate my wording?" names a language
+    # but asks for a rating, and the translation note would have the reply refuse it.
+    task = RATING_NOTE if review_request(prompt) else TRANSLATION_NOTE if translation_request(prompt) else None
     if task is not None:
         remaining -= message_cost(task)
     if remaining < 0:

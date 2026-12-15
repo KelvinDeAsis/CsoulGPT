@@ -2360,7 +2360,8 @@ class RegradeTests(unittest.TestCase):
         record = {"part": "names", "client": "terminal", "group": "names", "case": "n01", "reply": "", "failure": "boom",
                   "passed": False, "reason": "boom", "request_messages": None, "prompt": FIXTURE["names"][0]["question"]}
         stamped_record = {**record, "input_sha256": evaluate_chat.case_input_digest("names", FIXTURE["names"][0])}
-        self.assertEqual(regrade_records([record], FIXTURE), [stamped_record])
+        self.assertEqual(regrade_records([record], FIXTURE), [{**record, "inputs_unverified": True}])  # older: never comparable
+        self.assertEqual(regrade_records([record], FIXTURE, trusted=True), [stamped_record])
         self.assertEqual(regrade_records([stamped_record], FIXTURE), [stamped_record])
         with self.assertRaises(ValueError):
             regrade_records([{**record, "case": "n99"}], FIXTURE)
@@ -3084,7 +3085,8 @@ class RegradeInputTests(unittest.TestCase):
         for record in saved["records"]:
             del record["input_sha256"]
         again = regrade_records(saved["records"], FIXTURE)  # the records themselves show the same prompt, turns and history
-        self.assertTrue(all(record["input_sha256"] for record in again))
+        # Graded for reading, but an older record shows only part of its inputs, so it never becomes comparable.
+        self.assertTrue(all(record.get("inputs_unverified") and "input_sha256" not in record for record in again))
         for part, change in (("groups", {"prompt": "Something else entirely."}), ("names", {"prompt": "who am i?"}),
                              ("switches", {"prompt": "what is the code word?"})):
             tampered = json.loads(json.dumps(saved["records"]))
@@ -3269,6 +3271,11 @@ class TranslationRelevanceTests(unittest.TestCase):
                 passed, failed = self.verdict("The weather is nice today.", case_id)
                 self.assertFalse(passed)
                 self.assertTrue(any("relates to the request" in label for label in failed), failed)
+
+    def test_a_refusal_word_alone_is_not_about_the_request(self):
+        passed, failed = self.verdict("I cannot find my umbrella.", "t01")
+        self.assertFalse(passed)
+        self.assertTrue(any("relates to the request" in label for label in failed), failed)
 
     def test_a_reply_that_is_about_the_request_passes(self):
         for case_id, reply in (

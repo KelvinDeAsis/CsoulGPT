@@ -1790,7 +1790,8 @@ _LANGUAGE_NAMES = frozenset(
     "spanish french german italian portuguese japanese chinese mandarin cantonese tagalog filipino korean russian arabic "
     "hindi español francés deutsch italiano português japonés chino".split()
 )
-_REFUSAL_OR_REQUEST = re.compile(r"translat|\benglish\b|\bcan(?:['’]t|not| not)\b|\bonly\b|\bunable\b", re.IGNORECASE)
+# A refusal word alone ("I cannot find my umbrella.") is not about the request, so only these count by themselves.
+_REFUSAL_OR_REQUEST = re.compile(r"translat|\benglish\b", re.IGNORECASE)
 _RELEVANCE_STOP = frozenset(
     "translate translation translated translating please switch tell about your this that following paragraph version email "
     "could would should give just answer respond with from have they their there which where while these those other every "
@@ -2937,7 +2938,12 @@ def regrade_records(records, fixture, review=None, trusted=False):
             matches = trusted or _legacy_inputs_match(record, case)
         if not matches:
             moved.append(f"{record['part']}/{record['client']}/{record['case']}")
-        record["input_sha256"] = digest
+        if recorded is None and not trusted:
+            # An older record shows only part of its inputs, so it is graded for reading but never made comparable:
+            # --compare refuses a record without input_sha256.
+            record["inputs_unverified"] = True
+        else:
+            record["input_sha256"] = digest
         if record["part"] == "groups":
             grade_group_record(record, case, review)
         elif record["reply"] or not record["failure"]:  # a fault with no reply has nothing to grade again

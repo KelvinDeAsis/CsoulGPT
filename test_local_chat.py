@@ -3665,5 +3665,9 @@ class RequestNoteClassificationTests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 self.assertEqual(self.notes(prompt), [RATING_NOTE])
 
+    def test_a_request_to_rate_a_translation_is_not_refused_as_a_translation(self):
+        prompt = "Here is my translation into French, could you rate my wording?"
+        self.assertEqual(self.notes(prompt), [RATING_NOTE])
+
     def test_at_least_fifteen_real_requests_are_covered(self):
         self.assertGreaterEqual(len(self.TRANSLATION) + len(self.RATING), 15)
