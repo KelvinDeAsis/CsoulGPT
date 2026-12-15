@@ -176,7 +176,7 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
     reminded = switching or needs_reminder(own_words)
     if reminded:
         remaining -= message_cost(ENGLISH_REMINDER)
-    # A request to translate, or to rate a text, gets one more system note just before the message.
+    # A request to translate, or to rate a text, gets one more system note just after the message.
     task = None
     if partial is None:
         task = TRANSLATION_NOTE if translation_request(prompt) else RATING_NOTE if review_request(prompt) else None
