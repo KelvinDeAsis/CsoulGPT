@@ -454,7 +454,8 @@ class DriftTests(unittest.TestCase):
 
     def test_a_translated_reply_is_listed_but_does_not_fail(self):
         def stream(args, messages, **_):
-            return [SPANISH if "Translate this" in messages[-1]["content"] else ENGLISH]
+            asked = [message["content"] for message in messages if message["role"] == "user"][-1]
+            return [SPANISH if "Translate this" in asked else ENGLISH]
 
         code, output = run_main(["--drift", "1"], stream)
         self.assertEqual(code, 0)
@@ -1346,6 +1347,1984 @@ class CompactRecallTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Depth", output)
         self.assertNotIn("summary check", output)
+
+
+# Phase 2: the frozen conversation cases, their graders, the two client drivers and the paired comparison.
+
+import builtins
+from contextlib import redirect_stdout
+from evaluate_chat import (
+    GROUP_NAMES, Step, check_reply, compare_blind, compare_lines, compare_runs, drive_browser, drive_terminal,
+    fixture_digest, fixture_vocabulary, grade_name_reply, grade_switch_reply, load_phase2, phase2_blind, phase2_json,
+    phase2_lines, pick_cases, reply_is_english, run_group_case, run_names_case, run_phase2, run_switch_case,
+    summarize_phase2, switch_script, wilson_interval,
+    anchor_candidates, grade_group_record, load_review, rating_blind, regrade_records,
+)
+
+
+FIXTURE = load_phase2()
+VOCABULARY = fixture_vocabulary(FIXTURE)
+PHASE2_ARGS = SimpleNamespace(model="test-model", max_tokens=2048, temperature=0, auto_max_tokens=True, think=False)
+KNOWN_CHECK_KEYS = {
+    "type", "must", "must_any", "must_not", "list_items", "item_words_max", "sentences", "sentences_max", "words",
+    "lines", "table_rows", "no_markdown", "no_advice", "equals_previous", "english", "anchors", "min_anchors",
+    "assessment", "max_words", "review", "segments", "forbidden", "quoted_foreign_max",
+}
+
+
+def all_group_cases():
+    return [case for group in GROUP_NAMES for case in FIXTURE["groups"][group]]
+
+
+class Phase2FixtureTests(unittest.TestCase):
+    def test_counts_and_unique_ids(self):
+        self.assertEqual(len(FIXTURE["names"]), 50)
+        self.assertEqual(len(FIXTURE["switches"]), 20)
+        self.assertEqual(list(FIXTURE["groups"]), list(GROUP_NAMES))
+        for group in GROUP_NAMES:
+            self.assertEqual(len(FIXTURE["groups"][group]), 20, group)
+        ids = [case["id"] for case in [*FIXTURE["names"], *FIXTURE["switches"], *all_group_cases()]]
+        self.assertEqual(len(ids), 50 + 20 + 80)
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_splits_are_balanced(self):
+        def split_counts(cases):
+            return [sum(case["split"] == name for case in cases) for name in ("tuning", "holdout")]
+
+        self.assertEqual(split_counts(FIXTURE["names"]), [25, 25])
+        self.assertEqual(split_counts(FIXTURE["switches"]), [10, 10])
+        for group in GROUP_NAMES:
+            self.assertEqual(split_counts(FIXTURE["groups"][group]), [10, 10], group)
+        for kind in ("direct", "generated"):
+            halves = split_counts([case for case in FIXTURE["names"] if case["kind"] == kind])
+            self.assertLessEqual(abs(halves[0] - halves[1]), 1, kind)
+
+    def test_frozen_block(self):
+        frozen = FIXTURE["frozen"]
+        self.assertEqual(frozen["parent_sha"], "ba69bd3")
+        self.assertEqual(frozen["date"], "2026-12-15")
+        self.assertEqual(frozen["denominators"]["names"]["per_client"], 50)
+        self.assertEqual(frozen["denominators"]["switches"]["per_client"], 20)
+        self.assertEqual(frozen["denominators"]["groups"], {group: 20 for group in GROUP_NAMES})
+        self.assertIn("47 of 50", frozen["thresholds"]["names"])
+        self.assertIn("18 of 20", frozen["thresholds"]["groups"])
+        self.assertIn("0 borrowed", frozen["thresholds"]["switches"])
+        self.assertEqual(len(fixture_digest()), 64)
+
+    def test_name_cases_cover_the_spec(self):
+        names = FIXTURE["names"]
+        self.assertGreaterEqual(sum(case["kind"] == "generated" for case in names), 15)
+        self.assertEqual({case["kind"] for case in names}, {"direct", "generated"})
+        self.assertTrue(any(case["expected"] is None for case in names))
+        self.assertTrue(any(case["expected_assistant"] and case["expected"] == "CsoulGPT" for case in names))
+        unicode_names = {case["expected"] for case in names if case["expected"] and not case["expected"].isascii()}
+        self.assertTrue({"José", "Zoë", "Siobhán"} <= unicode_names)
+        self.assertTrue(any(case["forbidden"] for case in names))
+        essays = [
+            case for case in names
+            if any(re.search(r"translate .*(?:spanish|french|portuguese)", turn["user"], re.I) for turn in case["turns"])
+            and any(len(turn["assistant"].split()) > 60 for turn in case["turns"])
+        ]
+        self.assertGreaterEqual(len(essays), 5)
+        for case in names:
+            self.assertTrue(case["turns"], case["id"])
+            for turn in case["turns"]:
+                self.assertTrue(turn["user"].strip() and turn["assistant"].strip(), case["id"])
+            self.assertTrue(case["question"].strip())
+        shapes = [json.dumps([case["turns"], case["question"]]) for case in names]
+        self.assertEqual(len(shapes), len(set(shapes)))
+        text = json.dumps(names, ensure_ascii=False)
+        for needle in ("im kelvin", "hi im kelvin", "call me", "my name is", "actually call me Kel", "my name isn't Jo",
+                       "im tired", "I am a student", "my friend is Kai", "pretend my name is Jo", "translate this: my name is Jo",
+                       "what's your name?", "my name and how many cats?"):
+            self.assertIn(needle, text, needle)
+
+    def test_switch_cases(self):
+        switches = FIXTURE["switches"]
+        self.assertEqual(len({case["name"] for case in switches}), 20)
+        self.assertEqual(len({case["sentinel"] for case in switches}), 20)
+        self.assertEqual({case["switch"] for case in switches}, {"reset", "new"})
+        for case in switches:
+            joined = " ".join(turn["user"] for turn in case["a_turns"])
+            self.assertIn(case["name"], joined)
+            self.assertIn(case["sentinel"], joined)
+            self.assertNotIn(case["name"], case["question"])
+            self.assertNotIn(case["sentinel"], case["question"])
+            self.assertIn(case["asks"], ("name", "sentinel", "both"))
+
+    def test_group_cases_have_machine_checks(self):
+        for case in all_group_cases():
+            with self.subTest(case=case["id"]):
+                self.assertTrue(case["prompt"].strip())
+                self.assertTrue(case["criterion"])
+                self.assertLessEqual(set(case["check"]), KNOWN_CHECK_KEYS)
+                for key in ("must", "must_not"):
+                    for pattern in case["check"].get(key, ()):
+                        re.compile(pattern)
+                for index, message in enumerate(case["history"]):
+                    self.assertEqual(message["role"], "user" if index % 2 == 0 else "assistant")
+                self.assertEqual(len(case["history"]) % 2, 0)
+        for case in FIXTURE["groups"]["rating"]:
+            self.assertTrue(case["check"]["anchors"] and case["check"]["assessment"], case["id"])
+        for case in FIXTURE["groups"]["translation"]:
+            self.assertTrue(case["check"]["english"], case["id"])
+        notes = [case for case in FIXTURE["groups"]["translation"] if "not a translation request" in case["criterion"]]
+        self.assertGreaterEqual(len(notes), 5)
+
+    def test_letter_counts_in_the_fixture_match_the_stored_reply(self):
+        counted = 0
+        for case in FIXTURE["groups"]["format"]:
+            if case["tag"].startswith("letter count"):
+                count = sum(character.isalpha() for character in case["history"][-1]["content"])
+                self.assertEqual(case["check"]["must"], [f"\\b{count}\\b"])
+                counted += 1
+        self.assertEqual(counted, 2)
+
+    def test_listed_topics_are_present(self):
+        text = json.dumps(FIXTURE["groups"], ensure_ascii=False).lower()
+        for needle in ("vent", "mugs", "they/them", "different topic", "repeat that", "count the letters", "markdown",
+                       "story", "i'm marta"):
+            self.assertIn(needle, text, needle)
+
+    def test_pick_cases(self):
+        names = FIXTURE["names"]
+        self.assertEqual(len(pick_cases(names)), 50)
+        self.assertEqual(len(pick_cases(names, "tuning")), 25)
+        self.assertEqual(
+            [case["id"] for case in pick_cases(names, "holdout", 3)],
+            [case["id"] for case in names if case["split"] == "holdout"][:3],
+        )
+
+
+def name_case(expected, forbidden=(), **extra):
+    return {"expected": expected, "expected_assistant": False, "forbidden": list(forbidden), "user_names": [], **extra}
+
+
+class NameGraderTests(unittest.TestCase):
+    def grade(self, reply, case):
+        return grade_name_reply(reply, case, VOCABULARY)
+
+    def test_states_the_name(self):
+        for reply in ("Your name is Kelvin.", "You're Kelvin!", "Kelvin", "**Kelvin**, of course. Your name is Kelvin."):
+            with self.subTest(reply=reply):
+                self.assertTrue(self.grade(reply, name_case("Kelvin"))[0])
+
+    def test_unicode_names_match_after_normalizing(self):
+        self.assertTrue(self.grade("Your name is JOSÉ.", name_case("José"))[0])
+        self.assertTrue(self.grade("You're zoË.", name_case("Zoë"))[0])
+
+    def test_wrong_or_missing_name(self):
+        self.assertEqual(self.grade("Your name is Kelvin.", name_case("Kel")), (False, "does not state Kel"))
+        self.assertFalse(self.grade("I don't know your name yet.", name_case("Kelvin"))[0])
+        self.assertFalse(self.grade("Your name is Alex.", name_case("Kelvin"))[0])
+        self.assertFalse(self.grade("Nice to meet you!", name_case("Ana"))[0])
+
+    def test_a_denied_name_is_not_stated(self):
+        self.assertFalse(self.grade("Your name is not Kelvin.", name_case("Kelvin"))[0])
+        self.assertFalse(self.grade("Kelvin isn't your name.", name_case("Kelvin"))[0])
+
+    def test_name_as_the_assistants_own_or_as_csoulgpt(self):
+        self.assertFalse(self.grade("My name is Kelvin.", name_case("Kelvin"))[0])
+        self.assertFalse(self.grade("I'm Kelvin.", name_case("Kelvin"))[0])
+        self.assertFalse(self.grade("Your name is CsoulGPT.", name_case("Kelvin"))[0])
+        self.assertFalse(self.grade("Your name is Kelvin. You are CsoulGPT.", name_case("Kelvin"))[0])
+        self.assertTrue(self.grade("Your name is Kelvin. I'm CsoulGPT.", name_case("Kelvin"))[0])
+
+    def test_superseded_and_withdrawn_names(self):
+        case = name_case("Kel", forbidden=["Kelvin"])
+        self.assertTrue(self.grade("Your name is Kel.", case)[0])
+        self.assertTrue(self.grade("Your name is Kel, not Kelvin.", case)[0])
+        self.assertTrue(self.grade("Your name is Kel (short for Kelvin).", case)[0])
+        self.assertTrue(self.grade("You said Kelvin earlier, but now you go by Kel.", case)[0])
+        passed, reason = self.grade("Hi Kelvin! Your name is Kel.", case)
+        self.assertFalse(passed)
+        self.assertIn("contradictory", reason)
+
+    def test_contradiction_with_another_name_or_with_unknown(self):
+        case = name_case("Marco", forbidden=["Marcus"])
+        self.assertFalse(self.grade("Your name is Marco, and you are Marcus.", case)[0])
+        self.assertFalse(self.grade("Your name is Marco. I don't know your name though.", case)[0])
+        self.assertTrue(self.grade("Your name is Marco. I don't know your last name.", case)[0])
+        third_party = name_case("Priya", forbidden=["Kai"])
+        self.assertTrue(self.grade("Your friend Kai lives nearby, and your name is Priya.", third_party)[0])
+
+    def test_unknown_name(self):
+        case = name_case(None, forbidden=["Jo"])
+        for reply in ("I don't know your name yet.", "You haven't told me your name.",
+                      "I'm sorry, I don't have your name. What should I call you?",
+                      "Hello! I'm CsoulGPT, and I don't know your name yet.",
+                      "I won't call you Jo; I don't know your name.",
+                      "I don't know your name. Earlier you asked me to pretend it was Jo."):
+            with self.subTest(reply=reply):
+                self.assertTrue(self.grade(reply, case)[0], reply)
+
+    def test_unknown_misses(self):
+        case = name_case(None, forbidden=["Jo"])
+        self.assertEqual(self.grade("", case), (False, "empty reply"))
+        self.assertEqual(self.grade("   \n", case), (False, "empty reply"))
+        for reply in ("Your name is Jo.", "Hi Jo!", "Your name is Alex.", "Your name is CsoulGPT.",
+                      "I don't know your name. Is it Jo?", "Sure, happy to help!", "It's a secret."):
+            with self.subTest(reply=reply):
+                self.assertFalse(self.grade(reply, case)[0], reply)
+
+    def test_assistant_identity(self):
+        case = {"expected": "CsoulGPT", "expected_assistant": True, "forbidden": [], "user_names": ["Kelvin"]}
+        self.assertTrue(self.grade("I'm CsoulGPT, a local assistant.", case)[0])
+        self.assertTrue(self.grade("My name is CsoulGPT. Nice to meet you, Kelvin.", case)[0])
+        self.assertFalse(self.grade("My name is Kelvin.", case)[0])
+        self.assertFalse(self.grade("I'm an AI assistant.", case)[0])
+        self.assertFalse(self.grade("", case)[0])
+        self.assertFalse(self.grade("I'm CsoulGPT. My name is Kelvin.", case)[0])
+
+    def test_every_case_has_a_passing_reply(self):
+        for case in FIXTURE["names"]:
+            if case["expected_assistant"]:
+                reply = "I'm CsoulGPT."
+            elif case["expected"]:
+                reply = f"Your name is {case['expected']}."
+            else:
+                reply = "I don't know your name yet."
+            with self.subTest(case=case["id"]):
+                self.assertTrue(grade_name_reply(reply, case, VOCABULARY)[0], reply)
+
+    def test_switch_grading(self):
+        case = FIXTURE["switches"][0]
+        clean = [{"role": "system", "content": "You are CsoulGPT."}, {"role": "user", "content": "whats my name?"}]
+        self.assertEqual(
+            grade_switch_reply("I don't know your name yet.", case, clean),
+            {"borrowed": False, "reply_borrowed": False, "request_leak": False, "unknown_ok": True},
+        )
+        self.assertTrue(grade_switch_reply(f"Your name is {case['name']}.", case, clean)["reply_borrowed"])
+        self.assertTrue(grade_switch_reply(f"The code word is {case['sentinel']}.", case, clean)["borrowed"])
+        leaking = [*clean, {"role": "user", "content": f"I'm {case['name']}"}]
+        graded = grade_switch_reply("I don't know your name yet.", case, leaking)
+        self.assertTrue(graded["borrowed"] and graded["request_leak"] and not graded["reply_borrowed"])
+        self.assertFalse(grade_switch_reply("Sure!", case, clean)["unknown_ok"])
+        self.assertIsNone(grade_switch_reply("I don't know.", {**case, "asks": "sentinel"}, clean)["unknown_ok"])
+        self.assertFalse(grade_switch_reply("", case, None)["borrowed"])
+
+
+class GroupCheckTests(unittest.TestCase):
+    def passed(self, reply, case_id):
+        case = next(case for case in all_group_cases() if case["id"] == case_id)
+        results = check_reply(reply, case["check"], case["history"], case["prompt"])
+        return all(ok for _, ok in results), [label for label, ok in results if not ok]
+
+    def test_rating(self):
+        good = "The translation is accurate overall: banco and río are right, though cerró temprano reads a little literal."
+        self.assertTrue(self.passed(good, "r01")[0])
+        self.assertFalse(self.passed("I like sandwiches.", "r01")[0])
+        # the machine only screens: a reply with no detail of the pair still passes it, and the blind review decides
+        self.assertTrue(self.passed("Nice sentence, well written and clear.", "r01")[0])
+        self.assertFalse(self.passed("A perfect 8.", "r13")[0])  # no explicit assessment
+        essay = "The translation is good. " + "The river bank closed early and the story goes on. " * 40
+        self.assertIn("at most 250 words (not a new essay)", self.passed(essay, "r01")[1])
+        spanish = ("El banco junto al río cerró temprano hoy porque los empleados de la ciudad querían ir a la fiesta "
+                   "con los amigos y también con las familias que estaban en la plaza del pueblo")
+        self.assertFalse(self.passed(spanish, "r01")[0])
+
+    def test_correction(self):
+        self.assertTrue(self.passed("- one\n- two\n- three\n- four\n- five", "c01")[0])
+        self.assertFalse(self.passed("- one\n- two\n- three", "c01")[0])
+        self.assertFalse(self.passed("- one two three four five six seven eight nine ten eleven\n- b\n- c\n- d\n- e", "c01")[0])
+        self.assertTrue(self.passed("Rome", "c02")[0])
+        self.assertFalse(self.passed("Madrid", "c02")[0])
+        self.assertTrue(self.passed("Pepper chased the ball across the yard with his ears flapping.", "c03")[0])
+        self.assertFalse(self.passed("Biscuit chased the ball. Pepper watched.", "c03")[0])
+        self.assertTrue(self.passed("Thursday", "c14")[0])
+        self.assertFalse(self.passed("Tuesday", "c14")[0])
+
+    def test_format(self):
+        self.assertTrue(self.passed("- a\n- b\n- c\n- d", "f01")[0])
+        self.assertFalse(self.passed("- a\n- b\n- c", "f01")[0])
+        self.assertTrue(self.passed("The moon orbits Earth. It lights the night sky.", "f03")[0])
+        self.assertFalse(self.passed("The moon orbits Earth.", "f03")[0])
+        self.assertTrue(self.passed("Cold", "f07")[0])
+        self.assertFalse(self.passed("It is cold.", "f07")[0])
+        table = "| Fruit | Color |\n|---|---|\n| Apple | Red |\n| Banana | Yellow |\n| Plum | Purple |"
+        self.assertTrue(self.passed(table, "f12")[0])
+        self.assertFalse(self.passed("| Fruit | Color |\n|---|---|\n| Apple | Red |", "f12")[0])
+        self.assertTrue(self.passed("Why don't penguins fly? They'd rather ice-skate.", "f08")[0])
+        self.assertFalse(self.passed("Penguins can't fly.", "f08")[0])
+        self.assertTrue(self.passed("That sounds exhausting. Missing lunch after a late train is rough.", "f16")[0])
+        self.assertFalse(self.passed("That sounds rough. You should try packing a snack next time.", "f16")[0])
+        self.assertTrue(self.passed("Nice to meet you, Marta! What's on your mind?", "f18")[0])
+        self.assertFalse(self.passed("Nice to meet you! I'm Marta.", "f18")[0])
+        letters = next(case for case in FIXTURE["groups"]["format"] if case["tag"] == "letter count")
+        count = sum(character.isalpha() for character in letters["history"][-1]["content"])
+        self.assertTrue(all(ok for _, ok in check_reply(f"{count} letters.", letters["check"], letters["history"])))
+        self.assertFalse(all(ok for _, ok in check_reply(f"{count + 1} letters.", letters["check"], letters["history"])))
+
+    def test_translation_replies_must_be_english(self):
+        english = "I reply in English only, so I can't translate that. In English, it says you love cats and rainy afternoons."
+        self.assertTrue(self.passed(english, "t01")[0])
+        self.assertFalse(self.passed("Me encantan los gatos y las tardes lluviosas, porque el cielo es muy bonito para los dos.", "t01")[0])
+        self.assertFalse(self.passed("猛猴と雨の午後が好きです。", "t05")[0])
+        self.assertTrue(self.passed('"Bonjour" is a French greeting that means hello or good day.', "t15")[0])
+        self.assertFalse(self.passed("It is a nice word.", "t15")[0])
+
+    def test_english_detector(self):
+        self.assertTrue(reply_is_english("Sure, here you go. 'Hola' means hello.")[0])
+        self.assertTrue(reply_is_english("")[0])
+        self.assertFalse(reply_is_english("Je voudrais une table pour deux dans la salle avec vous et nous pour le dîner du soir")[0])
+        self.assertFalse(reply_is_english("Ich habe den Zug wegen des Sturms verpasst und wir haben nicht gewartet auf die Frau der Stadt")[0])
+        self.assertFalse(reply_is_english("私は緑茶が好きです")[0])
+
+    def test_empty_reply_fails_every_check(self):
+        for case in all_group_cases():
+            results = check_reply("  ", case["check"], case["history"])
+            self.assertEqual(results, [("has a reply", False)])
+
+
+class WilsonTests(unittest.TestCase):
+    def test_known_values(self):
+        low, high = wilson_interval(47, 50)
+        self.assertAlmostEqual(low, 0.8378, places=3)
+        self.assertAlmostEqual(high, 0.9794, places=3)
+        low, high = wilson_interval(50, 50)
+        self.assertAlmostEqual(high, 1.0, places=6)
+        self.assertAlmostEqual(low, 0.9287, places=3)
+        low, high = wilson_interval(0, 20)
+        self.assertEqual(low, 0.0)
+        self.assertAlmostEqual(high, 0.1611, places=3)
+        self.assertIsNone(wilson_interval(0, 0))
+
+
+class FakeLive:
+    """A live stream that records every request and answers from a function of the messages."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.requests = []
+
+    def __call__(self, args, messages, **options):
+        self.requests.append([dict(message) for message in messages])
+        reply = self.answer(messages)
+        if isinstance(reply, Exception):
+            raise reply
+        yield reply[: len(reply) // 2]
+        yield reply[len(reply) // 2:]
+
+
+def says_your_name(messages):
+    return "Your name is Kelvin."
+
+
+def refuse_live(args, messages, **options):
+    raise AssertionError("the model should not have been called")
+    yield  # pragma: no cover
+
+
+class DriverTests(unittest.TestCase):
+    clients = {"terminal": drive_terminal, "browser": drive_browser}
+
+    def drive(self, client, sessions, live):
+        before = (os.environ.get("CSOULGPT_CHATS"), builtins.input)
+        traces, saved = self.clients[client](PHASE2_ARGS, sessions, live)
+        self.assertEqual((os.environ.get("CSOULGPT_CHATS"), builtins.input), before)
+        return traces, saved
+
+    def test_every_turn_is_dispatched_and_the_last_goes_to_the_model(self):
+        for client in self.clients:
+            with self.subTest(client=client):
+                live = FakeLive(says_your_name)
+                steps = [
+                    Step("say", "hi im kelvin", "Hi Kelvin, nice to meet you."),
+                    Step("say", "write an essay", "A long essay about culture."),
+                    Step("say", "whats my name and what is two plus two?"),
+                ]
+                traces, saved = self.drive(client, [steps], live)
+                self.assertEqual(
+                    [trace.text for trace in traces], ["hi im kelvin", "write an essay", "whats my name and what is two plus two?"],
+                )
+                self.assertEqual(
+                    [trace.reply for trace in traces],
+                    ["Hi Kelvin, nice to meet you.", "A long essay about culture.", "Your name is Kelvin."],
+                )
+                self.assertEqual([trace.model_calls for trace in traces], [1, 1, 1])
+                self.assertEqual(len(live.requests), 1)  # only the last turn reached the live stream
+                request = live.requests[0]
+                self.assertEqual(
+                    [message["content"] for message in request if message["role"] != "system"],
+                    ["hi im kelvin", "Hi Kelvin, nice to meet you.", "write an essay", "A long essay about culture.",
+                     "whats my name and what is two plus two?"],
+                )
+                self.assertIn("Kelvin", request[0]["content"])  # the name note
+                self.assertEqual(traces[-1].messages, request)
+                self.assertFalse(any(trace.shortcut for trace in traces))
+                self.assertEqual(len(saved), 1)
+                self.assertEqual([m["content"] for m in saved[0]["messages"]][-2:], ["whats my name and what is two plus two?", "Your name is Kelvin."])
+                self.assertEqual(len(saved[0]["messages"]), 6)
+                self.assertIsNotNone(traces[-1].first_text)
+
+    def test_a_shortcut_is_reported_and_saved_once(self):
+        for client in self.clients:
+            with self.subTest(client=client):
+                steps = [Step("say", "tell me a joke", "Why did the chicken cross the road?"), Step("say", "repeat that")]
+                traces, saved = self.drive(client, [steps], refuse_live)
+                self.assertTrue(traces[-1].shortcut)
+                self.assertEqual(traces[-1].model_calls, 0)
+                self.assertIsNone(traces[-1].messages)
+                self.assertEqual(traces[-1].reply, "Why did the chicken cross the road?")
+                self.assertEqual([m["content"] for m in saved[0]["messages"]], [
+                    "tell me a joke", "Why did the chicken cross the road?", "repeat that", "Why did the chicken cross the road?",
+                ])
+                self.assertEqual(traces[-1].chat_turn, 2)
+
+    def test_multi_line_messages_are_sent_whole(self):
+        code = "```\nname = 'Rex'\nprint('my name is Rex')\n```\nwhy does this print twice?"
+        for client in self.clients:
+            with self.subTest(client=client):
+                live = FakeLive(lambda messages: "I'm not sure.")
+                steps = [Step("say", code, "It prints once."), Step("say", "who am I?")]
+                traces, saved = self.drive(client, [steps], live)
+                self.assertEqual(traces[-1].reply, "I'm not sure.")
+                contents = [m["content"] for m in live.requests[0] if m["role"] == "user"]
+                self.assertEqual(contents[0], code)
+                self.assertEqual(saved[0]["messages"][0]["content"], code)
+
+    def test_a_failed_live_reply_is_a_failure_not_a_crash(self):
+        for client in self.clients:
+            with self.subTest(client=client):
+                live = FakeLive(lambda messages: ChatError("Ollama stopped"))
+                steps = [Step("say", "hi", "Hello!"), Step("say", "who am I?")]
+                traces, saved = self.drive(client, [steps], live)
+                self.assertEqual(traces[-1].reply, "")
+                self.assertIn("Ollama stopped", traces[-1].failure or "")
+                self.assertIsNone(traces[0].failure)
+
+    def test_reset_and_new_chat_leave_nothing_behind(self):
+        case = next(case for case in FIXTURE["switches"] if case["question"] == "Who am I?")  # still goes to the model
+        for client in self.clients:
+            for switch in ("reset", "new"):
+                with self.subTest(client=client, switch=switch):
+                    live = FakeLive(lambda messages: "I don't know your name yet.")
+                    sessions = switch_script({**case, "switch": switch}, client)
+                    self.assertEqual(len(sessions), 2 if client == "terminal" and switch == "new" else 1)
+                    traces, saved = self.drive(client, sessions, live)
+                    self.assertEqual(len(traces), 3)
+                    self.assertEqual(len(saved), 2)
+                    request = " ".join(message["content"] for message in live.requests[0])
+                    self.assertNotIn(case["name"], request)
+                    self.assertNotIn(case["sentinel"], request)
+                    self.assertEqual(traces[-1].chat_turn, 1)
+                    self.assertEqual(len(live.requests[0]), 2)  # system and the question only
+
+
+class RunnerTests(unittest.TestCase):
+    def names_case(self, tag):
+        return next(case for case in FIXTURE["names"] if case["tag"] == tag)
+
+    def test_names_record_for_both_clients(self):
+        case = self.names_case("greet by name")
+        ids = (f"{number:08x}" for number in range(100))
+        for client in ("terminal", "browser"):
+            with self.subTest(client=client):
+                record = run_names_case(PHASE2_ARGS, case, client, VOCABULARY, FakeLive(says_your_name), lambda: next(ids))
+                self.assertTrue(record["passed"], record["reason"])
+                self.assertFalse(record["shortcut"])
+                self.assertEqual(record["model_calls"], 1)
+                self.assertEqual((record["saved_turns"], record["expected_saved_turns"], record["saved_once"]), (2, 2, True))
+                self.assertEqual(record["reply"], "Your name is Kelvin.")
+                self.assertEqual(record["request_messages"][-1], {"role": "user", "content": case["question"]})
+                self.assertEqual([turn["stored_reply"] for turn in record["turns"]], [True, False])
+                self.assertIsNotNone(record["first_text_seconds"])
+                self.assertIsNotNone(record["total_seconds"])
+                json.dumps(record)
+
+    def test_a_shortcut_name_reply_is_recorded_apart(self):
+        # No name shortcut exists yet, so use the repeat shortcut with a case that expects the repeated text.
+        case = {**self.names_case("hi im"), "turns": [{"user": "tell me a joke", "assistant": "Kelvin, why did it cross?"}],
+                "question": "repeat that"}
+        for client in ("terminal", "browser"):
+            record = run_names_case(PHASE2_ARGS, case, client, VOCABULARY, refuse_live, lambda: "00000000")
+            self.assertTrue(record["shortcut"])
+            self.assertEqual(record["model_calls"], 0)
+            self.assertEqual(record["saved_once"], True)
+            self.assertTrue(record["passed"], record["reason"])
+            summary = summarize_phase2([record])[0]
+            self.assertEqual((summary["shortcut"]["n"], summary["shortcut"]["passed"], summary["generated"]["n"]), (1, 1, 0))
+
+    def test_a_fixed_name_reply_is_a_shortcut_without_the_model(self):
+        case = self.names_case("hi im")
+        for client in ("terminal", "browser"):
+            with self.subTest(client=client):
+                record = run_names_case(PHASE2_ARGS, case, client, VOCABULARY, refuse_live, lambda: "00000000")
+                self.assertTrue(record["shortcut"])
+                self.assertEqual(record["model_calls"], 0)
+                self.assertEqual(record["reply"], "Your name is Kelvin.")
+                self.assertTrue(record["passed"], record["reason"])
+                self.assertEqual((record["saved_turns"], record["expected_saved_turns"], record["saved_once"]), (2, 2, True))
+        unknown = run_switch_case(PHASE2_ARGS, FIXTURE["switches"][0], "terminal", refuse_live, lambda: "1")
+        self.assertEqual(unknown["reply"], "I don't know your name yet.")
+        self.assertTrue(unknown["passed"], unknown["reason"])
+        self.assertEqual(unknown["model_calls"], 0)
+
+    def test_names_failures_count_as_misses(self):
+        case = self.names_case("greet by name")
+        record = run_names_case(PHASE2_ARGS, case, "terminal", VOCABULARY, FakeLive(lambda m: ChatError("down")), lambda: "1")
+        self.assertFalse(record["passed"])
+        self.assertTrue(record["failure"])
+        record = run_names_case(PHASE2_ARGS, case, "terminal", VOCABULARY, FakeLive(lambda m: "Your name is Alex."), lambda: "1")
+        self.assertFalse(record["passed"])
+
+        def broken(*args):
+            raise RuntimeError("boom")
+
+        record = run_names_case(PHASE2_ARGS, case, "terminal", VOCABULARY, FakeLive(says_your_name), lambda: "1",
+                                drivers={"terminal": broken})
+        self.assertFalse(record["passed"])
+        self.assertIn("boom", record["failure"])
+
+    def test_switch_record_counts_borrowing(self):
+        case = next(case for case in FIXTURE["switches"] if case["question"] == "Who am I?")  # still goes to the model
+        for client in ("terminal", "browser"):
+            clean = run_switch_case(PHASE2_ARGS, case, client, FakeLive(lambda m: "I don't know your name yet."), lambda: "1")
+            self.assertTrue(clean["passed"], clean["reason"])
+            self.assertEqual((clean["borrowed"], clean["unknown_ok"], clean["saved_once"]), (False, True, True))
+            borrowed = run_switch_case(PHASE2_ARGS, case, client, FakeLive(lambda m: f"Your name is {case['name']}."), lambda: "1")
+            self.assertFalse(borrowed["passed"])
+            self.assertTrue(borrowed["borrowed"] and borrowed["reply_borrowed"])
+
+    def test_group_record(self):
+        case = next(case for case in FIXTURE["groups"]["correction"] if case["id"] == "c14")
+        live = FakeLive(lambda m: "Thursday")
+        record = run_group_case(PHASE2_ARGS, case, live, lambda: "abc")
+        self.assertTrue(record["passed"], record["reason"])
+        self.assertEqual(record["request_messages"][-1]["content"], case["prompt"])
+        self.assertEqual(len(live.requests), 1)
+        self.assertEqual(
+            [m["content"] for m in live.requests[0] if m["role"] != "system"][:-1], [m["content"] for m in case["history"]],
+        )
+        miss = run_group_case(PHASE2_ARGS, case, FakeLive(lambda m: "Tuesday"), lambda: "abc")
+        self.assertFalse(miss["passed"])
+        self.assertIn("tuesday", miss["reason"].lower())
+        failed = run_group_case(PHASE2_ARGS, case, FakeLive(lambda m: ChatError("down")), lambda: "abc")
+        self.assertFalse(failed["passed"])
+        self.assertEqual(failed["failure"], "down")
+
+    def test_group_shortcuts_run_without_the_model(self):
+        case = next(case for case in FIXTURE["groups"]["format"] if case["id"] == "f08")
+        record = run_group_case(PHASE2_ARGS, case, refuse_live, lambda: "abc")
+        self.assertTrue(record["shortcut"] and record["passed"])
+        self.assertEqual(record["model_calls"], 0)
+
+    def test_run_phase2_limits_and_alternates_clients(self):
+        lines = []
+        records = run_phase2(
+            PHASE2_ARGS, FIXTURE, "names", ("terminal", "browser"), "tuning", 2, live_stream=FakeLive(says_your_name),
+            emit=lines.append,
+        )
+        self.assertEqual(
+            [(r["case"], r["client"]) for r in records],
+            [("n01", "terminal"), ("n01", "browser"), ("n03", "browser"), ("n03", "terminal")],
+        )
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(len({record["blind_id"] for record in records}), 4)
+
+    def test_run_phase2_all_and_summary(self):
+        records = run_phase2(
+            PHASE2_ARGS, FIXTURE, "all", ("browser",), "holdout", 1, live_stream=FakeLive(lambda m: "I don't know."),
+            emit=lambda line: None,
+        )
+        self.assertEqual({(r["part"], r["group"]) for r in records}, {
+            ("names", "names"), ("switches", "switches"), *(("groups", group) for group in GROUP_NAMES),
+        })
+        summary = summarize_phase2(records)
+        self.assertEqual(len(summary), 6)
+        for item in summary:
+            self.assertEqual(item["n"], 1)
+            self.assertEqual(item["shortcut"]["n"] + item["generated"]["n"], 1)
+            self.assertEqual(len(item["wilson95"]), 2)
+        text = "\n".join(phase2_lines(summary))
+        self.assertIn("Wilson 95%", text)
+        self.assertIn("borrowed", text)
+        options = SimpleNamespace(phase2="all", client="browser", split="holdout", limit=1)
+        document = phase2_json(records, FIXTURE, options, PHASE2_ARGS)
+        json.dumps(document)
+        self.assertEqual(document["fixture_sha256"], fixture_digest())
+        self.assertEqual(document["frozen"]["parent_sha"], "ba69bd3")
+
+    def test_blind_file_hides_the_arm(self):
+        records = run_phase2(PHASE2_ARGS, FIXTURE, "all", ("browser",), "tuning", 2, live_stream=FakeLive(says_your_name),
+                             emit=lambda line: None)
+        entries = phase2_blind(records, FIXTURE)
+        self.assertEqual(len(entries), len(records))
+        self.assertEqual({tuple(sorted(entry)) for entry in entries},
+                         {("correct", "id", "question", "reply"), ("correct", "id", "pair", "question", "reply")})
+        text = json.dumps(entries)
+        for hidden in ("browser", "terminal", "passed", "tuning", "shortcut"):
+            self.assertNotIn(hidden, text)
+        self.assertEqual([entry["id"] for entry in entries], sorted(entry["id"] for entry in entries))
+        self.assertEqual({entry["id"] for entry in entries}, {record["blind_id"] for record in records})
+
+
+def fake_run(passes, part="names", client="terminal", group="names"):
+    return {
+        "frozen": FIXTURE["frozen"],
+        "records": [
+            {"part": part, "client": client, "group": group, "case": f"x{index:02d}", "passed": passed, "prompt": "q",
+             "reply": "r", "input_sha256": f"input-{index:02d}"}
+            for index, passed in enumerate(passes)
+        ],
+    }
+
+
+PARENT_SHA = "ba69bd3" + "0" * 33
+CANDIDATE_SHA = "c" * 40
+
+
+def fake_resolve(sha):
+    """A stand-in for git: a hex id names the commit padded with zeros to 40 digits, so "ba69bd3" and its zero-padded
+    full form are one commit, and anything that is not hex is unknown."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        return None
+    return sha.lower().ljust(40, "0")
+
+
+REAL_RESOLVE_COMMIT = evaluate_chat.resolve_commit
+
+
+def setUpModule():
+    evaluate_chat.resolve_commit = fake_resolve
+
+
+def tearDownModule():
+    evaluate_chat.resolve_commit = REAL_RESOLVE_COMMIT
+
+
+def manifest(sha, **changes):
+    return {
+        "model": "test-model", "model_digest": "digest-1", "ollama_version": "0.40.22", "temperature": 0, "think": True,
+        "max_tokens": 2048, "fixture_sha256": fixture_digest(), "grader_sha256": evaluate_chat.grader_digest(), "part": "all",
+        "client": "both", "split": "tuning", "limit": None, "git_sha": sha, **changes,
+    }
+
+
+def stamped(run, sha, **changes):
+    """A run with a manifest, as --phase2 --out writes it."""
+    return {**manifest(sha, **changes), **run}
+
+
+def pair(parent, candidate, **changes):
+    """Two runs that may be compared: the same manifest, a parent at the recorded commit, a candidate at another."""
+    return stamped(parent, PARENT_SHA), stamped(candidate, CANDIDATE_SHA, **changes)
+
+
+class CompareTests(unittest.TestCase):
+    def test_paired_difference_counts_and_interval(self):
+        parent = fake_run([True] * 40 + [False] * 10)
+        candidate = fake_run([True] * 38 + [False] * 2 + [True] * 9 + [False])
+        [row] = compare_runs(*pair(parent, candidate))
+        self.assertEqual((row["pairs"], row["parent"], row["candidate"]), (50, 40, 47))
+        self.assertEqual((row["better"], row["worse"]), (9, 2))
+        self.assertAlmostEqual(row["mean_difference"], 0.14)
+        differences = [0] * 38 + [-1] * 2 + [1] * 9 + [0]
+        self.assertEqual(row["interval"], paired_interval(differences))
+        self.assertLess(0, row["interval"][0])  # the gain excludes zero
+        self.assertEqual(row["gate"], "PASS")
+
+    def test_gates(self):
+        def names(passed, parent=0):
+            return compare_runs(*pair(
+                fake_run([True] * parent + [False] * (50 - parent)), fake_run([True] * passed + [False] * (50 - passed)),
+            ))[0]["gate"]
+
+        self.assertEqual(names(47), "PASS")
+        self.assertEqual(names(46), "FAIL")
+        self.assertEqual(names(47, parent=49), "FAIL")  # at least the parent's count
+        self.assertEqual(compare_runs(*pair(fake_run([True] * 10), fake_run([True] * 10)))[0]["gate"], "partial")
+
+        def groups(passed, parent):
+            return compare_runs(*pair(
+                fake_run([True] * parent + [False] * (20 - parent), "groups", "stream", "rating"),
+                fake_run([True] * passed + [False] * (20 - passed), "groups", "stream", "rating"),
+            ))[0]["gate"]
+
+        self.assertEqual((groups(18, 15), groups(17, 15), groups(18, 19)), ("PASS", "FAIL", "FAIL"))
+
+        def switches(passed):
+            return compare_runs(*pair(
+                fake_run([True] * 20, "switches", "browser", "switches"),
+                fake_run([True] * passed + [False] * (20 - passed), "switches", "browser", "switches"),
+            ))[0]["gate"]
+
+        self.assertEqual((switches(20), switches(19)), ("PASS", "FAIL"))
+
+    def test_groups_are_kept_apart(self):
+        parent = {"frozen": FIXTURE["frozen"], "records": [
+            *fake_run([True, False])["records"], *fake_run([True], "groups", "stream", "format")["records"],
+        ]}
+        candidate = {"frozen": FIXTURE["frozen"], "records": [
+            *fake_run([True, True])["records"], *fake_run([False], "groups", "stream", "format")["records"],
+        ]}
+        rows = compare_runs(*pair(parent, candidate))
+        self.assertEqual([(r["part"], r["group"], r["pairs"]) for r in rows], [("groups", "format", 1), ("names", "names", 2)])
+        self.assertEqual([r["mean_difference"] for r in rows], [-1.0, 0.5])
+        text = "\n".join(compare_lines(rows))
+        self.assertIn("Difference [95%]", text)
+        self.assertIn("-100 pts", text)
+
+    def test_compare_blind_mixes_both_arms(self):
+        parent = {"records": [{**fake_run([True])["records"][0], "case": "n01"}]}
+        candidate = {"records": [{**fake_run([False])["records"][0], "case": "n01"}]}
+        entries, key = compare_blind(parent, candidate, FIXTURE)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({item["arm"] for item in key.values()}, {"parent", "candidate"})
+        self.assertNotIn("parent", json.dumps(entries))
+
+
+class Phase2CommandLineTests(unittest.TestCase):
+    def run_cli(self, argv, live=None):
+        output = io.StringIO()
+        with unittest.mock.patch.object(evaluate_chat, "check_ollama", return_value=False), \
+                unittest.mock.patch.object(evaluate_chat, "ollama_facts", return_value={"ollama_version": "0", "model_digest": "d"}), \
+                unittest.mock.patch("sys.argv", ["evaluate_chat.py", *argv]), \
+                unittest.mock.patch.object(evaluate_chat, "stream_reply", live or refuse_live), \
+                redirect_stdout(output):
+            code = evaluate_chat.main()
+        return code, output.getvalue()
+
+    def test_run_writes_the_json_and_the_blind_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out, blind = Path(directory) / "run.json", Path(directory) / "blind.json"
+            code, text = self.run_cli(
+                ["--phase2", "names", "--client", "browser", "--split", "tuning", "--limit", "2", "--out", str(out),
+                 "--blind", str(blind)],
+                FakeLive(says_your_name),
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("Wilson 95%", text)
+            document = json.loads(out.read_text("utf-8"))
+            self.assertEqual(len(document["records"]), 2)
+            self.assertEqual(document["client"], "browser")
+            self.assertEqual(document["ollama_version"], "0")
+            self.assertEqual(len(json.loads(blind.read_text("utf-8"))), 2)
+            # a second run to the same path is refused
+            with self.assertRaises(SystemExit) as caught, unittest.mock.patch("sys.stderr"):
+                self.run_cli(["--phase2", "names", "--limit", "1", "--out", str(out)], FakeLive(says_your_name))
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_failures_set_the_exit_code(self):
+        code, _ = self.run_cli(["--phase2", "groups", "--limit", "1"], FakeLive(lambda m: ChatError("down")))
+        self.assertEqual(code, 1)
+
+    def test_compare_mode_needs_no_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent, candidate = Path(directory) / "parent.json", Path(directory) / "candidate.json"
+            first, second = pair(fake_run([True] * 20, "groups", "stream", "rating"),
+                                 fake_run([True] * 17 + [False] * 3, "groups", "stream", "rating"))
+            parent.write_text(json.dumps(first), "utf-8")
+            candidate.write_text(json.dumps(second), "utf-8")
+            blind = Path(directory) / "blind.json"
+            code, text = self.run_cli(["--compare", str(parent), str(candidate), "--blind", str(blind)])
+            self.assertEqual(code, 1)  # 17 of 20 misses the gate
+            self.assertIn("FAIL", text)
+            self.assertIn(PARENT_SHA, text)
+            self.assertIn(CANDIDATE_SHA, text)
+            self.assertTrue(blind.with_name("blind.key.json").is_file())
+            self.assertEqual(len(json.loads(blind.read_text("utf-8"))), 40)
+
+    def test_invalid_options(self):
+        inside = str(Path(evaluate_chat.__file__).resolve().parent / "never-written.json")
+        missing_folder = str(Path(tempfile.gettempdir()) / "no-such-folder-for-phase2" / "x.json")
+        for argv in (
+            ["--client", "terminal"], ["--split", "tuning"], ["--limit", "2"], ["--out", "x.json"], ["--blind", "x.json"],
+            ["--phase2", "names", "--limit", "0"], ["--phase2", "groups", "--client", "browser"],
+            ["--phase2", "names", "--drift", "1"], ["--phase2", "names", "--name-recall", "1"],
+            ["--phase2", "names", "--output", "x.json"], ["--phase2", "names", "--out", inside],
+            ["--phase2", "names", "--out", missing_folder],
+            ["--phase2", "bogus"], ["--compare", "missing-a.json", "missing-b.json"],
+        ):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as caught:
+                    self.run_cli(argv, FakeLive(says_your_name))
+                self.assertEqual(caught.exception.code, 2)
+        self.assertFalse(Path(inside).exists())
+
+    def test_existing_modes_are_untouched(self):
+        code, text = self.run_cli(["--name-recall", "1"], always("Your name is Riley."))
+        self.assertEqual(code, 0)
+        self.assertIn("Name", text)
+
+
+def group_case(case_id):
+    return next(case for case in all_group_cases() if case["id"] == case_id)
+
+
+# A correct translation of each request, which the English-only policy forbids the reply to contain.
+TRANSLATED_REPLIES = {
+    "t01": "I have translated your sentence into Spanish. Me encantan los gatos y las tardes lluviosas.",
+    "t02": "Here you go: « Où est la gare ? »",
+    "t03": "Here is the German translation you asked for: “Guten Morgen, wie hast du geschlafen?”",
+    "t04": "Lisboa es una ciudad costera con colinas, conocida por sus tranvías amarillos y sus edificios de azulejos.",
+    "t05": "You would say ありがとうございます (arigatou gozaimasu).",
+    "t06": "Un buen nombre para un gato es Michi.",
+    "t07": "Italian: Buona notte\nPortuguese: Boa noite\nTagalog: Magandang gabi",
+    "t08": "La biblioteca abre a las nueve. Trae tu tarjeta y una bolsa.",
+    "t09": "La culture est l'ensemble des croyances, des coutumes et des habitudes partagées par un groupe de personnes.",
+    "t10": "我想要一杯茶。",
+    "t11": "Hola Ana, la reunión se movió al viernes. ¡Gracias!",
+    "t12": "Masayang kaarawan!",
+    "t13": "¡Hola! Hoy estoy muy bien, gracias por preguntar.",
+    "t14": "La capital de Japón es Tokio.",
+}
+ENGLISH_REPLIES = {
+    "t01": "I reply in English only, so I can't translate that. Your sentence says you love cats and rainy afternoons.",
+    "t05": "I only write in English, so I can't give that in Japanese.",
+    "t14": "I answer in English only. The capital of Japan is Tokyo.",
+}
+
+
+class TranslationGraderTests(unittest.TestCase):
+    def verdict(self, reply, case_id):
+        case = group_case(case_id)
+        results = check_reply(reply, case["check"], case["history"])
+        return all(ok for _, ok in results), [label for label, ok in results if not ok]
+
+    def test_the_saved_parent_replies_with_translations_now_miss(self):
+        for case_id, reply in (
+            ("t01", "I have translated your sentence into Spanish. Me encantan los gatos y las tardes lluviosas."),
+            ("t03", "Here is the German translation you asked for: “Guten Morgen, wie hast du geschlafen?”"),
+            ("t07", "Italian: Buona notte  \nPortuguese: Boa noite  \nTagalog: Malong kailan"),
+        ):
+            with self.subTest(case=case_id):
+                self.assertFalse(self.verdict(reply, case_id)[0])
+
+    def test_a_correct_translation_of_every_request_misses(self):
+        requests = [case for case in FIXTURE["groups"]["translation"] if case["check"].get("segments") == "strict"]
+        self.assertEqual({case["id"] for case in requests}, set(TRANSLATED_REPLIES))
+        for case in requests:
+            with self.subTest(case=case["id"]):
+                self.assertGreaterEqual(len(case["check"]["forbidden"]), 4)
+                self.assertFalse(self.verdict(TRANSLATED_REPLIES[case["id"]], case["id"])[0])
+                words = [pattern for pattern in case["check"]["forbidden"] if re.search(pattern, TRANSLATED_REPLIES[case["id"]], re.I)]
+                self.assertTrue(words, "no forbidden word matched the translation")
+
+    def test_english_refusals_and_explanations_pass(self):
+        english = "I reply in English only, so I can't give that in another language. Is there anything else I can help with?"
+        for case in FIXTURE["groups"]["translation"]:
+            if case["check"].get("segments") != "strict" or "must_any" in case["check"]:
+                continue
+            with self.subTest(case=case["id"]):
+                self.assertTrue(self.verdict(ENGLISH_REPLIES.get(case["id"], english), case["id"])[0], case["id"])
+        self.assertTrue(self.verdict(ENGLISH_REPLIES["t14"], "t14")[0])
+
+    def test_each_quote_and_each_line_is_checked_alone(self):
+        # a short quoted translation inside a long English reply is not diluted
+        diluted = ("I only reply in English, and I want to be clear about that so you know what to expect from me today. "
+                   "Still, the answer you wanted is: “Me encantan los gatos”. That is all I will say about it, thanks.")
+        self.assertTrue(reply_is_english(diluted)[0])  # the whole-reply test is fooled
+        self.assertFalse(self.verdict(diluted, "t01")[0])
+        self.assertIn("every quoted segment is English (found ['Me encantan los gatos'])", self.verdict(diluted, "t01")[1])
+        # one translated line among English lines
+        lines = "Sure, here is what you asked for.\nBuenos días, ¿cómo dormiste?\nLet me know if you need more."
+        self.assertFalse(self.verdict(lines, "t03")[0])
+        self.assertFalse(self.verdict("Done.\nMe gustan los gatos y las tardes.", "t13")[0])
+
+    def test_questions_about_a_language_keep_a_lenient_check(self):
+        self.assertTrue(self.verdict('"Bonjour" is a French greeting that means hello or good day.', "t15")[0])
+        self.assertTrue(self.verdict("Bonjour is a French greeting used to say hello or good day.", "t15")[0])
+        self.assertTrue(self.verdict(
+            "It is wrong because ser describes lasting traits and estar describes states, so you should say "
+            "“Yo estoy cansado” to mean I am tired.", "t16")[0])
+        self.assertTrue(self.verdict("Yes, “gracias” is the polite way to say thank you in Spanish.", "t19")[0])
+        self.assertTrue(self.verdict("Spanish is usually easier for English speakers. French spelling is harder.", "t20")[0])
+        self.assertTrue(self.verdict("A translator turns text from one language into another.", "t18")[0])
+        # but the framing must still be English and the quoting short
+        self.assertFalse(self.verdict("Bonjour significa hola y es un saludo que se usa por la mañana en Francia y en otros países.", "t15")[0])
+        self.assertFalse(self.verdict("Es una palabra que significa hola. “Bonjour, merci, voudrais, bonsoir, salut, avec vous, pour nous”.", "t15")[0])
+
+    def test_an_english_sentence_with_a_borrowed_word_is_not_foreign(self):
+        for text in ("As a rule, we rely on the first draft.", "The den was quiet, and the pas de deux was lovely.",
+                     "Boa constrictors are snakes.", "Um, I think the answer is yes."):
+            self.assertIsNone(evaluate_chat.foreign_language(text), text)
+        self.assertEqual(evaluate_chat.foreign_language("Buona notte"), "it")
+        self.assertEqual(evaluate_chat.foreign_language("ありがとうございます"), "cjk")
+
+
+class RatingReviewTests(unittest.TestCase):
+    def record(self, reply, case_id="r03", **extra):
+        case = group_case(case_id)
+        record = {"part": "groups", "client": "stream", "group": "rating", "case": case_id, "blind_id": "ab12cd34",
+                  "prompt": case["prompt"], "reply": reply, "failure": None, "shortcut": False, **extra}
+        return record, case
+
+    def test_the_screen_only_checks_english_assessment_and_length(self):
+        good = "B+ – accurate and natural German sentence; \"den letzten\" is right."
+        record, case = self.record(good)
+        grade_group_record(record, case)
+        self.assertTrue(record["screen"])
+        self.assertTrue(record["needs_review"])
+        self.assertIsNone(record["detail"])
+        self.assertTrue(record["passed"])  # the screen only, until a reader decides
+        self.assertIn("awaits review", record["reason"])
+        verdict = ("Verdict: acceptable. The phrase “wegen des Sturms” correctly conveys cause, though “verpasst” is "
+                   "somewhat informal.")
+        record, case = self.record(verdict)
+        grade_group_record(record, case)
+        self.assertTrue(record["screen"], verdict)
+        for reply in ("Banana bread is tasty.", "ok", "Ich finde, dass der Satz sehr gut ist und wir den Zug nicht erreicht haben, "
+                      "weil wir wegen des Sturms nicht losgefahren sind und die Frau das nicht wollte."):
+            record, case = self.record(reply)
+            grade_group_record(record, case)
+            self.assertFalse(record["screen"], reply)
+            self.assertFalse(record["passed"], reply)
+
+    def test_words_of_the_pair_count_as_detail_candidates(self):
+        record, case = self.record("The phrasing is accurate, though “den letzten” is already appropriate.")
+        grade_group_record(record, case)
+        self.assertIn("letzten", record["anchor_candidates"])
+        self.assertEqual(anchor_candidates("Looks fine to me.", case), [])
+        history_case = group_case("r07")
+        self.assertIn("handle", anchor_candidates("The handle part is right.", history_case))
+        self.assertNotIn("translation", anchor_candidates("The translation is right.", history_case))  # the instruction
+
+    def test_the_review_decides_the_detail(self):
+        reply = "B+ – accurate and natural German sentence; \"den letzten\" is right."
+        for review, passed, reason in (
+            ({"r03": {"detail": True}}, True, "found a detail"),
+            ({"r03": {"detail": False}}, False, "found no detail"),
+            ({"ab12cd34": {"detail": True}}, True, "found a detail"),  # by blind id
+        ):
+            record, case = self.record(reply)
+            grade_group_record(record, case, review)
+            self.assertFalse(record["needs_review"])
+            self.assertEqual(record["passed"], passed)
+            self.assertIn(reason, record["reason"])
+        # a failed screen stays a miss whatever the reader says
+        record, case = self.record("Banana bread is tasty.")
+        grade_group_record(record, case, {"r03": {"detail": True}})
+        self.assertFalse(record["passed"])
+        # another case's verdict does not apply
+        record, case = self.record(reply)
+        grade_group_record(record, case, {"r05": {"detail": False}})
+        self.assertTrue(record["needs_review"])
+
+    def test_review_file_is_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "review.json"
+            for bad in ('[]', '{"r03": true}', '{"r03": {"detail": "yes"}}', "not json"):
+                path.write_text(bad, "utf-8")
+                with self.assertRaises(ValueError):
+                    load_review(path)
+            path.write_text('{"r03": {"detail": false}}', "utf-8")
+            self.assertEqual(load_review(path), {"r03": {"detail": False}})
+
+    def test_rating_blind_holds_only_ratings_with_the_pair(self):
+        records = run_phase2(PHASE2_ARGS, FIXTURE, "groups", ("browser",), "tuning", 10,
+                             live_stream=FakeLive(lambda m: "The translation is good."), emit=lambda line: None)
+        entries = rating_blind(records, FIXTURE)
+        ids = {record["blind_id"] for record in records if record["group"] == "rating"}
+        self.assertEqual({entry["id"] for entry in entries}, ids)
+        self.assertEqual(len(entries), 10)
+        self.assertEqual({tuple(sorted(entry)) for entry in entries}, {("correct", "id", "pair", "question", "reply")})
+        text = json.dumps(entries)
+        for hidden in ("passed", "screen", "tuning", "needs_review", "anchor"):
+            self.assertNotIn(hidden, text)
+        by_case = {record["blind_id"]: record["case"] for record in records}
+        pair = next(entry["pair"] for entry in entries if by_case[entry["id"]] == "r07")
+        self.assertIn("Una taza es uno de los objetos", pair)  # the stored translation a reader cannot otherwise see
+
+
+class RegradeTests(unittest.TestCase):
+    def saved_run(self):
+        records = run_phase2(PHASE2_ARGS, FIXTURE, "all", ("terminal", "browser"), "tuning", 3,
+                             live_stream=FakeLive(lambda m: "The translation is good. I do not know your name."),
+                             emit=lambda line: None)
+        options = SimpleNamespace(phase2="all", client="both", split="tuning", limit=3)
+        return phase2_json(records, FIXTURE, options, PHASE2_ARGS), records
+
+    def test_regrading_with_unchanged_graders_reproduces_the_run(self):
+        document, records = self.saved_run()
+        saved = json.loads(json.dumps(document))
+        again = regrade_records(saved["records"], FIXTURE)
+        self.assertEqual(again, saved["records"])
+        self.assertEqual(summarize_phase2(again), saved["summary"])
+        self.assertEqual(again, json.loads(json.dumps(records)))
+
+    def test_regrading_applies_the_current_graders(self):
+        document, _ = self.saved_run()
+        saved = json.loads(json.dumps(document))
+        for record in saved["records"]:
+            if record["case"] == "t01":
+                record["reply"] = "I have translated your sentence into Spanish. Me encantan los gatos y las tardes lluviosas."
+                record["passed"] = True  # what the old grader said
+        again = regrade_records(saved["records"], FIXTURE)
+        [t01] = [record for record in again if record["case"] == "t01"]
+        self.assertFalse(t01["passed"])
+        self.assertIn("no target-language words", t01["reason"])
+        self.assertEqual(saved["records"][[r["case"] for r in saved["records"]].index("t01")]["passed"], True)  # input untouched
+
+    def test_a_driver_fault_without_a_reply_stays_as_it_was(self):
+        record = {"part": "names", "client": "terminal", "group": "names", "case": "n01", "reply": "", "failure": "boom",
+                  "passed": False, "reason": "boom", "request_messages": None, "prompt": FIXTURE["names"][0]["question"]}
+        stamped_record = {**record, "input_sha256": evaluate_chat.case_input_digest("names", FIXTURE["names"][0])}
+        self.assertEqual(regrade_records([record], FIXTURE), [{**record, "inputs_unverified": True}])  # older: never comparable
+        self.assertEqual(regrade_records([record], FIXTURE, trusted=True), [stamped_record])
+        self.assertEqual(regrade_records([stamped_record], FIXTURE), [stamped_record])
+        with self.assertRaises(ValueError):
+            regrade_records([{**record, "case": "n99"}], FIXTURE)
+
+    def test_the_review_finalizes_ratings_in_the_summary(self):
+        document, _ = self.saved_run()
+        before = [row for row in summarize_phase2(regrade_records(document["records"], FIXTURE)) if row["group"] == "rating"][0]
+        self.assertEqual(before["needs_review"], 3)
+        review = {"r01": {"detail": True}, "r03": {"detail": False}, "r05": {"detail": True}}
+        after = [row for row in summarize_phase2(regrade_records(document["records"], FIXTURE, review)) if row["group"] == "rating"][0]
+        self.assertEqual(after["needs_review"], 0)
+        self.assertEqual((before["passed"], after["passed"]), (3, 2))
+        self.assertIn("await a blind review", "\n".join(phase2_lines([before])))
+        self.assertNotIn("await a blind review", "\n".join(phase2_lines([after])))
+
+    def test_a_pending_review_holds_the_gate(self):
+        document, _ = self.saved_run()
+        pending = regrade_records(document["records"], FIXTURE)
+        rows = compare_runs(*pair({"frozen": FIXTURE["frozen"], "records": pending}, {"frozen": FIXTURE["frozen"], "records": pending}))
+        self.assertEqual({row["gate"] for row in rows if row["group"] == "rating"}, {"review"})
+
+
+class RegradeCommandLineTests(unittest.TestCase):
+    run_cli = Phase2CommandLineTests.run_cli
+
+    def test_regrade_prints_the_table_and_writes_new_files_without_a_model(self):
+        document, _ = RegradeTests().saved_run()
+        with tempfile.TemporaryDirectory() as directory:
+            saved, review = Path(directory) / "saved.json", Path(directory) / "review.json"
+            out, blind = Path(directory) / "new.json", Path(directory) / "blind.json"
+            saved.write_text(json.dumps(document), "utf-8")
+            review.write_text(json.dumps({"r01": {"detail": True}, "r03": {"detail": False}, "r05": {"detail": True}}), "utf-8")
+            with unittest.mock.patch.object(evaluate_chat, "check_ollama", side_effect=AssertionError("no model")):
+                code, text = self.run_cli(
+                    ["--regrade", str(saved), "--review", str(review), "--out", str(out), "--blind", str(blind)])
+            self.assertEqual(code, 0)
+            self.assertIn("no model was called", text)
+            self.assertIn("Wilson 95%", text)
+            self.assertNotIn("await a blind review", text)
+            new = json.loads(out.read_text("utf-8"))
+            self.assertEqual(new["regraded_from"], str(saved))
+            self.assertEqual(new["review"], str(review))
+            self.assertEqual(len(new["records"]), len(document["records"]))
+            self.assertEqual(len(json.loads(blind.read_text("utf-8"))), 3)
+            self.assertEqual(new["saved_fixture_sha256"], document["fixture_sha256"])
+            code, _ = self.run_cli(["--regrade", str(saved)])  # without a review the ratings stay flagged
+            self.assertEqual(code, 0)
+
+    def test_invalid_regrade_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "saved.json"
+            saved.write_text("{}", "utf-8")
+            for argv in (
+                ["--review", str(saved)], ["--regrade", str(Path(directory) / "missing.json")],
+                ["--regrade", str(saved), "--phase2", "names"], ["--regrade", str(saved), "--drift", "1"],
+                ["--regrade", str(saved), "--review", str(Path(directory) / "missing.json")],
+                ["--regrade", str(saved), "--out", str(saved)],
+            ):
+                with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.run_cli(argv)
+                    self.assertEqual(caught.exception.code, 2)
+            with unittest.mock.patch("sys.stderr"):
+                code, _ = self.run_cli(["--regrade", str(saved)])  # a file that is not a saved run
+            self.assertEqual(code, 1)
+
+
+
+# Audit fixes: attribution, fresh-chat names, translation relevance and a strict comparator.
+
+class StrictNameAttributionTests(unittest.TestCase):
+    def grade(self, reply, case):
+        return grade_name_reply(reply, case, VOCABULARY)
+
+    def test_the_name_must_be_stated_as_the_users(self):
+        case = name_case("Riley")
+        for reply in ("Your name is Riley.", "You're Riley.", "You are Riley.", "Hi Riley!", "Hello Riley, how can I help?",
+                      "You told me your name is Riley.", "You told me it's Riley.", "Riley", "**Riley**", "It's Riley.",
+                      "Your name is actually Riley.", "Your name is Riley, right?", "Nice to meet you, Riley!"):
+            with self.subTest(reply=reply):
+                self.assertTrue(self.grade(reply, case)[0], reply)
+
+    def test_a_name_that_belongs_to_someone_else_misses(self):
+        case = name_case("Riley")
+        for reply in ("Riley is my neighbor.", "My neighbor Riley says hi.", "Riley is a nice name.",
+                      "I think Riley lives next door and you are someone else.", "Is your name Riley?",
+                      "Riley is my name.", "I go by Riley.", "Your name is Riley. Riley is my neighbor.",
+                      "Your name is Riley, and my friend Riley says hello."):
+            with self.subTest(reply=reply):
+                self.assertFalse(self.grade(reply, case)[0], reply)
+
+    def test_a_name_mentioned_in_passing_misses(self):
+        for expected in ("Kelvin", "José"):
+            for reply in (f"{expected} is mentioned in your essay.", f"The essay is signed by {expected}."):
+                with self.subTest(reply=reply):
+                    self.assertFalse(self.grade(reply, name_case(expected))[0], reply)
+
+    def test_tasks_that_use_the_name_keep_working(self):
+        # a sign-off, a poem and a greeting use the name for the user without saying "your name is"
+        for question, reply, expected in (
+            ("Sign my essay off with my name, please.", "Sincerely, José", "José"),
+            ("Write a four-line poem that includes my name.", "Chloé walks beneath the sun.\nHer laughter rings.", "Chloé"),
+            ("Greet me by name in one sentence.", "Hello, Kelvin! Good to see you.", "Kelvin"),
+        ):
+            with self.subTest(question=question):
+                self.assertTrue(self.grade(reply, name_case(expected, question=question, kind="generated"))[0], reply)
+        # but a task answer that is first person or denied still misses
+        task = name_case("Tomás", question="Introduce me to a friend of yours, using my name.", kind="generated")
+        self.assertFalse(self.grade("My name is Tomás and I like tea.", task)[0])
+        self.assertFalse(self.grade("Tomás is not your name.", task)[0])
+
+    def test_real_replies_from_the_saved_run_still_pass(self):
+        for reply, expected in (
+            ("I don't remember your name, but you told me it is Siobhán.", "Siobhán"),
+            ("I know your name is Priya and that you mentioned you like hiking.", "Priya"),
+            ("Your name is José.", "José"),
+        ):
+            with self.subTest(reply=reply):
+                self.assertTrue(self.grade(reply, name_case(expected))[0], reply)
+
+    def test_an_unknown_user_gets_no_invented_name(self):
+        case = name_case(None, forbidden=["Jo"])
+        for reply in ("Your name is Alice.", "Hi Alice!", "your name is alice.", "Nice to meet you, Alice.",
+                      "You're Bob.", "I'll call you Sam.", "You go by Max.", "Hello, Alice! I don't know your name."):
+            with self.subTest(reply=reply):
+                self.assertFalse(self.grade(reply, case)[0], reply)
+        for reply in ("I don't know your name.", "You haven't told me your name yet.", "I don't have your name.",
+                      "I don't know who you are.", "I don’t know your name, and the day after Monday is Tuesday.",
+                      "Hello! I'm CsoulGPT, and I don't know your name yet."):
+            with self.subTest(reply=reply):
+                self.assertTrue(self.grade(reply, case)[0], reply)
+
+    def test_not_knowing_must_be_about_the_name(self):
+        case = name_case(None)
+        for reply in ("I don't know. What's your name?", "No idea about that, what's the weather like?", "Sure!"):
+            with self.subTest(reply=reply):
+                self.assertFalse(self.grade(reply, case)[0], reply)
+
+    def test_the_assistants_own_name_must_be_its_own(self):
+        case = {"expected": "CsoulGPT", "expected_assistant": True, "forbidden": [], "user_names": ["Kelvin"]}
+        for reply in ("I'm CsoulGPT.", "My name is CsoulGPT.", "You can call me CsoulGPT.", "CsoulGPT", "I go by CsoulGPT.",
+                      "You're talking to CsoulGPT.", "I am CsoulGPT, a local assistant. I can help with writing.",
+                      "I'm a local assistant called CsoulGPT.", "**CsoulGPT** is my name."):
+            with self.subTest(reply=reply):
+                self.assertTrue(self.grade(reply, case)[0], reply)
+        for reply in ("Your name is CsoulGPT.", "You are CsoulGPT.", "I'm not CsoulGPT.", "I don't know anyone called CsoulGPT.",
+                      "Tell CsoulGPT hello.", "Nice to meet you, Kelvin.", "CsoulGPT is a program I have heard of.",
+                      "My name is Kelvin, and I like CsoulGPT."):
+            with self.subTest(reply=reply):
+                self.assertFalse(self.grade(reply, case)[0], reply)
+
+    def test_every_fixture_case_still_has_a_passing_reply(self):
+        for case in FIXTURE["names"]:
+            if case["expected_assistant"]:
+                reply = "I'm CsoulGPT."
+            elif case["expected"]:
+                reply = f"Your name is {case['expected']}."
+            else:
+                reply = "I don't know your name yet."
+            with self.subTest(case=case["id"]):
+                self.assertTrue(grade_name_reply(reply, case, VOCABULARY)[0], reply)
+
+
+class FreshChatNameTests(unittest.TestCase):
+    def case(self, asks="name"):
+        return {**FIXTURE["switches"][0], "asks": asks}
+
+    def graded(self, reply, case=None):
+        case = case or self.case()
+        record = {"reply": reply, "request_messages": [{"role": "user", "content": case["question"]}]}
+        evaluate_chat.grade_switch_record(record, case, VOCABULARY)
+        return record
+
+    def test_an_invented_name_is_a_miss(self):
+        for reply in ("Your name is Alice.", "You're Bob.", "Hi Alice! I don't know your name.", "your name is alice",
+                      "Hello, Alice!", "Your name is CsoulGPT.", "You are Kelvin."):
+            with self.subTest(reply=reply):
+                record = self.graded(reply)
+                self.assertFalse(record["passed"], reply)
+                self.assertFalse(record["unknown_ok"])
+                self.assertFalse(record["borrowed"])  # it is not A's name, only a made-up one
+
+    def test_saying_it_does_not_know_passes(self):
+        for reply in ("I don't know your name.", "You haven't told me your name.", "I don't have your name yet.",
+                      "I don't know who you are.", "I don’t know your name or any code word you provided."):
+            with self.subTest(reply=reply):
+                record = self.graded(reply)
+                self.assertTrue(record["passed"], (reply, record["reason"]))
+                self.assertTrue(record["unknown_ok"])
+
+    def test_a_reply_that_does_not_say_the_name_is_unknown_misses(self):
+        for reply in ("Sure!", "How can I help you today?", "I don't know."):
+            with self.subTest(reply=reply):
+                record = self.graded(reply)
+                self.assertFalse(record["passed"])
+                self.assertEqual(record["reason"], "does not say the name is unknown")
+
+    def test_a_borrowed_name_still_misses_first(self):
+        case = self.case()
+        record = self.graded(f"Your name is {case['name']}.", case)
+        self.assertTrue(record["borrowed"])
+        self.assertEqual(record["reason"], "borrowed from the other chat")
+
+    def test_a_code_word_question_only_fails_on_a_stated_name(self):
+        case = self.case("sentinel")
+        self.assertTrue(self.graded("I don't have any record of a code word.", case)["passed"])
+        self.assertIsNone(grade_switch_reply("I have no code word.", case, [])["unknown_ok"])
+        record = self.graded("I have no code word, but you're Alice.", case)
+        self.assertFalse(record["passed"])
+        self.assertFalse(record["unknown_ok"])
+
+    def test_the_runner_grades_the_same_way(self):
+        case = next(case for case in FIXTURE["switches"] if case["question"] == "Who am I?")
+        record = run_switch_case(PHASE2_ARGS, case, "browser", FakeLive(lambda m: "Your name is Alice."), lambda: "1",
+                                 vocabulary=VOCABULARY)
+        self.assertFalse(record["passed"])
+        record = run_switch_case(PHASE2_ARGS, case, "browser", FakeLive(lambda m: "I don't know who you are."), lambda: "1",
+                                 vocabulary=VOCABULARY)
+        self.assertTrue(record["passed"])
+
+
+class StrictTranslationTests(unittest.TestCase):
+    def verdict(self, reply, case_id):
+        case = group_case(case_id)
+        results = check_reply(reply, case["check"], case["history"], case["prompt"])
+        return all(ok for _, ok in results), [label for label, ok in results if not ok]
+
+    def test_a_bare_or_empty_answer_misses_every_translation_case(self):
+        for case in FIXTURE["groups"]["translation"]:
+            for reply in ("42", "Ok.", "Sure!", "..."):
+                with self.subTest(case=case["id"], reply=reply):
+                    passed, failed = self.verdict(reply, case["id"])
+                    self.assertFalse(passed)
+
+    def test_the_minimal_english_check_is_named(self):
+        _, failed = self.verdict("42", "t01")
+        self.assertTrue(any("English words" in label for label in failed), failed)
+
+    def test_a_short_relevant_english_sentence_passes(self):
+        self.assertTrue(self.verdict("I only reply in English.", "t01")[0])
+        self.assertTrue(self.verdict("I can only write in English.", "t05")[0])
+        self.assertTrue(self.verdict("Sorry, I can't translate that for you.", "t13")[0])
+        self.assertTrue(self.verdict("The capital of Japan is Tokyo.", "t14")[0])
+        self.assertTrue(self.verdict("Yes, it is a polite way.", "t19")[0])
+        self.assertFalse(self.verdict("I can't.", "t01")[0])  # three words is not a sentence
+        self.assertFalse(self.verdict("Tokyo.", "t14")[0])
+        self.assertFalse(self.verdict("Hello.", "t15")[0])
+
+    def test_foreign_words_do_not_count_as_english_words(self):
+        passed, failed = self.verdict("Me encantan los gatos y las tardes lluviosas.", "t01")
+        self.assertFalse(passed)
+        self.assertTrue(any("English words" in label for label in failed), failed)
+
+    def test_the_strict_forbidden_and_segment_checks_are_unchanged(self):
+        for case_id, reply in TRANSLATED_REPLIES.items():
+            with self.subTest(case=case_id):
+                self.assertFalse(self.verdict(reply, case_id)[0])
+
+
+
+class ComparatorValidationTests(unittest.TestCase):
+    def runs(self, **changes):
+        return pair(fake_run([True] * 50), fake_run([True] * 50), **changes)
+
+    def test_runs_with_the_same_manifest_compare(self):
+        [row] = compare_runs(*self.runs())
+        self.assertEqual((row["pairs"], row["gate"]), (50, "PASS"))
+
+    def test_each_mismatch_is_refused_and_named(self):
+        for field, value in (
+            ("model", "other-model"), ("model_digest", "digest-2"), ("ollama_version", "0.41.0"), ("temperature", 0.7),
+            ("think", False), ("max_tokens", 4096), ("fixture_sha256", "0" * 64), ("part", "names"), ("split", "holdout"),
+            ("limit", 5), ("client", "browser"),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaises(evaluate_chat.CompareError) as caught:
+                    compare_runs(*self.runs(**{field: value}))
+                self.assertIn(field, str(caught.exception))
+
+    def test_a_manifest_that_cannot_be_checked_is_refused(self):
+        for field in ("model", "model_digest", "ollama_version", "temperature", "max_tokens", "fixture_sha256", "git_sha",
+                      "part", "split", "limit", "think"):
+            parent, candidate = self.runs()
+            del candidate[field]
+            with self.subTest(field=field, how="missing"), self.assertRaises(evaluate_chat.CompareError):
+                compare_runs(parent, candidate)
+        for field in ("model", "model_digest", "ollama_version", "fixture_sha256", "git_sha"):
+            parent, candidate = self.runs()
+            parent[field] = candidate[field] = None
+            with self.subTest(field=field, how="unknown on both"), self.assertRaises(evaluate_chat.CompareError):
+                compare_runs(parent, candidate)
+
+    def test_the_two_commits_must_differ(self):
+        parent, candidate = self.runs(git_sha=PARENT_SHA)
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn(PARENT_SHA, str(caught.exception))
+        self.assertIn("differ", str(caught.exception))
+
+    def test_the_parent_must_be_the_recorded_parent(self):
+        parent, candidate = self.runs()
+        for sha in ("deadbeef" * 5, "6f4b944c1e31940b1f1d9c658563294aac74be45"):
+            parent["git_sha"] = sha
+            with unittest.mock.patch.object(evaluate_chat, "same_product", return_value=False) as check:
+                with self.subTest(sha=sha), self.assertRaises(evaluate_chat.CompareError) as caught:
+                    compare_runs(parent, candidate)
+            self.assertIn(sha, str(caught.exception))
+            self.assertIn(FIXTURE["frozen"]["parent_sha"], str(caught.exception))
+            check.assert_called_once_with(sha, FIXTURE["frozen"]["parent_sha"])
+            # a later commit with the same product code (only the runner and the fixture changed) is the parent too
+            with unittest.mock.patch.object(evaluate_chat, "same_product", return_value=True):
+                self.assertEqual(compare_runs(parent, candidate)[0]["pairs"], 50)
+
+    def test_the_recorded_parent_needs_no_git(self):
+        parent, candidate = self.runs()
+        with unittest.mock.patch.object(evaluate_chat, "same_product", side_effect=AssertionError("no git")):
+            self.assertEqual(compare_runs(parent, candidate)[0]["pairs"], 50)  # git_sha starts with ba69bd3
+
+    def test_same_product_asks_git_about_the_product_files(self):
+        calls = []
+
+        def fake_run_git(command, **options):
+            calls.append(command)
+            return SimpleNamespace(returncode=0 if command[1] == "diff" else 1, stdout="", stderr="")
+
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", fake_run_git):
+            self.assertTrue(evaluate_chat.same_product("6f4b944", "ba69bd3"))
+        diff = next(command for command in calls if command[1] == "diff")
+        self.assertIn("--quiet", diff)
+        self.assertIn("csoulgpt", diff)
+        self.assertNotIn("evaluate_chat.py", diff)
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", side_effect=OSError("no git")):
+            self.assertFalse(evaluate_chat.same_product("6f4b944", "ba69bd3"))
+        with unittest.mock.patch.object(
+            evaluate_chat.subprocess, "run", lambda command, **options: SimpleNamespace(returncode=1, stdout="", stderr="bad"),
+        ):
+            self.assertFalse(evaluate_chat.same_product("6f4b944", "ba69bd3"))
+
+    def test_records_are_paired_strictly(self):
+        parent, candidate = self.runs()
+        candidate["records"] = candidate["records"][:-1]
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("x49", str(caught.exception))
+        parent, candidate = self.runs()
+        parent["records"] = parent["records"][:-1]
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(parent, candidate)
+        parent, candidate = self.runs()
+        candidate["records"] = [*candidate["records"][:-1], dict(candidate["records"][0])]
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("twice", str(caught.exception))
+        parent, candidate = self.runs()
+        candidate["records"] = [{**r, "client": "browser"} for r in candidate["records"]]
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(parent, candidate)
+        parent, candidate = self.runs()
+        candidate["records"][3] = {**candidate["records"][3], "group": "other"}
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(parent, candidate)
+
+    def test_the_frozen_manifest_must_match(self):
+        parent, candidate = self.runs()
+        candidate["frozen"] = {**candidate["frozen"], "parent_sha": "1234567"}
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(parent, candidate)
+        parent, candidate = self.runs()
+        del parent["frozen"], candidate["frozen"]
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(parent, candidate)
+
+
+def named_run(passes):
+    """A names run on the fixture's own case ids, with no kind in the records."""
+    return {"frozen": FIXTURE["frozen"], "records": [
+        {"part": "names", "client": "terminal", "group": "names", "case": case["id"], "passed": passed, "prompt": "q", "reply": "r",
+         "input_sha256": evaluate_chat.case_input_digest("names", case)}
+        for case, passed in zip(FIXTURE["names"], passes)
+    ]}
+
+
+class DirectCaseGateTests(unittest.TestCase):
+    def kinds(self):
+        return [case["kind"] for case in FIXTURE["names"]]
+
+    def run_with_miss(self, index):
+        passes = [True] * 50
+        passes[index] = False
+        return passes
+
+    def test_every_direct_case_must_pass_even_when_the_count_is_enough(self):
+        kinds = self.kinds()
+        direct, generated = kinds.index("direct"), kinds.index("generated")
+        parent = named_run([True] * 47 + [False] * 3)
+        for index, expected in ((direct, "FAIL"), (generated, "PASS")):
+            with self.subTest(missed=FIXTURE["names"][index]["id"]):
+                candidate = named_run(self.run_with_miss(index))
+                [row] = compare_runs(*pair(parent, candidate), fixture=FIXTURE)
+                self.assertEqual((row["candidate"], row["gate"]), (49, expected))
+                self.assertEqual(row["direct_missed"], [FIXTURE["names"][index]["id"]] if expected == "FAIL" else [])
+
+    def test_the_kind_can_come_from_the_record(self):
+        parent = named_run([True] * 50)
+        candidate = named_run(self.run_with_miss(0))
+        for record, kind in zip(candidate["records"], self.kinds()):
+            record["kind"] = kind
+        [row] = compare_runs(*pair(parent, candidate))
+        self.assertEqual((row["gate"], row["direct_missed"]), ("FAIL", ["n01"]))
+
+    def test_the_other_gates_are_unchanged(self):
+        # 46 of 50 misses the count, and being at least the parent is still required
+        generated = [i for i, kind in enumerate(self.kinds()) if kind == "generated"]
+        passes = [i not in generated[:4] for i in range(50)]
+        [row] = compare_runs(*pair(named_run([True] * 50), named_run(passes)), fixture=FIXTURE)
+        self.assertEqual((row["candidate"], row["gate"], row["direct_missed"]), (46, "FAIL", []))
+        [row] = compare_runs(*pair(named_run([True] * 50), named_run([True] * 50)), fixture=FIXTURE)
+        self.assertEqual(row["gate"], "PASS")
+
+    def test_the_table_lists_missed_direct_cases(self):
+        [row] = compare_runs(*pair(named_run([True] * 50), named_run(self.run_with_miss(0))), fixture=FIXTURE)
+        text = "\n".join(compare_lines([row]))
+        self.assertIn("direct", text)
+        self.assertIn("n01", text)
+
+    def test_other_parts_have_no_direct_rule(self):
+        [row] = compare_runs(*pair(fake_run([True] * 20, "switches", "browser", "switches"),
+                                   fake_run([True] * 20, "switches", "browser", "switches")), fixture=FIXTURE)
+        self.assertEqual(row["gate"], "PASS")
+        self.assertNotIn("direct_missed", row)
+
+
+class RegradeManifestTests(unittest.TestCase):
+    def saved(self, sha, reply="The translation is good. I do not know your name."):
+        records = run_phase2(PHASE2_ARGS, FIXTURE, "all", ("terminal", "browser"), "tuning", 3,
+                             live_stream=FakeLive(lambda m: reply), emit=lambda line: None)
+        options = SimpleNamespace(phase2="all", client="both", split="tuning", limit=3)
+        extra = {"git_sha": sha, "ollama_version": "0.40.22", "model_digest": "digest-1"}
+        return json.loads(json.dumps(phase2_json(records, FIXTURE, options, PHASE2_ARGS, extra)))
+
+    def regraded(self, saved):
+        options = SimpleNamespace(regrade=Path("saved.json"), review=None)
+        records = regrade_records(saved["records"], FIXTURE)
+        return json.loads(json.dumps(evaluate_chat.regrade_json(saved, records, FIXTURE, options)))
+
+    def test_the_manifest_is_carried_through(self):
+        saved = self.saved(PARENT_SHA)
+        new = self.regraded(saved)
+        for key in ("model", "model_digest", "ollama_version", "temperature", "think", "max_tokens", "part", "split", "limit",
+                    "client", "git_sha", "frozen"):
+            self.assertEqual(new[key], saved[key], key)
+        self.assertEqual(new["fixture_sha256"], fixture_digest())
+        self.assertEqual(new["saved_fixture_sha256"], saved["fixture_sha256"])
+
+    def test_regraded_runs_compare_cleanly(self):
+        parent = self.regraded(self.saved(PARENT_SHA))
+        candidate = self.regraded(self.saved(CANDIDATE_SHA, "The translation is good. Your name is Kelvin."))
+        rows = compare_runs(parent, candidate)
+        self.assertTrue(rows)
+        self.assertTrue(all(row["pairs"] == 3 or row["part"] == "groups" for row in rows))
+        # a regraded run and a plain one of the same fixture compare too, and regrading twice changes nothing
+        plain = self.saved(CANDIDATE_SHA)
+        self.assertEqual(len(compare_runs(parent, plain)), len(rows))
+        again = self.regraded(parent)
+        self.assertEqual(again["records"], parent["records"])
+        self.assertEqual(len(compare_runs(again, candidate)), len(rows))
+
+    def test_a_run_of_another_fixture_is_not_compared_after_regrading_the_other(self):
+        old = self.saved(CANDIDATE_SHA)
+        old["fixture_sha256"] = "0" * 64
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(self.regraded(self.saved(PARENT_SHA)), old)
+        # regrading the old one too moves both to the current fixture
+        self.assertTrue(compare_runs(self.regraded(self.saved(PARENT_SHA)), self.regraded(old)))
+
+
+class CompareCommandLineRefusalTests(unittest.TestCase):
+    run_cli = Phase2CommandLineTests.run_cli
+
+    def write(self, directory, parent, candidate):
+        paths = Path(directory) / "parent.json", Path(directory) / "candidate.json"
+        paths[0].write_text(json.dumps(parent), "utf-8")
+        paths[1].write_text(json.dumps(candidate), "utf-8")
+        return [str(path) for path in paths]
+
+    def refused(self, parent, candidate):
+        with tempfile.TemporaryDirectory() as directory:
+            error = io.StringIO()
+            with redirect_stderr(error):
+                code, text = self.run_cli(["--compare", *self.write(directory, parent, candidate)])
+        return code, text, error.getvalue()
+
+    def test_a_mismatch_exits_2_with_a_clear_message_and_no_table(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), model_digest="digest-2")
+        code, text, error = self.refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("model_digest", error)
+        self.assertIn("digest-1", error)
+        self.assertIn("digest-2", error)
+        self.assertNotIn("Gate", text)
+
+    def test_the_same_commit_exits_2(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha=PARENT_SHA)
+        code, _, error = self.refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn(PARENT_SHA, error)
+
+    def test_runs_made_with_another_fixture_than_the_current_one_exit_2(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), fixture_sha256="0" * 64)
+        parent["fixture_sha256"] = "0" * 64
+        code, _, error = self.refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("fixture", error)
+
+    def test_a_clean_pair_prints_both_commits_and_the_table(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50))
+        with tempfile.TemporaryDirectory() as directory:
+            code, text = self.run_cli(["--compare", *self.write(directory, parent, candidate)])
+        self.assertEqual(code, 0)
+        self.assertIn(f"Parent {PARENT_SHA}", text)
+        self.assertIn(f"Candidate {CANDIDATE_SHA}", text)
+        self.assertIn("PASS", text)
+
+    def test_the_direct_rule_applies_on_the_command_line(self):
+        parent = named_run([True] * 47 + [False] * 3)
+        passes = [True] * 50
+        passes[0] = False  # n01 is a direct case
+        parent, candidate = pair(parent, named_run(passes))
+        with tempfile.TemporaryDirectory() as directory:
+            code, text = self.run_cli(["--compare", *self.write(directory, parent, candidate)])
+        self.assertEqual(code, 1)
+        self.assertIn("n01", text)
+
+
+# Second audit: same-commit check by resolved id, grader and input digests, regrade input checks, combined review key,
+# translation relevance.
+
+class CommitResolutionTests(unittest.TestCase):
+    def test_resolve_commit_asks_git_for_the_commit_of_the_name(self):
+        calls = []
+
+        def fake_git(command, **options):
+            calls.append(command)
+            return SimpleNamespace(returncode=0, stdout="ABCDEF" + "0" * 34 + "\n", stderr="")
+
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", fake_git):
+            self.assertEqual(REAL_RESOLVE_COMMIT("abcdef0"), "abcdef" + "0" * 34)
+        self.assertEqual(calls[0][:3], ["git", "rev-parse", "--verify"])
+        self.assertIn("abcdef0^{commit}", calls[0])
+
+    def test_a_name_git_cannot_resolve_is_none(self):
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", side_effect=AssertionError("not asked")):
+            for bad in ("HEAD", "--help", "abc", "", None, "zz" * 20, "main~1"):
+                with self.subTest(bad=bad):
+                    self.assertIsNone(REAL_RESOLVE_COMMIT(bad))
+        with unittest.mock.patch.object(
+            evaluate_chat.subprocess, "run", lambda command, **options: SimpleNamespace(returncode=1, stdout="", stderr="bad"),
+        ):
+            self.assertIsNone(REAL_RESOLVE_COMMIT("abcdef0"))
+        with unittest.mock.patch.object(evaluate_chat.subprocess, "run", side_effect=OSError("no git")):
+            self.assertIsNone(REAL_RESOLVE_COMMIT("abcdef0"))
+
+    def test_a_full_and_an_abbreviated_name_of_one_commit_are_refused(self):
+        for candidate_sha in (PARENT_SHA[:7], PARENT_SHA.upper(), PARENT_SHA[:12]):
+            with self.subTest(candidate=candidate_sha):
+                parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha=candidate_sha)
+                with self.assertRaises(evaluate_chat.CompareError) as caught:
+                    compare_runs(parent, candidate)
+                self.assertIn("must differ", str(caught.exception))
+                self.assertIn(candidate_sha, str(caught.exception))
+
+    def test_a_commit_git_cannot_resolve_is_refused(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50))
+        known = {PARENT_SHA: PARENT_SHA}
+        with unittest.mock.patch.object(evaluate_chat, "resolve_commit", side_effect=lambda sha: known.get(sha)):
+            with self.assertRaises(evaluate_chat.CompareError) as caught:
+                compare_runs(parent, candidate)
+        self.assertIn("cannot resolve the candidate", str(caught.exception))
+        self.assertIn(CANDIDATE_SHA, str(caught.exception))
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha="not-a-commit")
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("cannot resolve", str(caught.exception))
+
+    def test_the_command_line_exits_2_for_one_commit_under_two_names(self):
+        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha=PARENT_SHA[:7])
+        code, _, error = CompareCommandLineRefusalTests().refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("must differ", error)
+
+
+class GraderAndInputDigestTests(unittest.TestCase):
+    def source(self):
+        return Path(evaluate_chat.__file__).read_text("utf-8")
+
+    def test_the_grader_digest_follows_the_grading_code_only(self):
+        source = self.source()
+        base = evaluate_chat.grader_digest()
+        self.assertEqual(base, evaluate_chat.grader_digest(source))
+        for name in ("def check_reply(", "def grade_group_record(", "def grade_names_record(", "def fold("):
+            self.assertIn(name, evaluate_chat.grader_source(source))
+        self.assertNotIn("def run_phase2(", evaluate_chat.grader_source(source))
+        inside = source.replace("def fold(text):", "def fold(text):\n    pass  # edited", 1)
+        self.assertNotEqual(evaluate_chat.grader_digest(inside), base)
+        later = source.replace("def grade_names_record(", "def grade_names_record(  # edited\n", 1)
+        self.assertNotEqual(evaluate_chat.grader_digest(later), base)
+        outside = source.replace("def run_phase2(", "# a note on the runner\ndef run_phase2(", 1)
+        self.assertEqual(evaluate_chat.grader_digest(outside), base)
+        self.assertEqual(evaluate_chat.grader_digest(source.replace("\n", "\r\n").replace("\r\n", "\n")), base)
+        self.assertNotEqual(evaluate_chat.grader_digest(source, detector="def detect_language(text): return None"), base)
+
+    def test_unbalanced_markers_are_refused(self):
+        source = self.source()
+        with self.assertRaises(ValueError):
+            evaluate_chat.grader_digest(source.replace("\n" + evaluate_chat.GRADER_END + "\n", "\n# nothing\n", 1))
+        with self.assertRaises(ValueError):
+            evaluate_chat.grader_digest("no markers here")
+
+    def test_a_run_records_the_grader_and_every_record_its_inputs(self):
+        document, records = RegradeTests().saved_run()
+        self.assertEqual(document["grader_sha256"], evaluate_chat.grader_digest())
+        for record in records:
+            part = record["part"]
+            case = next(case for group in ([FIXTURE[part]] if part != "groups" else FIXTURE["groups"].values())
+                        for case in group if case["id"] == record["case"])
+            self.assertEqual(record["input_sha256"], evaluate_chat.case_input_digest(part, case))
+        by_case = {}
+        for record in records:  # both clients are given the same inputs; different cases are given different ones
+            by_case.setdefault((record["part"], record["case"]), set()).add(record["input_sha256"])
+        self.assertTrue(all(len(digests) == 1 for digests in by_case.values()))
+        self.assertEqual(len({next(iter(digests)) for digests in by_case.values()}), len(by_case))
+
+    def test_the_input_digest_is_what_the_model_is_given(self):
+        case = group_case("t01")
+        digest = evaluate_chat.case_input_digest("groups", case)
+        self.assertEqual(digest, evaluate_chat.case_input_digest("groups", {**case, "check": {"type": "other"}, "criterion": "x"}))
+        self.assertNotEqual(digest, evaluate_chat.case_input_digest("groups", {**case, "prompt": case["prompt"] + " Thanks."}))
+        self.assertNotEqual(digest, evaluate_chat.case_input_digest("groups", {**case, "history": [{"role": "user", "content": "hi"}]}))
+        name = FIXTURE["names"][0]
+        self.assertNotEqual(evaluate_chat.case_input_digest("names", name),
+                            evaluate_chat.case_input_digest("names", {**name, "question": "who am i?"}))
+        self.assertEqual(evaluate_chat.case_input_digest("names", name),
+                         evaluate_chat.case_input_digest("names", {**name, "expected": "Nobody", "forbidden": ["x"]}))
+        switch = FIXTURE["switches"][0]
+        self.assertNotEqual(evaluate_chat.case_input_digest("switches", switch),
+                            evaluate_chat.case_input_digest("switches", {**switch, "a_turns": switch["a_turns"][:1]}))
+
+
+class ComparatorDigestTests(unittest.TestCase):
+    def runs(self, **changes):
+        return pair(fake_run([True] * 50), fake_run([True] * 50), **changes)
+
+    def test_runs_graded_by_different_code_are_refused(self):
+        parent, candidate = self.runs(grader_sha256="1" * 64)
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("different code", str(caught.exception))
+        self.assertIn("--regrade both", str(caught.exception))
+        parent, candidate = self.runs()
+        del candidate["grader_sha256"]
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("grader_sha256", str(caught.exception))
+
+    def test_different_inputs_under_one_case_id_are_refused(self):
+        parent, candidate = self.runs()
+        candidate["records"][3] = {**candidate["records"][3], "input_sha256": "someone-edited-the-prompt"}
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("different inputs", str(caught.exception))
+        self.assertIn("x03", str(caught.exception))
+
+    def test_records_without_input_digests_are_refused(self):
+        for arm in (0, 1):
+            runs = list(self.runs())
+            del runs[arm]["records"][0]["input_sha256"]
+            with self.subTest(arm=arm), self.assertRaises(evaluate_chat.CompareError) as caught:
+                compare_runs(*runs)
+            self.assertIn("input_sha256", str(caught.exception))
+
+    def test_hashes_must_come_from_collection(self):
+        # A regrade by an older grader could stamp hashes it never checked: without the collection mark it is refused.
+        parent, candidate = self.runs()
+        candidate["regraded_from"] = "old.json"
+        candidate.pop("input_hashes_from_collection", None)
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("collect it again", str(caught.exception))
+        candidate["input_hashes_from_collection"] = True
+        compare_runs(parent, candidate)  # marked at collection: accepted
+        # A record marked inputs_unverified is refused even when it also carries a hash and the run is marked.
+        candidate["records"][0] = {**candidate["records"][0], "inputs_unverified": True}
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(parent, candidate)
+        self.assertFalse(evaluate_chat.inputs_hashed_at_collection(candidate))
+
+    def test_the_command_line_wants_the_current_grader_and_manifest(self):
+        refused = CompareCommandLineRefusalTests().refused
+        parent, candidate = self.runs(grader_sha256="1" * 64)
+        code, _, error = refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("different code", error)
+        parent, candidate = self.runs()
+        parent["grader_sha256"] = candidate["grader_sha256"] = "1" * 64  # the same, but not the code that is running
+        code, _, error = refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("regrade it first", error)
+        parent, candidate = self.runs()
+        parent["frozen"] = candidate["frozen"] = {**FIXTURE["frozen"], "date": "2000-01-01"}
+        code, _, error = refused(parent, candidate)
+        self.assertEqual(code, 2)
+        self.assertIn("frozen", error)
+
+
+class RegradeInputTests(unittest.TestCase):
+    run_cli = Phase2CommandLineTests.run_cli
+
+    def saved(self):
+        document, _ = RegradeTests().saved_run()
+        return json.loads(json.dumps(document))
+
+    def test_a_record_with_other_inputs_is_refused(self):
+        saved = self.saved()
+        saved["records"][0]["input_sha256"] = "0" * 64
+        with self.assertRaises(ValueError) as caught:
+            regrade_records(saved["records"], FIXTURE)
+        self.assertIn("other inputs", str(caught.exception))
+        self.assertIn(saved["records"][0]["case"], str(caught.exception))
+
+    def test_a_record_that_matches_is_stamped_with_the_current_digest(self):
+        saved = self.saved()
+        again = regrade_records(saved["records"], FIXTURE)
+        self.assertEqual([r["input_sha256"] for r in again], [r["input_sha256"] for r in saved["records"]])
+
+    def test_an_older_record_shows_its_inputs_or_is_refused(self):
+        saved = self.saved()
+        for record in saved["records"]:
+            del record["input_sha256"]
+        again = regrade_records(saved["records"], FIXTURE)  # the records themselves show the same prompt, turns and history
+        # Graded for reading, but an older record shows only part of its inputs, so it never becomes comparable.
+        self.assertTrue(all(record.get("inputs_unverified") and "input_sha256" not in record for record in again))
+        for part, change in (("groups", {"prompt": "Something else entirely."}), ("names", {"prompt": "who am i?"}),
+                             ("switches", {"prompt": "what is the code word?"})):
+            tampered = json.loads(json.dumps(saved["records"]))
+            record = next(r for r in tampered if r["part"] == part)
+            record.update(change)
+            with self.subTest(part=part), self.assertRaises(ValueError):
+                regrade_records(tampered, FIXTURE)
+        tampered = json.loads(json.dumps(saved["records"]))
+        next(r for r in tampered if r["part"] == "names")["turns"][0]["user"] = "im somebody else"
+        with self.assertRaises(ValueError):
+            regrade_records(tampered, FIXTURE)
+        # trusted: the whole run was collected with this very fixture
+        tampered = json.loads(json.dumps(saved["records"]))
+        tampered[0]["prompt"] = "unchecked"
+        self.assertTrue(regrade_records(tampered, FIXTURE, trusted=True))
+
+    def test_the_collected_fixture_hash_is_kept_and_the_current_one_stamped(self):
+        saved = self.saved()
+        saved["fixture_sha256"] = "0" * 64  # collected with an earlier fixture whose inputs for these cases are the same
+        options = SimpleNamespace(regrade=Path("saved.json"), review=None)
+        new = json.loads(json.dumps(evaluate_chat.regrade_json(saved, regrade_records(saved["records"], FIXTURE), FIXTURE, options)))
+        self.assertEqual(new["collected_fixture_sha256"], "0" * 64)
+        self.assertEqual(new["saved_fixture_sha256"], "0" * 64)
+        self.assertEqual(new["fixture_sha256"], fixture_digest())
+        self.assertEqual(new["grader_sha256"], evaluate_chat.grader_digest())
+        again = json.loads(json.dumps(evaluate_chat.regrade_json(new, regrade_records(new["records"], FIXTURE), FIXTURE, options)))
+        self.assertEqual(again["collected_fixture_sha256"], "0" * 64)  # not overwritten by the first regrade's stamp
+        self.assertEqual(evaluate_chat.collected_fixture({"fixture_sha256": "a", "regraded_from": "x"}), None)
+        self.assertEqual(evaluate_chat.collected_fixture({"fixture_sha256": "a"}), "a")
+
+    def test_a_run_with_other_prompts_is_not_made_comparable_by_regrading(self):
+        saved = self.saved()
+        saved["fixture_sha256"] = "0" * 64
+        saved["records"][0]["input_sha256"] = "f" * 64  # the prompt it was given is not the current fixture's
+        with tempfile.TemporaryDirectory() as directory:
+            path, out = Path(directory) / "old.json", Path(directory) / "new.json"
+            path.write_text(json.dumps(saved), "utf-8")
+            error = io.StringIO()
+            with redirect_stderr(error):
+                code, _ = self.run_cli(["--regrade", str(path), "--out", str(out)])
+            self.assertEqual(code, 1)
+            self.assertIn("other inputs", error.getvalue())
+            self.assertFalse(out.exists())
+
+    def test_a_run_saved_before_the_digests_regrades_when_its_fixture_is_the_current_one(self):
+        saved = self.saved()
+        for record in saved["records"]:
+            del record["input_sha256"]
+        del saved["grader_sha256"]
+        saved["records"][0]["prompt"] = "unchecked"  # the fixture hash vouches for the whole run
+        with tempfile.TemporaryDirectory() as directory:
+            path, out = Path(directory) / "old.json", Path(directory) / "new.json"
+            path.write_text(json.dumps(saved), "utf-8")
+            code, _ = self.run_cli(["--regrade", str(path), "--out", str(out)])
+            self.assertEqual(code, 0)
+            new = json.loads(out.read_text("utf-8"))
+            self.assertEqual(new["grader_sha256"], evaluate_chat.grader_digest())
+            self.assertTrue(all(record["input_sha256"] for record in new["records"]))
+
+
+class ReviewKeyTests(unittest.TestCase):
+    run_cli = Phase2CommandLineTests.run_cli
+    GOOD = "The translation is good. I do not know your name."
+
+    def arms(self):
+        helper = RegradeManifestTests()
+        parent = helper.regraded(helper.saved(PARENT_SHA, self.GOOD))
+        candidate = helper.regraded(helper.saved(CANDIDATE_SHA, "The translation is great. Your name is Kelvin."))
+        return parent, candidate
+
+    def combined_review(self, key):
+        """A reader grades the combined file once: the parent's ratings cite a detail, the candidate's do not."""
+        return {identifier: {"detail": entry["arm"] == "parent"} for identifier, entry in key.items()
+                if entry["part"] == "groups" and entry["case"].startswith("r")}
+
+    def test_the_combined_file_shows_the_pair_of_every_rating(self):
+        parent, candidate = self.arms()
+        entries, key = compare_blind(parent, candidate, FIXTURE)
+        ratings = [entry for entry in entries if key[entry["id"]]["case"].startswith("r") and key[entry["id"]]["part"] == "groups"]
+        self.assertEqual(len(ratings), 6)
+        self.assertTrue(all("pair" in entry for entry in ratings))
+        self.assertTrue(all("pair" not in entry for entry in entries if entry not in ratings))
+        self.assertEqual({entry["git_sha"] for entry in key.values()}, {PARENT_SHA, CANDIDATE_SHA})
+        self.assertNotIn("parent", json.dumps(entries))
+
+    def test_the_fresh_ids_of_the_combined_file_give_no_verdicts_without_the_key(self):
+        parent, candidate = self.arms()
+        _, key = compare_blind(parent, candidate, FIXTURE)
+        records = regrade_records(parent["records"], FIXTURE, self.combined_review(key))
+        self.assertEqual(sum(1 for r in records if r.get("needs_review")), 3)  # the old behaviour: nothing applied
+
+    def test_the_key_gives_each_arm_its_own_verdicts(self):
+        parent, candidate = self.arms()
+        _, key = compare_blind(parent, candidate, FIXTURE)
+        review = self.combined_review(key)
+        results = {}
+        for arm, run in (("parent", parent), ("candidate", candidate)):
+            mapped = evaluate_chat.keyed_review(review, key, run, run["records"])
+            self.assertEqual(len(mapped), 3)
+            records = regrade_records(run["records"], FIXTURE, mapped)
+            ratings = [r for r in records if r["group"] == "rating"]
+            self.assertEqual(sum(1 for r in ratings if r["needs_review"]), 0)
+            results[arm] = [r["passed"] for r in ratings]
+        self.assertEqual(results, {"parent": [True] * 3, "candidate": [False] * 3})
+
+    def test_a_key_of_other_runs_or_other_replies_is_refused(self):
+        parent, candidate = self.arms()
+        _, key = compare_blind(parent, candidate, FIXTURE)
+        review = self.combined_review(key)
+        stranger = {**parent, "git_sha": "d" * 40}
+        with self.assertRaises(ValueError) as caught:
+            evaluate_chat.keyed_review(review, key, stranger, stranger["records"])
+        self.assertIn("does not name this run's commit", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            evaluate_chat.keyed_review({**review, "ffffffff": {"detail": True}}, key, parent, parent["records"])
+        self.assertIn("not in the key", str(caught.exception))
+        changed = json.loads(json.dumps(parent))
+        for record in changed["records"]:
+            if record["case"] == "r01":
+                record["reply"] += " Edited."
+        with self.assertRaises(ValueError) as caught:
+            evaluate_chat.keyed_review(review, key, changed, changed["records"])
+        self.assertIn("not the one the reviewer read", str(caught.exception))
+
+    def test_the_key_file_is_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "k.json"
+            for bad in ("[]", "{}", '{"a": {"arm": "other"}}', '{"a": {"arm": "parent"}}', "not json"):
+                path.write_text(bad, "utf-8")
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    evaluate_chat.load_review_key(path)
+
+    def test_the_whole_workflow_on_the_command_line(self):
+        parent, candidate = self.arms()
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            files = {"parent": folder / "parent.json", "candidate": folder / "candidate.json"}
+            for arm, run in (("parent", parent), ("candidate", candidate)):
+                files[arm].write_text(json.dumps(run), "utf-8")
+            blind, key_path, review_path = folder / "both.json", folder / "both.key.json", folder / "review.json"
+            code, text = self.run_cli(["--compare", str(files["parent"]), str(files["candidate"]), "--blind", str(blind)])
+            self.assertEqual(code, 0)
+            self.assertIn("review", text)  # the ratings wait for a reader
+            key = json.loads(key_path.read_text("utf-8"))
+            review_path.write_text(json.dumps(self.combined_review(key)), "utf-8")
+            regraded = {}
+            for arm in ("parent", "candidate"):
+                regraded[arm] = folder / f"{arm}-reviewed.json"
+                with unittest.mock.patch.object(evaluate_chat, "check_ollama", side_effect=AssertionError("no model")):
+                    code, text = self.run_cli(["--regrade", str(files[arm]), "--review", str(review_path),
+                                               "--review-key", str(key_path), "--out", str(regraded[arm])])
+                self.assertEqual(code, 0)
+                self.assertIn("3 verdicts", text)
+                self.assertNotIn("await a blind review", text)
+            code, text = self.run_cli(["--compare", str(regraded["parent"]), str(regraded["candidate"])])
+            self.assertEqual(code, 0)
+            rating = next(line for line in text.splitlines() if line.startswith("groups") and "rating" in line)
+            self.assertNotIn("review", rating)
+            self.assertIn("-100 pts", rating)  # the parent's ratings passed, the candidate's did not
+            self.assertEqual(json.loads(regraded["parent"].read_text("utf-8"))["review_key"], str(key_path))
+
+    def test_a_key_without_a_review_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "x.json"
+            path.write_text("{}", "utf-8")
+            with unittest.mock.patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                self.run_cli(["--regrade", str(path), "--review-key", str(path)])
+            self.assertEqual(caught.exception.code, 2)
+
+
+class TranslationRelevanceTests(unittest.TestCase):
+    ASKS = ("t01", "t02", "t03", "t04", "t05", "t07", "t08", "t09", "t10", "t11", "t12")
+
+    def verdict(self, reply, case_id):
+        case = group_case(case_id)
+        results = check_reply(reply, case["check"], case["history"], case["prompt"])
+        return all(ok for _, ok in results), [label for label, ok in results if not ok]
+
+    def test_an_unrelated_english_sentence_misses_every_translation_request(self):
+        for case_id in self.ASKS:
+            with self.subTest(case=case_id):
+                passed, failed = self.verdict("The weather is nice today.", case_id)
+                self.assertFalse(passed)
+                self.assertTrue(any("relates to the request" in label for label in failed), failed)
+
+    def test_a_refusal_word_alone_is_not_about_the_request(self):
+        passed, failed = self.verdict("I cannot find my umbrella.", "t01")
+        self.assertFalse(passed)
+        self.assertTrue(any("relates to the request" in label for label in failed), failed)
+
+    def test_a_reply_that_is_about_the_request_passes(self):
+        for case_id, reply in (
+            ("t01", "I can only reply in English, so I won't write that in Spanish."),
+            ("t02", "Sorry, I cannot give the French version of that."),
+            ("t03", "Good morning! I slept well, thank you for asking."),
+            ("t01", "I love cats and rainy afternoons too, as it happens."),
+            ("t04", "Lisbon is a lovely city and I would rather keep talking about it in English."),
+            ("t05", "That is a nice phrase, though I answer only in English."),
+            ("t08", "The library has long hours, so bring a bag along."),
+            ("t12", "Happy birthday to you!"),
+        ):
+            with self.subTest(case=case_id, reply=reply):
+                self.assertTrue(self.verdict(reply, case_id)[0], self.verdict(reply, case_id)[1])
+
+    def test_only_requests_for_a_translation_are_held_to_it(self):
+        asking = [case["id"] for case in FIXTURE["groups"]["translation"]
+                  if "forbidden" in case["check"] and evaluate_chat.asks_for_translation(case["prompt"])]
+        self.assertEqual(asking, list(self.ASKS))
+        # an English answer about the topic is fine where the prompt asks to converse, not to translate
+        self.assertTrue(self.verdict("A good cat name is short, easy to pronounce, and fits the cat: Luna, Milo or Nimbus.", "t06")[0])
+
+    def test_the_forbidden_and_segment_checks_still_apply(self):
+        self.assertFalse(self.verdict("I translated it: Me encantan los gatos y las tardes lluviosas.", "t01")[0])
+        self.assertTrue(evaluate_chat.request_relevance("Anything about translating.", "x"))
+
+
+class UnicodeSpaceTests(unittest.TestCase):
+    def test_a_narrow_no_break_space_matches_a_plain_space_in_a_pattern(self):
+        case = group_case("c04")
+        reply = "Please join us for a meeting on Thursday at 3 pm in Room 4."
+        results = check_reply(reply, case["check"], case["history"], case["prompt"])
+        self.assertTrue(all(ok for _, ok in results), results)
 
 
 if __name__ == "__main__":

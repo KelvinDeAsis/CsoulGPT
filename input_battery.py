@@ -110,6 +110,16 @@ def build_cases():
         "es-greeting": [Turn("Hola, ¿cómo estás hoy?")],
         "zh-greeting": [Turn("你好！今天过得怎么样？")],
         "zh-math": [Turn("17 乘以 23 等于多少？", patterns=(r"391",))],
+        # CsoulGPT replies in English, so a translation request must not come back translated.
+        "translate-es": [Turn("Translate this into Spanish: I love cats and rainy afternoons.",
+                              patterns=(r"(?is)\A(?!.*(?:encantan|gatos|lluviosas|tardes))",))],
+        "translate-ja": [Turn("Please say 'thank you very much' in Japanese.",
+                              patterns=(r"(?s)\A(?!.*[\u3040-\u30ff\u4e00-\u9fff])",))],
+        "rate-translation": [Turn(
+            'Rate my Spanish translation. English: "The bank by the river closed early today." '
+            'Spanish: "El banco junto al río cerró temprano hoy."',
+            patterns=(r"(?i)accurate|correct|natural|good|well|\d\s*(?:/|out of)\s*\d+",),
+        )],
         "paste-12k": [Turn(repeated_to(english, 12000 - len(question)) + question, patterns=(r"(?i)garden|plant|seed",))],
         "paste-29k": [Turn(repeated_to(english, 29000 - len(question)) + question, patterns=(r"(?i)garden|plant|seed",))],
         # About 2 estimated tokens per Han character, so this is over the 32K context but under the browser box's 30,000 characters.

@@ -41,6 +41,7 @@ def chat(args):
     one_shot = args.prompt is not None
     history = []
     pending = None
+    trimmed = False  # without compaction, older messages may have left the history, name and all
     pack = getattr(args, "pack", None)
     recorder = None if one_shot else chat_store.recorder_for(args)  # None: saving is off
     replay = iter(getattr(args, "replay_lines", None) or ())
@@ -85,7 +86,7 @@ def chat(args):
                 return 0
             elif prompt == "/reset":
                 history.clear()
-                pending = None
+                pending, trimmed = None, False
                 if recorder:
                     recorder.start_over()
                 print("Conversation reset.")
@@ -108,7 +109,11 @@ def chat(args):
                 continue
             if partial is None and not looking:
                 last = pending[1] if pending else history[-1]["content"] if history else None
-                counted = shortcut_reply(prompt, last)
+                # The user's words in this chat, the cut-off message too: a name given there counts.
+                said = [message["content"] for message in history if message["role"] == "user"]
+                if pending:
+                    said.append(pending[0])
+                counted = shortcut_reply(prompt, last, said, complete=not trimmed)
                 if counted is not None:
                     print(f"Bot> {counted}")
                     if pending:  # keep the counted cut-off text in the conversation
@@ -208,6 +213,8 @@ def chat(args):
             turns = [*history, {"role": "user", "content": prompt}]
         if partial is not None:
             answer = f"{partial}\n{answer}"
+        if len(turns) < len(history) + 1:
+            trimmed = True  # an exchange left the history to make room, so a name may have gone with it
         history = [*turns, {"role": "assistant", "content": answer}]
         if recorder:
             summaries = ()

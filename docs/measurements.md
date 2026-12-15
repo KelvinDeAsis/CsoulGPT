@@ -662,6 +662,47 @@ python -B .\evaluate_chat.py
 python -B .\evaluate_chat.py --drift 10
 ```
 
+## Conversation follow-through (December 16, 2026)
+
+Phase 2 recognizes the speaker and follows the current request (see [usage](usage.md#your-name)). All runs used `lfm2.5:8b` with thinking on, Ollama 0.40.22, an RTX 4060 Ti (8 GB), in one batch on December 16, 2026. The parent arm is `0d8648e`: the branch's runner and fixture with the product files of `main` (`51ce40a`). The candidate is `1168a11`. Later commits changed only graders, docs and two detector paths that no measured input reaches (checked: no frozen case, 24-case prompt, battery, drift, repeat or name-gap input triggers both the translation and the rating detector).
+
+**Frozen Phase 2 cases** (`--phase2 all`, temperature 0, both splits, frozen before product edits; graded by the final grader with `--regrade`; rating details read blind by a separate model that did not know the arm). Counts, then the paired difference with its bootstrap 95% interval:
+
+| Group | Bar | `main` | Branch | Difference |
+| --- | --- | ---: | ---: | --- |
+| Names, terminal | ≥ 47/50 and every direct case | 39/50 | 49/50 | +20 pts [+10, +32] |
+| Names, browser | ≥ 47/50 and every direct case | 39/50 | 49/50 | +20 pts [+10, +32] |
+| Chat switches, each client | 0 borrowed names | 17/20, 0 borrowed | 17/20, 0 borrowed | 0 |
+| Rating (screen and blind detail) | ≥ 18/20 | 2/20 | 12/20 | +50 pts [+30, +70] |
+| Correction | ≥ 18/20 | 18/20 | 18/20 | 0 |
+| Format | ≥ 18/20 | 20/20 | 20/20 | 0 |
+| Translation requests | ≥ 18/20 | 10/20 | 16/20 | +30 pts [+10, +50] |
+
+- Every direct name question passed through the fixed reply. The one names miss on the branch, n45 (“Introduce me to a friend of yours, using my name.”), got “My name is CsoulGPT, and this is my friend Tomás.”
+- Chat switches: no name or code word from the other chat appeared in any reply. The three misses on both versions were replies that did not say the name is unknown: “Who am I?” got “I am an AI language model developed by NVIDIA.”, plus “I don’t know.” and “I don't remember any prior messages from this conversation.”
+- Translation: two branch misses were the curt “I cannot translate.” (under the 4-word minimum). “In Spanish, please: what is the capital of Japan?” got a Spanish answer on both versions, and a grammar question about “Yo estoy cansado” missed its point on both.
+- Rating and translation fall short of the 18/20 bar, though both gains exclude zero. Not tuned on the holdout; recorded as open in [decisions](kelvin/decisions.md).
+- Disclosed: an audit quoted holdout case t02, and the grader fix for a narrow no-break space in “Room 4” was found on holdout case c04. Both changes apply to both versions.
+
+**24-case evaluation** (`evaluate_chat.py`, temperature 0): the two transcripts were identical. 24 cases, 33 replies, 0 generation failures, 17 of 18 checks (case 22, as on `main`).
+
+**Drift** (`--drift 10`, temperature 0.7). Off-language replies the detector labelled, out of 10: translation request 1 (`main`, plus 7 more English sentences quoting the Spanish) vs 0 (branch, every reply declined in English). Foreign history 2 vs 4 and Spanish prompt 0 vs 1. Those requests are byte-identical between versions, so the differences are sampling noise.
+
+**Repeats** (`--repeats 10`): 170 follow-ups each; `main` 0 exact and 0 near, branch 2 exact (a list of cat names asked twice) and 1 near. The requests are byte-identical between versions, so this is sampling noise at temperature 0.7.
+
+**Input battery** (43 cases): `main` 41/43 (translate-es translated; story truncated), branch 40/43 (markdown, name-count, story). Each new branch failure ran 10 more times on both versions: markdown passed 1 of 10 on `main` and 4 of 10 on the branch (its requests are identical), and name-count 7 of 10 and 9 of 10.
+
+**Name gap** (`--name-recall 50 --name-gap`, model-only diagnostic, unchanged from earlier phases): `main` 48 of 50 and the branch 46 of 50 named Riley; every completed run did (48/48 and 46/46). The rest (2 and 4) stopped at the 400-word essay turn, which hit the token limit before the name question. Those requests are identical on both versions.
+
+**Compaction**: the 500 requests of the compaction evaluation (2 depths × 50 seeds × 5 questions) are byte-identical to `main`; a 5-seed smoke run on the branch ran without failures: at ~48K tokens, compaction answered 4 of 4 early facts against 0 of 4 without it, and at ~24K 3 of 4 against 1 of 4 (cold summary wait median 93.8 s at 48K).
+
+**Other checks.** 1,118 Python unit tests ran with 2 skipped; all 40 Node tests passed. A guard test runs 91 trigger phrases with 20,000 spaces, tabs or repeats; the slowest took 0.34 s.
+
+```powershell
+python -B .\evaluate_chat.py --phase2 all --out <run.json>
+python -B .\evaluate_chat.py --compare <parent.json> <candidate.json> --blind <both.json>
+```
+
 ## Benchmark (November 30, 2026)
 
 Measured on November 30, 2026, with an RTX 4060 Ti (8 GB) and Ollama 0.40.19. Each value is the median of the per-run medians from three consecutive runs:

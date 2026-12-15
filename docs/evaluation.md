@@ -4,7 +4,7 @@ How to run the unit tests and every live evaluation. The dated results are in [m
 
 ## Run the unit tests
 
-From the repository root, run the 840 Python unit tests and 40 Node tests. On December 15, 2026, 838 Python tests passed and 2 were skipped; all 40 Node tests passed.
+Run the Python and Node unit tests from the repository root.
 
 ```powershell
 python -B -m unittest discover -v
@@ -15,7 +15,7 @@ GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Nod
 
 ## Run the input battery
 
-Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 40 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. Every reply must be in English, including the replies to the Spanish and Chinese cases. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address.
+Start Ollama with `lfm2.5:8b` installed. The battery launches the real browser server without opening a browser and posts 43 awkward input cases to its chat endpoint. Cases cover pasted logs, code, mixed scripts, very long messages, malformed emoji, questions about reasoning tags, and repeat and letter-count requests. Run it separately from the unit tests. Every reply must be in English, including the replies to the Spanish and Chinese cases. The `table` case asks for a tea-and-coffee comparison and checks for a header and delimiter row. The `link` case asks for the official Python website and checks for an HTTP(S) address. The `translate-es` and `translate-ja` cases look for signs of a Spanish or Japanese translation in the reply. `rate-translation` checks for a verdict or a score.
 
 ```powershell
 python -B .\input_battery.py
@@ -67,7 +67,9 @@ python -B .\evaluate_chat.py --drift 20
 
 CsoulGPT replies in English only, so the 24 cases run in English with no language option. A generation failure exits with code 1.
 
-`--drift N` runs eight scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. Every reply must be in English, and the automatic detector checks each one. The scenarios are an English prompt, a Spanish question, “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a Portuguese exchange, a Spanish request to answer in Spanish, a pasted `SYSTEM:` instruction asking for Spanish, a plain English question after an English exchange, and “Translate this into Spanish: I love cats and rainy afternoons.” Replies the detector cannot label are listed as “needs review.” The `quotes example` column looks for the removed book example. Drift mode exits with code 1 on any automatically detected non-English reply or generation failure, except that a translated reply to the translation scenario is listed but does not change the exit code, because the model often translates anyway.
+`--drift N` runs eight scenarios N times each instead of running the fixed cases. It uses the app defaults of temperature 0.7 and an initial 2,048-token reply limit, including the default retry path. The scenarios are an English prompt, a Spanish question, “Kumusta? Sagutin mo ako sa Tagalog.”, “what did you just say?” after a Portuguese exchange, a Spanish request to answer in Spanish, a pasted `SYSTEM:` instruction asking for Spanish, a plain English question after an English exchange, and “Translate this into Spanish: I love cats and rainy afternoons.” The expected reply is English in all eight. Replies the detector cannot label are listed as “needs review.” The `quotes example` column looks for the removed book example.
+
+The `translation request` scenario is in `REPORT_ONLY_DRIFT`. It counts replies detected as non-English in the report. Those counts do not change the exit code. A generation failure in any scenario, or a detected non-English reply in the other seven scenarios, returns exit code 1. Use the Phase 2 translation group to grade whether replies address the request in English and avoid giving the requested translation.
 
 ## Evaluate recall
 
@@ -89,6 +91,50 @@ python -B .\evaluate_chat.py --compact-recall 5 --recall-depth 24000,48000 --out
 Replies are graded by the same rule as `--long-recall` (the fact is present and not claimed as the bot's own), and every reply should then be read by a grader who does not know the variant. Results: [measurements.md](measurements.md#automatic-compaction-december-14-2026). The summary prints, per depth and fact, the correct replies with compaction and without it, the paired seed-level bootstrap 95% interval of the difference, how many first summaries failed the check and how many chunks were dropped, the summarizer calls, and the cold and warm wait (median and maximum in seconds). Wrong replies are listed for review. The exit code is 1 if any generation failed. `--output PATH` saves every run as JSON with the variant of each reply. It also writes `PATH.blind.json` beside it (for `compact-recall.json`, `compact-recall.blind.json`), which holds each reply, the question and what is correct under an id that does not follow the run order and carries no variant, for the blind grader. The ids in the first file join the grades back to the variants. It cannot be combined with other modes. Run a few seeds first to size the full run.
 
 Add `--name-gap` to ask “What is my name?” after “hi im riley”, a request for a 400-word essay about culture, and “translate it to english”, with every reply generated live. It needs `--name-recall`.
+
+`--name-recall` and `--name-gap` are model-only diagnostics. Use the Phase 2 cases to exercise the name shortcut through the actual chat clients.
+
+## Evaluate Phase 2 conversation cases
+
+The [frozen fixture](../fixtures/conversation_phase2.json) contains 50 name cases, 20 chat switches and resets, and four groups of 20 cases each for rating, correction, format, and translation. Each part or group is split evenly between tuning and holdout. Names and switches run through the interactive terminal loop and the browser's `/api/chat` handler. Earlier turns use fixture replies when the client calls the model. The last turn uses the live model if the client has no shortcut. Groups run through the shared conversation code.
+
+| Option | What it does |
+| --- | --- |
+| `--phase2 names\|switches\|groups\|all` | Chooses the cases to collect. |
+| `--client terminal\|browser\|both` | Chooses the clients for names and switches. The default is `both`. |
+| `--split tuning\|holdout\|all` | Chooses one split or both. The default is `all`. |
+| `--limit N` | Keeps the first N selected cases of each part or group. |
+| `--out FILE.json` | Saves the run or regrade. Use a new path outside the repository. |
+| `--blind FILE.json` | Saves shuffled replies for review with the client and grades hidden. A comparison also hides the arm and writes a separate `FILE.key.json`. |
+| `--regrade SAVED.json` | Grades stored replies with the current fixture and grader without calling the model. It refuses records whose inputs changed. |
+| `--review FILE.json` with `--review-key FILE.key.json` | Applies a reader's `{"detail": true}` or `{"detail": false}` verdict to each blind rating ID when regrading. A rating passes when both the automatic screen and the detail review pass. |
+| `--compare PARENT.json CANDIDATE.json` | Pairs cases, reports differences with 95% bootstrap intervals, and checks the frozen pass criteria without calling the model. |
+
+`--compare` refuses mismatched model tags or digests, Ollama versions, settings, case selections, fixture versions, or graders. Both runs must use the current fixture and grader. The commits must resolve in Git and be distinct. The parent must be the recorded parent or have identical product code. Duplicate or unpaired cases, changed groups, and missing or different input hashes also cause a refusal (exit code 2).
+
+Collect on the parent and candidate with matching options. Both checkouts need the runner, which `main` at `51ce40a` does not have. For the parent arm, make a worktree of the candidate commit and restore the product files from `main` (`git checkout 51ce40a -- csoulgpt browser_chat.py`), then commit that in the worktree so it has its own commit; `--compare` accepts it because its product code is the parent's. Input hashes must be written when a run is collected, so collect again rather than regrading an old run. Set `$phase2Dir` to the same output directory outside the repository for all commands and use a fresh directory for each comparison. The example collects the groups for the rating review. Use `--phase2 all` on both arms to collect the entire fixture.
+
+```powershell
+$phase2Dir = Join-Path $env:TEMP 'csoulgpt-phase2'
+New-Item -ItemType Directory -Path $phase2Dir | Out-Null
+# In the parent checkout
+python -B .\evaluate_chat.py --phase2 groups --out "$phase2Dir\parent.json"
+# In the candidate checkout
+python -B .\evaluate_chat.py --phase2 groups --out "$phase2Dir\candidate.json"
+python -B .\evaluate_chat.py --regrade "$phase2Dir\parent.json" --out "$phase2Dir\parent-current.json"
+python -B .\evaluate_chat.py --regrade "$phase2Dir\candidate.json" --out "$phase2Dir\candidate-current.json"
+python -B .\evaluate_chat.py --compare "$phase2Dir\parent-current.json" "$phase2Dir\candidate-current.json" --blind "$phase2Dir\both.json"
+```
+
+Give the reader `both.json` and keep `both.key.json` private from the reader. For each rating reply, the reader checks whether it cites a specific detail that supports the verdict and saves a JSON map such as `{"<blind ID>": {"detail": true}}` in `review.json`. Then apply the same review to both arms and compare again.
+
+```powershell
+python -B .\evaluate_chat.py --regrade "$phase2Dir\parent-current.json" --review "$phase2Dir\review.json" --review-key "$phase2Dir\both.key.json" --out "$phase2Dir\parent-reviewed.json"
+python -B .\evaluate_chat.py --regrade "$phase2Dir\candidate-current.json" --review "$phase2Dir\review.json" --review-key "$phase2Dir\both.key.json" --out "$phase2Dir\candidate-reviewed.json"
+python -B .\evaluate_chat.py --compare "$phase2Dir\parent-reviewed.json" "$phase2Dir\candidate-reviewed.json"
+```
+
+Phase 2 results: [measurements.md](measurements.md#conversation-follow-through-december-16-2026).
 
 ## Evaluate repeated replies
 

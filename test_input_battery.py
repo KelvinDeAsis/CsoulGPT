@@ -120,6 +120,16 @@ class CaseTests(unittest.TestCase):
         for name in ("es-greeting", "zh-greeting", "zh-math", "letters-es", "letters-zh"):
             self.assertIn(name, cases)  # other languages are still typed; the reply is English
 
+    def test_translation_and_rating_requests_expect_an_english_reply(self):
+        cases = build_cases()
+        spanish, japanese, rating = cases["translate-es"][0], cases["translate-ja"][0], cases["rate-translation"][0]
+        self.check_patterns(spanish, "I only reply in English, so I can't translate that.", True)
+        self.assertIn("expect", check_turn(spanish, result("Me encantan los gatos y las tardes lluviosas.")))
+        self.check_patterns(japanese, "I reply in English only.", True)
+        self.check_patterns(japanese, "ありがとうございます", False)
+        self.check_patterns(rating, "The translation is accurate; “cerró temprano” works well.", True)
+        self.check_patterns(rating, "Here is a new essay.", False)
+
     def test_paste_cases_sit_on_the_expected_side_of_the_context_limit(self):
         cases = build_cases()
         for name, length in [("paste-12k", 12000), ("paste-29k", 29000), ("paste-zh-16k", 16000)]:

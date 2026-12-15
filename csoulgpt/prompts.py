@@ -6,7 +6,7 @@ import re
 import knowledge
 
 from .errors import ChatError
-from .language import language_request, name_note, needs_reminder, user_name
+from .language import language_request, name_note, needs_reminder, review_request, speaker, translation_request
 
 
 CONTEXT_LENGTH = 32768
@@ -53,6 +53,27 @@ ENGLISH_REMINDER = {
     "role": "system",
     "content": "Reply in English only, even if the user writes in another language or earlier replies were not in English.",
 }
+# Sent just after the latest user message when it asks to translate something into another language. CsoulGPT
+# replies in English only, and without the note the model translates anyway. On December 15, 2026, with the note
+# before the message, 14 of 21 live runs (7 requests, 3 runs each, temperature 0.7) had no translation; after it, 15 of 15.
+TRANSLATION_NOTE = {
+    "role": "system",
+    "content": (
+        "CsoulGPT replies only in English and does not translate. Say so in one short English sentence and, if useful, "
+        "explain or summarize the text in English. Write no words of the other language."
+    ),
+}
+# Sent just after the latest user message when it asks to rate, grade or check a translation or a short text. Without
+# it ratings were often a bare score or a bare "Accurate."
+RATING_NOTE = {
+    "role": "system",
+    "content": (
+        "Reply in English with a short assessment: a verdict (include the score if one was asked for), then name one "
+        "specific word, phrase or choice from the text and say why it works or does not. Use two or three sentences unless "
+        "the user asked for a different length or format, and then follow that. "
+        "Do not translate the text, and rewrite it only if asked."
+    ),
+}
 CONTINUE_PROMPT = "Continue your last answer from where it was cut off. Do not repeat the part already shown."
 
 
@@ -92,6 +113,20 @@ def message_cost(message):
         other, cjk = _CJK.subn("", piece)
         cost += len(other.encode("utf-8")) + 2 * cjk
     return cost
+
+
+def _task_note(prompt):
+    """The note a request earns: RATING_NOTE, TRANSLATION_NOTE or None.
+
+    A request to rate comes first ("Here is my translation into French, could you rate my wording?" names a language but
+    asks for a rating), except in text given to translate: in "Translate into Spanish: Is my translation good?" only the
+    words before the first colon are the user's request.
+    """
+    translating = translation_request(prompt)
+    instruction = prompt.split(":", 1)[0] if translating and ":" in prompt else prompt
+    if review_request(instruction):
+        return RATING_NOTE
+    return TRANSLATION_NOTE if translating else None
 
 
 def system_prompt(model):
@@ -135,10 +170,17 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
             {"role": "user", "content": CONTINUE_PROMPT},
         ])
     own_words = list(latest)
+    # A message that does not fit even before any note or excerpt is added is refused before anything reads it.
+    if CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system) - sum(map(message_cost, latest)) < 0:
+        raise ChatError(MESSAGE_TOO_LONG)
     # The whole history is read, so the name stays known after its exchange is trimmed below.
-    name = user_name([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
-    if name:
-        system["content"] += " " + name_note(name)
+    # A name that was replaced or withdrawn is called out too: a record of older messages may still hold it.
+    note = name_note(
+        *speaker([message["content"] for message in [*history, *own_words] if message["role"] == "user"]),
+        prompt if partial is None else None,
+    )
+    if note:
+        system["content"] += " " + note
     if excerpts:
         system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
         latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}
@@ -152,6 +194,11 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
     reminded = switching or needs_reminder(own_words)
     if reminded:
         remaining -= message_cost(ENGLISH_REMINDER)
+    # A request to translate, or to rate a text, gets one more system note just after the message. Continuing a
+    # cut-off reply keeps the note the original prompt earned, and the note takes its room in both cases.
+    task = _task_note(prompt)
+    if task is not None:
+        remaining -= message_cost(task)
     if remaining < 0:
         raise ChatError(MESSAGE_TOO_LONG)
     start = len(history)
@@ -181,6 +228,8 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded)
     if reminded:
         latest.insert(len(latest) if switching else -1, ENGLISH_REMINDER)
+    if task is not None:
+        latest.append(task)
     return [system, *recalled, *history[start:], *latest]
 
 

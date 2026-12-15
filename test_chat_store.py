@@ -990,6 +990,105 @@ class TerminalChatTests(TempDirTests):
         self.assertEqual(fresh.summarizer.calls, [])
         self.assertTrue(view.summaries)
 
+    def test_a_name_question_is_answered_without_the_model_even_on_the_first_turn(self):
+        sent, output, _ = self.run_chat(["what's my name?", "/exit"], terminal_args(chats=self.dir))
+        self.assertEqual(sent, [])
+        self.assertIn("Bot> I don't know your name yet.\n", output)
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"]], ["what's my name?", "I don't know your name yet."])
+        self.assertEqual([m["truncated"] for m in saved["messages"][1:]], [False])
+
+    def test_the_name_given_in_this_chat_is_answered_without_the_model(self):
+        sent, output, _ = self.run_chat(
+            ["im kelvin", "write an essay", "whats my name?", "what's your name?", "/exit"], terminal_args(chats=self.dir),
+            ["Nice to meet you!", "An essay."],
+        )
+        self.assertEqual(sent, ["im kelvin", "write an essay"])
+        self.assertIn("Bot> Your name is Kelvin.\n", output)
+        self.assertIn("Bot> I'm CsoulGPT.\n", output)
+        (saved,) = self.saved()
+        self.assertEqual(
+            [m["content"] for m in saved["messages"]],
+            ["im kelvin", "Nice to meet you!", "write an essay", "An essay.", "whats my name?", "Your name is Kelvin.",
+             "what's your name?", "I'm CsoulGPT."],
+        )
+
+    def test_a_fixed_name_reply_is_saved_once_and_kept_for_the_next_request(self):
+        sent, _, _ = self.run_chat(["hi im ana", "what's my name?", "thanks", "/exit"], terminal_args(chats=self.dir), ["Hi Ana!", "Welcome."])
+        self.assertEqual(sent, ["hi im ana", "thanks"])
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in self.messages[-1] if m["role"] != "system"],
+            [("user", "hi im ana"), ("assistant", "Hi Ana!"), ("user", "what's my name?"), ("assistant", "Your name is Ana."),
+             ("user", "thanks")],
+        )
+        (saved,) = self.saved()
+        self.assertEqual(len(saved["messages"]), 6)
+
+    def test_a_fixed_name_reply_is_not_saved_without_saving(self):
+        sent, output, _ = self.run_chat(["im kelvin", "whats my name?", "/exit"], terminal_args(), ["Hi!"])
+        self.assertIn("Bot> Your name is Kelvin.", output)
+        self.assertFalse(self.dir.exists())
+
+    def test_a_correction_changes_the_fixed_reply_and_a_withdrawal_clears_it(self):
+        _, output, _ = self.run_chat(
+            ["im kelvin", "actually call me Kel", "what's my name?", "my name isn't Kel", "what's my name?", "/exit"],
+            terminal_args(chats=self.dir), ["Hi!", "Okay.", "Noted."],
+        )
+        self.assertIn("Bot> Your name is Kel.\n", output)
+        self.assertIn("Bot> I don't know your name yet.\n", output)
+        self.assertNotIn("Kelvin.\n", output.replace("Hi!", ""))
+
+    def test_reset_forgets_the_name(self):
+        sent, output, _ = self.run_chat(
+            ["im kelvin", "/reset", "what's my name?", "/exit"], terminal_args(chats=self.dir), ["Hi!"],
+        )
+        self.assertEqual(sent, ["im kelvin"])
+        self.assertIn("Bot> I don't know your name yet.", output)
+        self.assertEqual(sorted(len(chat["messages"]) for chat in self.saved()), [2, 2])
+
+    def test_a_wider_question_still_goes_to_the_model(self):
+        sent, _, _ = self.run_chat(
+            ["I'm Dana and I have two cats", "my name and how many cats?", "who am I?", "/exit"], terminal_args(chats=self.dir),
+            ["Hi", "Dana, two", "Dana"],
+        )
+        self.assertEqual(sent, ["I'm Dana and I have two cats", "my name and how many cats?", "who am I?"])
+
+    def test_the_name_in_a_cut_off_message_counts_before_it_is_continued(self):
+        sent, output, _ = self.run_chat(
+            ["im kelvin, write a long story", "what's my name?", "/exit"], terminal_args(chats=self.dir), [None],
+        )
+        self.assertEqual(sent, ["im kelvin, write a long story"])
+        self.assertIn("Bot> Your name is Kelvin.\n", output)
+        (saved,) = self.saved()
+        self.assertEqual(
+            [m["content"] for m in saved["messages"]], ["im kelvin, write a long story", "Part", "what's my name?", "Your name is Kelvin."],
+        )
+        self.assertEqual([m["truncated"] for m in saved["messages"] if m["role"] == "assistant"], [True, False])
+
+    def test_a_continued_reply_is_not_taken_for_a_name_question(self):
+        sent, _, _ = self.run_chat(["what's my name please, in a long story", "/continue", "/exit"], terminal_args(), [None, "end"])
+        self.assertEqual(len(sent), 2)
+
+    def test_a_lookup_is_not_answered_by_a_fixed_reply(self):
+        with patch("local_chat.knowledge.lookup", return_value=[]):
+            sent, _, _ = self.run_chat(["/lookup what's my name?", "/exit"], terminal_args(chats=self.dir, pack=None), ["No idea"])
+        self.assertEqual(len(sent), 1)
+
+    def test_an_unknown_name_is_not_claimed_when_older_messages_were_trimmed(self):
+        long_reply = "word " * 40000
+        _, output, _ = self.run_chat(
+            ["im kelvin", "write a very long essay", "tell me more", "what's my name?", "/exit"], terminal_args(),
+            ["Hi", long_reply, "More", "Kelvin, I think"],
+        )
+        self.assertNotIn("I don't know your name yet.", output)
+
+    def test_an_unknown_name_is_claimed_in_a_compacting_chat_with_the_whole_history(self):
+        _, output, _ = self.run_chat(
+            ["tell me a fact", "what's my name?", "/exit"], terminal_args(chats=self.dir, compact=True, compaction_cache=SummaryCache()),
+            ["A fact."],
+        )
+        self.assertIn("Bot> I don't know your name yet.", output)
+
 
 class BrowserTests(TempDirTests):
     HOST = "127.0.0.1:8000"
@@ -1528,6 +1627,84 @@ class BrowserTests(TempDirTests):
         self.assertEqual(args.summarizer.calls, [])
         self.assertEqual(len(args.compaction_cache), 0)
         self.assertEqual(chat_store.load_chat(self.dir, saved["id"]), saved)
+
+    def post_fixed(self, payload, args=None):
+        """Post a request that must not reach the model; return its events."""
+        with patch("browser_chat.stream_reply", side_effect=AssertionError("the model was called")):
+            status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args)
+        self.assertEqual(status, 200)
+        return [json.loads(line) for line in content.splitlines()]
+
+    NAMED = [
+        {"role": "user", "content": "hi im kelvin"}, {"role": "assistant", "content": "Hi Kelvin!"},
+        {"role": "user", "content": "write an essay"}, {"role": "assistant", "content": "An essay."},
+    ]
+
+    def test_a_name_question_is_answered_without_the_model_even_on_the_first_turn(self):
+        events = self.post_fixed({"prompt": "what's my name?"})
+        self.assertEqual(events[0], {"text": "I don't know your name yet."})
+        saved = chat_store.load_chat(self.dir, events[-1]["chat"])
+        self.assertEqual([m["content"] for m in saved["messages"]], ["what's my name?", "I don't know your name yet."])
+
+    def test_the_name_in_the_pages_history_is_answered_without_the_model(self):
+        events = self.post_fixed({"prompt": "whats my name?", "history": self.NAMED})
+        self.assertEqual(events[0], {"text": "Your name is Kelvin."})
+        saved = chat_store.load_chat(self.dir, events[-1]["chat"])
+        self.assertEqual([m["content"] for m in saved["messages"]], ["whats my name?", "Your name is Kelvin."])
+        events = self.post_fixed({"prompt": "what's your name?", "history": self.NAMED})
+        self.assertEqual(events[0], {"text": "I'm CsoulGPT."})
+
+    def test_a_corrected_or_withdrawn_name_is_read_in_order(self):
+        history = [*self.NAMED, {"role": "user", "content": "actually call me Kel"}, {"role": "assistant", "content": "Okay."}]
+        self.assertEqual(self.post_fixed({"prompt": "what's my name?", "history": history})[0], {"text": "Your name is Kel."})
+        history += [{"role": "user", "content": "my name isn't Kel"}, {"role": "assistant", "content": "Okay."}]
+        self.assertEqual(self.post_fixed({"prompt": "what's my name?", "history": history})[0], {"text": "I don't know your name yet."})
+
+    def test_a_different_chat_starts_with_no_name(self):
+        first = self.post_fixed({"prompt": "what's my name?", "history": self.NAMED, "chat": "20260101-000000-aaaaaa"})
+        self.assertEqual(first[0], {"text": "Your name is Kelvin."})
+        second = self.post_fixed({"prompt": "what's my name?", "chat": "20260101-000000-bbbbbb"})
+        self.assertEqual(second[0], {"text": "I don't know your name yet."})
+        self.assertEqual(sorted(self.files()), ["20260101-000000-aaaaaa.json", "20260101-000000-bbbbbb.json"])
+
+    def test_a_retried_name_question_replaces_its_saved_reply(self):
+        payload = {"prompt": "what's my name?", "chat": "20260101-000000-aaaaaa", "turn": "t1"}
+        self.post_fixed(payload)
+        self.post_fixed(payload)
+        saved = chat_store.load_chat(self.dir, "20260101-000000-aaaaaa")
+        self.assertEqual([m["content"] for m in saved["messages"]], ["what's my name?", "I don't know your name yet."])
+
+    def test_a_fixed_name_reply_is_not_saved_without_saving(self):
+        events = self.post_fixed({"prompt": "what's my name?"}, args=self.args(chats=None))
+        self.assertEqual(events, [{"text": "I don't know your name yet."}, {"done": True}])
+        self.assertFalse(self.dir.exists())
+
+    def test_an_unknown_name_is_not_claimed_when_the_page_left_out_older_messages(self):
+        def stream(*_, **__):
+            yield "Model reply"
+
+        with patch("browser_chat.stream_reply", side_effect=stream) as sent:
+            status, _, content = self.request(
+                "POST", "/api/chat", {"prompt": "what's my name?", "history": self.NAMED[2:], "history_offset": 2},
+            )
+        self.assertEqual(sent.call_count, 1)
+        self.assertEqual(json.loads(content.splitlines()[0]), {"text": "Model reply"})
+        # The name is still answered when the page does hold it.
+        events = self.post_fixed({"prompt": "what's my name?", "history": self.NAMED, "history_offset": 0})
+        self.assertEqual(events[0], {"text": "Your name is Kelvin."})
+
+    def test_wider_questions_a_continuation_and_a_lookup_go_to_the_model(self):
+        for payload in (
+            {"prompt": "my name and how many cats?", "history": self.NAMED},
+            {"prompt": "who am I?", "history": self.NAMED},
+            {"prompt": "what's my name?", "history": self.NAMED, "partial": "Your na"},
+        ):
+            with self.subTest(payload=payload):
+                events = self.post(payload, chunks=("Model reply",))
+                self.assertEqual(events[0], {"text": "Model reply"})
+        with patch("browser_chat.lookup", return_value=[]):
+            events = self.post({"prompt": "what's my name?", "history": self.NAMED, "lookup": True}, chunks=("Model reply",))
+        self.assertIn({"text": "Model reply"}, events)
 
 
 class CommandLineTests(TempDirTests):

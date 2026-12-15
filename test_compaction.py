@@ -22,8 +22,8 @@ from csoulgpt.compaction import (
 from csoulgpt.errors import ChatError, ReplyCancelled
 from csoulgpt.language import language_request, name_note, needs_reminder, user_name
 from csoulgpt.prompts import (
-    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, _build_messages,
-    lookup_messages, message_cost, system_prompt,
+    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, RATING_NOTE, TRANSLATION_NOTE,
+    _build_messages, lookup_messages, message_cost, system_prompt,
 )
 
 
@@ -160,7 +160,7 @@ class LegacyEquivalenceTests(unittest.TestCase):
                 history.append({"role": "assistant", "content": unit * (size // 15 + 1)})
             for prompt, partial, excerpts in (
                 ("What is my name?", None, ""), ("Keep going", "A cut-off reply", ""),
-                ("Translate this into Spanish: good morning", None, ""), ("Reply in Chinese please", None, ""),
+                ("Say good morning to me", None, ""), ("Reply in Chinese please", None, ""),
                 ("Who wrote it?", None, "[1] Title: some text"),
             ):
                 yield history, prompt, partial, excerpts
@@ -825,13 +825,25 @@ class MemoryMessageTests(unittest.TestCase):
         view = prepare(history, 0, args=arguments())
         for prompt, partial in (
             ("Keep going", "A cut-off reply"), ("Reply in Spanish please", None), ("Hola", None),
-            ("Translate this into Spanish: good morning", None),
+            ("Say good morning to me", None),
         ):
             with self.subTest(prompt=prompt):
                 with_memory = _build_messages(history, prompt, 2048, partial, model=MODEL, memory=view)
                 legacy = legacy_build_messages(history[-2:], prompt, 2048, partial, model=MODEL)
                 self.assertEqual(with_memory[0], legacy[0])
                 self.assertEqual(with_memory[-(len(legacy) - 1):], legacy[1:])
+
+    def test_a_translation_request_keeps_its_note_just_after_the_message(self):
+        history = conversation_of(30)
+        view = prepare(history, 0, args=arguments())
+        for prompt in ("Translate this into Spanish: good morning", "Rate my Spanish translation of that."):
+            with self.subTest(prompt=prompt):
+                note = TRANSLATION_NOTE if prompt.startswith("Translate") else RATING_NOTE
+                with_memory = _build_messages(history, prompt, 2048, None, model=MODEL, memory=view)
+                legacy = legacy_build_messages(history[-2:], prompt, 2048, None, model=MODEL)
+                self.assertEqual(with_memory[0], legacy[0])
+                self.assertEqual(with_memory[-2:], [legacy[-1], note])
+                self.assertEqual(with_memory.count(note), 1)
 
     def test_the_memory_only_takes_what_is_left(self):
         history = conversation_of(30)
@@ -912,6 +924,84 @@ class MemoryMessageTests(unittest.TestCase):
         messages = _build_messages(history, "Hello", 2048, None, model=MODEL, memory=view)
         self.assertIn("Reply in English only", messages[-2]["content"])
         self.assertLessEqual(sum(message_cost(message) for message in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+
+
+class NameOutranksMemoryTests(unittest.TestCase):
+    """A pinned fact or summary may hold an older name; the name the user holds now is the one the model is told."""
+
+    def covered(self, *statements, count=30):
+        """A long history whose user messages 0, 4, 8... start with these statements, all inside the compacted part."""
+        args = arguments()
+        history = conversation_of(count)
+        for place, statement in enumerate(statements):
+            history[4 * place]["content"] = statement + " " + history[4 * place]["content"]
+        view = prepare(history, 0, args=args)
+        self.assertGreater(view.floor(len(history)), 4 * len(statements))
+        return history, view
+
+    def request(self, history, view, prompt="What is my name?"):
+        return _build_messages(history, prompt, 2048, None, model=MODEL, memory=view)
+
+    def test_a_later_name_outranks_the_one_pinned_before_it(self):
+        history, view = self.covered("Remember: my name is Jo.", "Remember: call me Ana.")
+        messages = self.request(history, view)
+        memory = messages[1]["content"]
+        self.assertIn("- Remember: my name is Jo.", memory)
+        self.assertIn("- Remember: call me Ana.", memory)
+        self.assertLess(memory.index("my name is Jo"), memory.index("call me Ana"))
+        system = messages[0]["content"]
+        self.assertTrue(system.startswith(system_prompt(MODEL) + " " + name_note("Ana")))
+        self.assertEqual(system, system_prompt(MODEL) + " " + name_note("Ana", ("Jo",)))
+        self.assertIn("out of date", system)
+
+    def test_a_withdrawn_name_is_called_out_though_a_pin_still_holds_it(self):
+        history, view = self.covered("Remember: call me Jo.", "Remember: my name isn't Jo.")
+        messages = self.request(history, view)
+        self.assertIn("- Remember: call me Jo.", messages[1]["content"])
+        system = messages[0]["content"]
+        self.assertEqual(system, system_prompt(MODEL) + " " + name_note(None, ("Jo",)))
+        self.assertNotIn("is named", system)
+
+    def test_a_name_in_a_pin_alone_is_still_told_to_the_model(self):
+        history, view = self.covered("Remember: my name is Jo.")
+        self.assertEqual(self.request(history, view)[0]["content"], system_prompt(MODEL) + " " + name_note("Jo"))
+
+    def test_a_summary_that_holds_an_older_name_is_outranked_too(self):
+        history = conversation_of(30)
+        history[0]["content"] = "Call me Jo. " + history[0]["content"]
+        history[6]["content"] = "Actually call me Ana. " + history[6]["content"]
+        view = prepare(history, 0, args=arguments(FakeSummarizer("The user said their name is Jo.")))
+        self.assertTrue(view.summaries)
+        messages = self.request(history, view)
+        self.assertIn("name is Jo", messages[1]["content"])
+        self.assertEqual(messages[0]["content"], system_prompt(MODEL) + " " + name_note("Ana", ("Jo",)))
+
+    def test_a_withdrawal_overrides_a_summary_whose_introduction_is_out_of_view(self):
+        history = conversation_of(30)
+        history[0]["content"] = "Jo wrote the report. " + history[0]["content"]  # so the summary below passes the check
+        view = prepare(history, 0, args=arguments(FakeSummarizer("The user's name is Jo.")))
+        self.assertTrue(view.summaries)
+        self.assertNotIn("name", " ".join(message["content"] for message in history[:view.floor(len(history))]).lower())
+        messages = self.request(history, view, "My name isn't Jo")
+        self.assertIn("name is Jo", messages[1]["content"])
+        self.assertEqual(messages[0]["content"], system_prompt(MODEL) + " " + name_note(None, ("Jo",)))
+        self.assertIn("Ignore it wherever it appears in earlier messages or notes", messages[0]["content"])
+        self.assertNotIn("is named", messages[0]["content"])
+
+    def test_a_withdrawal_in_a_covered_message_overrides_a_summary_too(self):
+        history = conversation_of(30)
+        history[0]["content"] = "Jo wrote the report. " + history[0]["content"]
+        history[4]["content"] = "Remember: my name isn't Jo. " + history[4]["content"]
+        view = prepare(history, 0, args=arguments(FakeSummarizer("The user's name is Jo.")))
+        self.assertGreater(view.floor(len(history)), 4)
+        messages = self.request(history, view, "hello")
+        self.assertEqual(messages[0]["content"], system_prompt(MODEL) + " " + name_note(None, ("Jo",)))
+
+    def test_no_name_ever_given_leaves_the_request_as_it_was(self):
+        history, view = self.covered("Remember: my number is 47.", "Remember: the deadline is on the 5th.")
+        for prompt in ("What is my name?", "hello"):
+            messages = self.request(history, view, prompt)
+            self.assertEqual(messages[0], {"role": "system", "content": system_prompt(MODEL)})
 
 
 class StoredSummaryTests(unittest.TestCase):

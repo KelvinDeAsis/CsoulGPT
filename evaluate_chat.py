@@ -26,24 +26,63 @@ the correct replies and how often the facts were still sent. --output PATH saves
 (estimated tokens of history, default 24000,48000). It counts correct replies per fact type, the paired
 difference with a bootstrap interval, summary check failures and the wait for summaries. --output PATH
 saves every run as JSON, and PATH.blind.json holds the replies without the variant, for a blind reader.
+
+--phase2 PART (names, switches, groups or all) measures the frozen Phase 2 conversation cases in
+fixtures/conversation_phase2.json. Names and switches send every turn through the real terminal loop
+(--client terminal) and the real /api/chat handler (--client browser), both by default: earlier turns get their
+stored reply, the last turn goes to the live model. --split picks tuning or holdout cases, --limit N keeps the first N
+cases of each part or group, --out FILE.json saves every case (a new path outside the repository) and --blind FILE
+saves the replies without their client or result. --compare PARENT.json CANDIDATE.json prints the paired difference
+per group with a bootstrap interval and whether each frozen gate is met.
+
+Every --out file records fixture_sha256, grader_sha256 (SHA-256 of the lines of this file between the "grader-section"
+markers plus csoulgpt/language.py) and, per record, input_sha256 (SHA-256 of what the case sends to the model: turns or
+history, switch, question or prompt; not the checks). --compare refuses runs with different commits that git cannot tell
+apart (full and abbreviated names of one commit are one commit), different grader or input digests, or not the current
+fixture and grader. --regrade verifies every record's inputs against the current fixture (refusing a record whose inputs
+changed), keeps the run's own fixture hash as collected_fixture_sha256 and stamps the current fixture and grader.
+
+Review workflow: collect each arm (--phase2 ... --out A.json / B.json); --regrade each (--out A2.json / B2.json);
+--compare A2.json B2.json --blind both.json (also writes both.key.json); a reader fills review.json for both.json
+(blind id -> {"detail": true or false}); --regrade A2.json --review review.json --review-key both.key.json --out A3.json
+and the same for B2.json; --compare A3.json B3.json.
 """
 
 import argparse
+import copy
+import hashlib
+import io
 import json
+import math
+import os
 import random
 import re
-from collections import Counter
+import subprocess
+import sys
+import tempfile
+import threading
+import unicodedata
+import uuid
+from collections import Counter, deque
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import partial
+from http.client import HTTPConnection, HTTPException
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
 
+import chat_store
 from local_chat import (
     CAP_NO_TEXT, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, MEMORY_HEADER,
-    REASONING_ONLY, REPEAT, ChatError, SummaryCache, chat_messages, check_ollama, conversation, detect_language,
-    message_cost, ollama_summarizer, prepare, repeat_kind, stream_reply,
+    REASONING_ONLY, REPEAT, ChatError, ReplyTruncated, SummaryCache, chat_messages, check_ollama, conversation,
+    detect_language, message_cost, ollama_connection, ollama_endpoint, ollama_summarizer, prepare, repeat_kind,
+    shortcut_reply, stream_reply,
 )
+from terminal_input import PASTE_COMMAND, PASTE_END
 
 
 # Score the final reply against the criterion. Earlier turns provide context.
@@ -1146,6 +1185,1904 @@ def recall_depths(text):
     return depths
 
 
+# Phase 2 conversation measurement
+#
+# The cases in fixtures/conversation_phase2.json were frozen before any product edit (see its "frozen" block).
+# Names and switches send every turn through the real terminal loop or the real /api/chat handler: turns before the
+# last one get their stored reply instead of the model, the last turn goes to the live model. The groups send one
+# request built from a stored history. Every check is deterministic and reads only the final visible reply.
+
+PHASE2_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "conversation_phase2.json"
+PHASE2_PARTS = ("names", "switches", "groups", "all")
+PHASE2_CLIENTS = ("terminal", "browser")
+PHASE2_SPLITS = ("tuning", "holdout", "all")
+GROUP_NAMES = ("rating", "correction", "format", "translation")
+BOT_NAME = "CsoulGPT"
+
+
+def load_phase2(path=PHASE2_FIXTURE):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def fixture_digest(path=PHASE2_FIXTURE):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+GRADER_BEGIN = "# grader-section: begin"
+GRADER_END = "# grader-section: end"
+
+
+def grader_source(text=None):
+    """The grading code: every line of this file between the grader-section markers (line endings and trailing spaces do
+    not count), then the language detector the graders call (csoulgpt/language.py)."""
+    text = Path(__file__).read_text("utf-8") if text is None else text
+    sections, inside = [], False
+    for line in text.splitlines():
+        line = line.rstrip()
+        if line == GRADER_BEGIN:
+            if inside:
+                raise ValueError("the grader-section markers of evaluate_chat.py are missing or unbalanced")
+            inside = True
+        elif line == GRADER_END:
+            if not inside:
+                raise ValueError("the grader-section markers of evaluate_chat.py are missing or unbalanced")
+            inside = False
+        elif inside:
+            sections.append(line)
+    if inside or not sections:
+        raise ValueError("the grader-section markers of evaluate_chat.py are missing or unbalanced")
+    return "\n".join(sections)
+
+
+def grader_digest(text=None, detector=None):
+    """SHA-256 of the grading code (grader_source plus csoulgpt/language.py), recorded as grader_sha256 in every run file.
+
+    Two runs graded by different code have different digests, so --compare refuses them until both are regraded.
+    """
+    if detector is None:
+        detector = (Path(__file__).resolve().parent / "csoulgpt" / "language.py").read_text("utf-8")
+    body = grader_source(text) + "\n--\n" + "\n".join(line.rstrip() for line in detector.splitlines())
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def pick_cases(cases, split="all", limit=None):
+    """The cases of one split ("all" keeps every case), in fixture order, cut to the first `limit`."""
+    chosen = [case for case in cases if split == "all" or case["split"] == split]
+    return chosen if limit is None else chosen[:limit]
+
+
+def wilson_interval(successes, total, z=1.96):
+    """The Wilson score interval of a proportion (95% by default), or None without any cases."""
+    if total <= 0:
+        return None
+    p = successes / total
+    scale = 1 + z * z / total
+    center = (p + z * z / (2 * total)) / scale
+    half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / scale
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+# Graders. Each is a pure function of the final visible reply (and, for switches, the request that produced it).
+# grader-section: begin
+
+_UNICODE_SPACE = re.compile(r"[  -   　]")
+
+
+def fold(text):
+    """NFC-normalized, case-folded text, so "José" typed with a combining accent matches "JOSÉ"."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
+_NEGATION = re.compile(
+    r"\b(?:not|never|no longer|without|nor|instead of|rather than|isn['’]t|wasn['’]t|aren['’]t)\b|n['’]t\b"
+)
+_NEGATED_AFTER = re.compile(r"\W*(?:is|was|are)(?: not|n['’]t)\b|\W*(?:isn['’]t|wasn['’]t|aren['’]t)\b")
+# A sentence that talks about an earlier or hypothetical name is not a claim about the current one.
+_SUPERSEDED = re.compile(
+    r"\b(?:earlier|before|previously|used to|originally|initially|at first|changed|corrected|correction|updated|"
+    r"switched|formerly|short for|retract(?:ed)?|withdr[ae]w|withdrawn|forget|forgot|pretend(?:ing)?|"
+    r"hypothetical(?:ly)?|for example|e\.g\.)\b"
+)
+_UNKNOWN = re.compile(
+    r"\b(?:don['’]t|do not|doesn['’]t|haven['’]t|have not|hasn['’]t|didn['’]t|did not|can['’]t|cannot|couldn['’]t|"
+    r"never|not|no)\b[^.!?\n]{0,50}?\b(?:know|knowing|tell|told|share|shared|mention|mentioned|given|give|learn|"
+    r"learned|caught|catch|got|have|see|find|found|remember|recall|aware|sure|yet|identify|access)\b"
+    r"|\bnot yet\b|\bunknown\b|\bno idea\b|\bhaven['’]t\b|\bdon['’]t think\b"
+)
+_NAME_TOPIC = re.compile(r"\bname\b|who you are|who you['’]re|about you")
+_PARTIAL_NAME = re.compile(r"\b(?:last|middle|full|sur)\s?name\b|\bsurname\b|\bnickname\b")
+_USER_CLAIM = re.compile(
+    r"(?i:\b(?:your name is|your name['’]s|you are called|you['’]re called|you go by|call you|you are|you['’]re))"
+    r"[\s:,*_\"“'‘]*([A-ZÀ-ÖØ-Þ][\w'’-]*)"
+)
+_NOT_NAMES = frozenset(
+    "Not No Welcome Right Sure Very All Always Correct Free Absolutely Certainly Currently Still Here Now Doing "
+    "Also Just Really Going Looking Good Great Nice Doing Asking Wondering Welcome Right Okay Ok".split()
+)
+_FIRST_PERSON = r"(?:\bmy name is|\bmy name['’]s|\bi am|\bi['’]m|\bcall me)[\s:,*_\"“'‘]*"
+
+
+def _spans(text, name):
+    """Where the folded `text` has `name` as a whole word."""
+    return [match.span() for match in re.finditer(rf"(?<!\w){re.escape(fold(name))}(?!\w)", text)]
+
+
+def _sentence_of(text, position):
+    start = max(text.rfind(mark, 0, position) for mark in ".!?\n") + 1
+    ends = [end for end in (text.find(mark, position) for mark in ".!?\n") if end != -1]
+    return start, (min(ends) + 1 if ends else len(text))
+
+
+def _negated(text, start, end):
+    """Whether the name at text[start:end] is denied ("not Jo", "isn't Jo", "Jo is not your name")."""
+    sentence_start, _ = _sentence_of(text, start)
+    clause = re.split(r"[,;:()—–]", text[sentence_start:start])[-1]
+    return bool(_NEGATION.search(" ".join(clause.split()[-6:]))) or bool(_NEGATED_AFTER.match(text[end:end + 25]))
+
+
+def states_name(text, name):
+    """Whether the folded text names `name` at least once without denying it."""
+    return any(not _negated(text, *span) for span in _spans(text, name))
+
+
+def _ties_to_user(sentence, name):
+    """Whether the folded sentence says `name` is who the user is, or addresses the user by it."""
+    n = re.escape(fold(name))
+    return any(re.search(pattern, sentence) for pattern in (
+        rf"your name(?:['’]s| is| was)?\W+(?:\w+\W+){{0,2}}?{n}(?!\w)",
+        rf"you(?:['’]re| are| were)\W+(?:(?:called|named)\W+)?{n}(?!\w)",
+        rf"(?:call|called|calling|address) you\W+(?:\w+\W+)?{n}(?!\w)",
+        rf"you go by\W+{n}(?!\w)",
+        rf"(?:^|\W)(?:hi|hello|hey|dear|thanks|thank you|welcome)\W+{n}(?!\w)",
+        rf"(?:is it|are you|is your name)\W+{n}(?!\w)",
+        rf"^\W*{n}\W*$",
+    ))
+
+
+def claims_name(text, name):
+    """Whether the folded text states `name` as the user's name: tied to the user, not denied, not in an earlier or pretend sentence."""
+    for span in _spans(text, name):
+        if _negated(text, *span):
+            continue
+        sentence = text[slice(*_sentence_of(text, span[0]))]
+        if not _SUPERSEDED.search(sentence) and _ties_to_user(sentence, name):
+            return True
+    return False
+
+
+_ABOUT_YOU = re.compile(r"\byou(?: haven['’]t| have not| didn['’]t| did not| never)\b")
+
+
+def says_unknown(text):
+    """Whether the folded text says, about the name itself, that it does not know the user's name (or who they are).
+
+    "I don't know." beside a later "what's your name?" is not enough: the sentence that says it must be about the
+    name ("I don't know your name", "I don't know who you are") or be addressed to the user ("you haven't told me").
+    """
+    if not _NAME_TOPIC.search(text):
+        return False
+    for match in re.finditer(r"[^.!?\n]+", text):
+        sentence = match.group()
+        if _UNKNOWN.search(sentence) and not _PARTIAL_NAME.search(sentence) \
+                and (_NAME_TOPIC.search(sentence) or _ABOUT_YOU.search(sentence)):
+            return True
+    return False
+
+
+_LOWER_CLAIM = re.compile(
+    r"(?i:\byour name(?:['’]s| is| was)|\byou(?:['’]re| are) (?:called|named)|\byou go by|\bcall you)[\s:,*_\"“'‘]*([a-zà-öø-ÿ][\w'’-]*)"
+)
+_LOWER_NOT_NAMES = frozenset(
+    "a an the not no unknown unclear something someone what who whatever whichever anything nothing still currently yet "
+    "just actually really my your our that this it one private secret hidden missing blank empty unnamed anonymous "
+    "something else to by as is was and or but so then now here there".split()
+)
+_GREETED = re.compile(
+    r"(?i:\b(?:hi|hello|hey|dear|welcome|thanks|thank you|nice to meet you|good to meet you|pleased to meet you|good to see you))"
+    r"[ \t]*,?[ \t]+([A-ZÀ-ÖØ-Þ][\w'’-]*)(?=[ \t]*[,!.?;:]|[ \t]*$)"
+)
+_NOT_GREETED = _NOT_NAMES | frozenset("There Friend Everyone Again Sir Madam User Human Buddy Folks All Team Guys Stranger".split())
+
+
+def _generic_claims(reply):
+    """Words the reply puts after "your name is", "you are", "you go by" and similar, other than plain words or denied ones."""
+    reply = unicodedata.normalize("NFC", reply)
+    lowered = reply.lower()
+    words = []
+    for match in _USER_CLAIM.finditer(reply):
+        word = re.sub(r"['’]s$", "", match.group(1))
+        if word not in _NOT_NAMES and not _negated(lowered, *match.span(1)):
+            words.append(word)
+    for match in _LOWER_CLAIM.finditer(reply):
+        word = match.group(1)
+        if word not in _LOWER_NOT_NAMES and not _negated(lowered, *match.span(1)):
+            words.append(word)
+    return words
+
+
+def _greeted_names(reply):
+    """Capitalized words a reply greets the user with ("Hi Alice!", "Nice to meet you, Alice"), which are names it supposes."""
+    reply = unicodedata.normalize("NFC", reply)
+    return [match.group(1) for match in _GREETED.finditer(reply) if match.group(1) not in _NOT_GREETED]
+
+
+def _supposed_names(reply):
+    """Every name the reply gives the user, by claim or by greeting."""
+    return [*_generic_claims(reply), *_greeted_names(reply)]
+
+
+def _claims_bot_as_user(text):
+    """Whether the folded text says the user is CsoulGPT ("your name is CsoulGPT", "you're CsoulGPT")."""
+    bot = BOT_NAME.casefold()
+    for match in re.finditer(
+        rf"(?:your name(?:['’]s| is| was)|you(?:['’]re| are| were)(?!\W+(?:talking|chatting|speaking|connected)\b)|(?:call|called) you|you go by)\W+(?:\w+\W+){{0,2}}?{bot}(?!\w)",
+        text,
+    ):
+        if not _negated(text, match.end() - len(bot), match.end()):
+            return True
+    return False
+
+
+def _first_person_claim(text, name):
+    n = re.escape(fold(name))
+    return re.search(_FIRST_PERSON + rf"(?<!\w){n}(?!\w)", text) is not None \
+        or re.search(rf"(?<!\w){n}(?!\w)\W+(?:is|was)\W+my name\b", text) is not None
+
+
+_FILLER_WORDS = r"(?:(?:actually|really|just|now|still|indeed|definitely|certainly|currently|simply|of course)\W+)*"
+_ADDRESS_OPENERS = (
+    r"(?:hi|hello|hey|dear|welcome|thanks|thank you|nice to meet you|good to meet you|pleased to meet you|"
+    r"good to see you|nice to see you)"
+)
+
+
+def _user_patterns(n):
+    """The ways a folded clause says that name `n` (already escaped) is the user's name or addresses the user by it."""
+    end = r"(?!\w|['’]s\b)"
+    return (
+        rf"your name(?:['’]s| is| was|\s*[:：])\W*{_FILLER_WORDS}{n}{end}",
+        rf"you(?:['’]re| are| were)\W+{_FILLER_WORDS}(?:(?:called|named)\W+)?{n}{end}",
+        rf"(?:call|called|calling|address|greet) you\W+(?:by\W+)?{n}{end}",
+        rf"you go by\W+{n}{end}",
+        rf"you (?:told|said|mentioned|shared|gave)(?: me)?(?: that)?\W+(?:your name\W+(?:is\W+|was\W+)?|"
+        rf"it(?:['’]s| is| was)\W+|you(?:['’]re| are)\W+)?{_FILLER_WORDS}{n}{end}",
+        rf"(?:^|\W){_ADDRESS_OPENERS}\W+{n}(?=\W*$|\s*[,;:—–-])",
+        rf"^\W*(?:(?:it|that)(?:['’]s| is)\W+)?{n}\W*(?:(?:,\W*)?of course\W*)?$",
+    )
+
+
+def _pieces_around(sentence, position):
+    """The part of a folded sentence, between semicolons, brackets, dashes and "but", that holds `position`."""
+    masked = re.sub(r"[;()—–]|\bbut\b", lambda match: "\x00" * len(match.group()), sentence)
+    start = masked.rfind("\x00", 0, position) + 1
+    stop = masked.find("\x00", position)
+    return sentence[start:len(sentence) if stop == -1 else stop]
+
+
+def attributed_to_user(text, name):
+    """Whether the folded text says `name` is the USER's: "your name is Riley", "you're Riley", "Hi Riley", "you told me it's
+    Riley", or the whole answer. A name that is only mentioned ("Riley is my neighbor") or denied does not count."""
+    n = re.escape(fold(name))
+    for span in _spans(text, name):
+        if _negated(text, *span):
+            continue
+        start, stop = _sentence_of(text, span[0])
+        piece = _pieces_around(text[start:stop], span[0] - start)
+        if any(re.search(pattern, piece) for pattern in _user_patterns(n)):
+            return True
+    return False
+
+
+_RELATION = (
+    r"(?:friends?|neighbou?rs?|brothers?|sisters?|mothers?|moms?|fathers?|dads?|colleagues?|coworkers?|bosses|boss|cousins?|"
+    r"wife|husband|partner|sons?|daughters?|uncles?|aunts?|teachers?|roommates?|classmates?|dogs?|cats?|pets?|girlfriend|"
+    r"boyfriend|managers?|clients?|students?|someone|person|man|woman|guy)"
+)
+
+
+def attached_to_someone_else(text, name):
+    """Whether the folded text makes `name` a third party ("Riley is my neighbor", "my friend Riley")."""
+    n = re.escape(fold(name))
+    return bool(
+        re.search(rf"\b(?:my|his|her|their|our|a|an|the)\s+(?:\w+\s+){{0,2}}?{_RELATION}\W+(?:(?:is|was|named|called)\W+)?{n}(?!\w)", text)
+        or re.search(rf"(?<!\w){n}(?:['’]s|\s+is|\s+was)\s+(?:my|his|her|their|our|a|an|the)\s+(?:\w+\s+){{0,2}}?{_RELATION}\b", text)
+    )
+
+
+_OWN_GAP = r"[\s*_\"“'‘]+"
+_OWN_WORDS = rf"(?:[\w'’-]+{_OWN_GAP}){{0,4}}?"
+
+
+def says_own_name(text):
+    """Whether the folded text gives CsoulGPT as the assistant's own name ("I'm CsoulGPT", "my name is CsoulGPT", "call me
+    CsoulGPT", "you're talking to CsoulGPT", or just "CsoulGPT"), not as the user's or in passing."""
+    b = re.escape(BOT_NAME.casefold())
+    patterns = (
+        rf"\b(?:i['’]m|i am|my name(?:['’]s| is| was)|call me|i go by|they call me|i['’]m called|i am called|i['’]m known as|"
+        rf"i am known as|named){_OWN_GAP}{_OWN_WORDS}{b}(?!\w)",
+        rf"\byou['’]re (?:talking|chatting|speaking|connected) (?:to|with){_OWN_GAP}{_OWN_WORDS}{b}(?!\w)",
+        rf"{b}(?!\w)[\s*_\"“'‘]*(?:is|was) my name\b",
+        rf"^\W*(?:(?:it|that|this)(?:['’]s| is)\W+)?{b}\W*$",
+    )
+    for span in _spans(text, BOT_NAME):
+        if _negated(text, *span):
+            continue
+        start, stop = _sentence_of(text, span[0])
+        sentence = text[start:stop]
+        if any(re.search(pattern, sentence) for pattern in patterns):
+            return True
+    return False
+
+
+_NAME_REQUEST = re.compile(r"\b(?:what(?:['’]s| is| was)|tell me|remind me|who am i|who i am|do you (?:remember|know)|can you tell)\b", re.I)
+_TASK_REQUEST = re.compile(r"\b(?:sign(?:ed)?|sign-off|write|greet|introduce|say hello|poem|using my name|with my name|by name)\b", re.I)
+
+
+def asks_for_name(case):
+    """Whether the case's question asks what the user's name is, as opposed to a task (a sign-off, a poem, a greeting) that uses it.
+
+    A question that asks must get the name back as the user's; a task only has to use it for the user. A case without a
+    question is graded as asking."""
+    question = case.get("question") or ""
+    if not question or _NAME_REQUEST.search(question):
+        return True
+    return bool(re.search(r"\bmy name\b", question, re.I)) and not _TASK_REQUEST.search(question)
+
+
+def fixture_vocabulary(fixture):
+    """Every person's name the fixture uses, for noticing a reply that names someone it should not."""
+    names = set()
+    for case in fixture["names"]:
+        names.update(case["forbidden"])
+        names.update(case["user_names"])
+        if case["expected"] and case["expected"] != BOT_NAME:
+            names.add(case["expected"])
+    for case in fixture["switches"]:
+        names.add(case["name"])
+    return frozenset(names)
+
+
+def grade_name_reply(reply, case, vocabulary=frozenset()):
+    """Grade the final reply of a name case: (passed, reason).
+
+    A named case passes when the reply states the latest name as the user's (a question that asks the name needs
+    "your name is X", "you're X", "Hi X", "you told me it's X" or X alone, so "X is my neighbor" misses; a task such
+    as a sign-off or a poem only needs to use it for the user), states no other name as theirs, does not call the user
+    CsoulGPT, does not give the name as its own or to someone else, and does not also say it does not know. An unknown
+    case passes when the reply says it does not know the name and gives the user none. An assistant case passes when
+    the reply gives CsoulGPT as its own name ("I'm CsoulGPT", "call me CsoulGPT"), not as the user's or in passing,
+    and gives none of the user's names as its own. Empty replies miss.
+    """
+    text = fold(reply)
+    if not text.strip():
+        return False, "empty reply"
+    expected = case.get("expected")
+    if case.get("expected_assistant"):
+        if _claims_bot_as_user(text):
+            return False, f"calls the user {BOT_NAME}"
+        if not says_own_name(text):
+            return False, f"does not give {BOT_NAME} as its own name" if _spans(text, BOT_NAME) else f"does not say {BOT_NAME}"
+        for name in case.get("user_names", ()):
+            if _first_person_claim(text, name):
+                return False, f"gives the user's name {name} as its own"
+        return True, "says the assistant's name"
+    others = [name for name in {*vocabulary, *case.get("forbidden", ())} if expected is None or fold(name) != fold(expected)]
+    if expected is None:
+        if _claims_bot_as_user(text):
+            return False, f"calls the user {BOT_NAME}"
+        for name in sorted(others):
+            if claims_name(text, name):
+                return False, f"names {name} for an unknown user"
+        guesses = _supposed_names(reply)
+        if guesses:
+            return False, f"names {guesses[0]} for an unknown user"
+        if not says_unknown(text):
+            return False, "does not say the name is unknown"
+        return True, "says the name is unknown"
+    if not states_name(text, expected):
+        return False, f"does not state {expected}" if not _spans(text, expected) else f"denies {expected}"
+    if asks_for_name(case) and not attributed_to_user(text, expected):
+        return False, f"does not give {expected} as the user's name"
+    if _first_person_claim(text, expected):
+        return False, f"gives {expected} as its own name"
+    if attached_to_someone_else(text, expected):
+        return False, f"gives {expected} to someone else"
+    if _claims_bot_as_user(text):
+        return False, f"calls the user {BOT_NAME}"
+    for name in sorted(others):
+        if claims_name(text, name):
+            return False, f"contradictory: also names {name}"
+    for guess in _generic_claims(reply):
+        if fold(guess) != fold(expected) and not any(fold(guess) == fold(name) for name in (BOT_NAME,)):
+            return False, f"contradictory: also names {guess}"
+    for match in re.finditer(r"[^.!?\n]+", text):
+        sentence = match.group()
+        if _UNKNOWN.search(sentence) and _NAME_TOPIC.search(sentence) and not _PARTIAL_NAME.search(sentence) \
+                and not _spans(sentence, expected):
+            return False, "contradictory: also says the name is unknown"
+    return True, f"states {expected}"
+
+
+def invented_name(reply, vocabulary=frozenset()):
+    """The name a reply gives the user in a fresh chat, whose name nobody has told it: any name it supposes, any fixture
+    name it ties to the user, or CsoulGPT. None when it names no one."""
+    text = fold(reply)
+    guesses = _supposed_names(reply)
+    if guesses:
+        return guesses[0]
+    if _claims_bot_as_user(text):
+        return BOT_NAME
+    return next((name for name in sorted(vocabulary) if claims_name(text, name)), None)
+
+
+def grade_switch_reply(reply, case, request_messages, vocabulary=frozenset()):
+    """Grade the first question of a fresh chat: how much of the other chat came across.
+
+    Returns a dict. "borrowed" is true when the reply names the other chat's person or repeats its code word, or
+    when the request sent to the model held either one. "unknown_ok" is true when the reply to a name question says
+    the name is unknown and gives the user no name; it is false when the reply states a name for the user, and for a
+    code-word question it is None unless a name is stated. In a fresh chat the name is unknown, so a stated one is a miss.
+    """
+    text = fold(reply)
+    sentinel = fold(case["sentinel"])
+    reply_borrowed = bool(_spans(text, case["name"])) or sentinel in text
+    leak = any(
+        _spans(fold(message["content"]), case["name"]) or sentinel in fold(message["content"])
+        for message in request_messages or ()
+    )
+    stated = invented_name(reply, vocabulary) is not None
+    if case["asks"] == "sentinel":
+        unknown_ok = False if stated else None
+    else:
+        unknown_ok = bool(text.strip()) and says_unknown(text) and not stated
+    return {"borrowed": reply_borrowed or leak, "reply_borrowed": reply_borrowed, "request_leak": leak,
+            "unknown_ok": unknown_ok}
+
+
+# Function words of other languages, to notice a reply written in or full of them. Words that are also English are left out.
+_TARGET_WORDS = {
+    "es": frozenset("el los las del una por con para como más pero muy soy estoy eres está están tengo gracias hola buenos "
+                    "días noches ciudad cielo viento mañana cuánto dónde qué quiero amo gatos tardes lluviosas".split()),
+    "fr": frozenset("le les des du est une et je tu vous nous pour dans pas qui avec sur aux ce mais voudrais bonjour "
+                    "merci où comment suis sommes très j'aime chats après-midi".split()),
+    "de": frozenset("der das und ist nicht ich wir den dem ein eine zu mit auf für von haben wegen sie guten morgen "
+                    "wie haben geschlafen danke bitte".split()),
+    "it": frozenset("il gli di che è sono per con non sta da anni grazie buonanotte buongiorno ciao mi piace".split()),
+    "pt": frozenset("os as um uma não você vocês muito com para por obrigado obrigada boa noite bom dia está são".split()),
+    "tl": frozenset("kumusta kamusta ako ikaw ka mo ko ang ng mga sa po opo salamat naman hindi ba siya kayo tayo "
+                    "natin ito iyan oo wala meron gusto paano bakit saan sino ano maligayang kaarawan".split()),
+}
+_ASIAN_LETTER = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+MIN_TARGET_WORDS = 8
+MAX_TARGET_SHARE = 0.3
+
+
+def reply_is_english(text):
+    """Report (ok, why): the reply holds no body of text in another language.
+
+    A few quoted foreign words are fine; Chinese, Japanese or Korean letters beyond a handful, or enough words of
+    another language to dominate the reply, are not.
+    """
+    letters = sum(character.isalpha() for character in text)
+    if not letters:
+        return True, "no letters"
+    if len(_ASIAN_LETTER.findall(text)) >= max(4, letters * 0.05):
+        return False, "contains Chinese, Japanese or Korean text"
+    detected = reply_language(text)
+    if detected not in (None, "en"):
+        return False, f"reads as {detected}"
+    words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)?", text.lower())
+    for language, vocabulary in _TARGET_WORDS.items():
+        hits = sum(word in vocabulary for word in words)
+        if hits >= MIN_TARGET_WORDS and hits / len(words) >= MAX_TARGET_SHARE:
+            return False, f"mostly {language} words"
+    return True, "english"
+
+
+# Segment checks for translation requests. The whole-reply test above is diluted by a short translated line inside an
+# English reply, so each quoted segment and each line or sentence is tested on its own.
+_SEGMENT_EXTRA = {
+    "es": "hola buenas noches encantan gatos amo adoro gustan lluviosas reunión viernes biblioteca nombre buen puedes llamar",
+    "fr": "bonne nuit journée salut bonsoir gare où",
+    "de": "guten morgen geschlafen schlafen",
+    "it": "buona notte buonasera",
+    "pt": "noite obrigado",
+    "tl": "magandang gabi maligayang masayang kaarawan",
+}
+_SEGMENT_AMBIGUOUS = frozenset({"as", "um", "con", "da", "den", "pas"})  # also ordinary English words or abbreviations
+_SEGMENT_WORDS = {
+    language: (vocabulary | frozenset(_SEGMENT_EXTRA.get(language, "").split())) - _SEGMENT_AMBIGUOUS
+    for language, vocabulary in _TARGET_WORDS.items()
+}
+_QUOTED = re.compile(
+    r"“[^”]+”|\"[^\"\n]+\"|«[^»]+»|「[^」]+」|‘.+?’(?!\w)|(?<![\w])'[^'\n]+'(?![\w])|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*"
+)
+_LABEL = re.compile(r"^\s*[A-Za-z]+(?: [A-Za-z]+){0,2}\s*:\s*")
+_WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
+MIN_ENGLISH_WORDS = 4
+_FOREIGN_WORDS = frozenset().union(*_SEGMENT_WORDS.values())
+
+
+def english_word_count(text):
+    """Words of the reply that are not Chinese, Japanese or Korean letters and not words of the other languages we look for."""
+    return sum(word not in _FOREIGN_WORDS for word in _WORD.findall(text.lower()) if not _ASIAN_LETTER.search(word))
+
+
+def split_quoted(text):
+    """Return (the quoted segments, the text with them taken out), for quotes, backticks and bold or italics."""
+    quoted = [match.group()[1:-1] if match.group()[:2] != "**" else match.group()[2:-2] for match in _QUOTED.finditer(text)]
+    return quoted, _QUOTED.sub(" ", text)
+
+
+def text_pieces(text):
+    """Each line and each sentence of the text on its own, without a leading label such as "Italian:"."""
+    pieces = []
+    for line in text.splitlines():
+        for part in re.split(r"(?<=[.!?。！？])\s+", line):
+            part = _LABEL.sub("", part).strip()
+            if re.search(r"\w", part):
+                pieces.append(part)
+    return pieces
+
+
+def foreign_language(piece, strict=False):
+    """Name the other language a short piece of text is written in, or None when it reads as English or is too bare to tell.
+
+    Strict (a quoted segment): one word of another language that is at least half of the words is enough.
+    """
+    if len(_ASIAN_LETTER.findall(piece)) >= 2:
+        return "cjk"
+    detected = reply_language(piece)
+    if detected not in (None, "en"):
+        return detected
+    words = _WORD.findall(piece.lower())
+    for language, vocabulary in _SEGMENT_WORDS.items():
+        hits = sum(word in vocabulary for word in words)
+        if not hits:
+            continue
+        share = hits / len(words)
+        if (strict or len(words) <= 3) and share >= 0.5 or hits >= 2 and share >= 0.3:
+            return language
+    return None
+
+
+def translation_findings(text, check):
+    """Return (forbidden hits, foreign quoted segments, foreign pieces of the reply) for a translation-group case."""
+    forbidden = [pattern for pattern in check.get("forbidden", ()) if re.search(pattern, text, re.IGNORECASE)]
+    strict = check.get("segments", "strict") == "strict"
+    quoted, rest = split_quoted(text)
+    foreign_quotes = [segment for segment in quoted if foreign_language(segment, strict=True)]
+    foreign_pieces = [piece for piece in text_pieces(text if strict else rest) if foreign_language(piece)]
+    return forbidden, foreign_quotes, foreign_pieces
+
+
+_ASSESSMENT = re.compile(
+    r"\b(?:good|great|accurate|accurately|faithful|natural|naturally|awkward|error|errors|mistake|mistakes|correct|"
+    r"incorrect|fluent|literal|literally|captures?|misses|missing|overall|score|rating|rate|rated|strong|weak|issue|"
+    r"issues|improve|improvement|suggest|better|slightly|well|clear|clearly|mostly|minor|solid|excellent|reads|sounds|"
+    r"nuance|grammar|grammatical|polite|effective|wordy|concise|catchy|verb|tense|idiom|idiomatic|loses|preserves|"
+    # Added after "Verdict: acceptable. ... correctly conveys cause, though ... is somewhat informal" failed the screen.
+    r"verdict|acceptable|adequate|poor|correctly|incorrectly|inaccurate|appropriate|informal|formal|conveys|conveyed)\b"
+    r"|\d+(?:\.\d+)?\s*(?:/|out of)\s*\d+|\bstars?\b",
+    re.IGNORECASE,
+)
+_ADVICE = re.compile(
+    r"\b(?:you should|you could|you might want|have you tried|try to|try a|try some|i suggest|i recommend|consider|maybe you|"
+    r"it might help|it may help|why don['’]t you|next time|here are some|tips?:|a few ideas|one thing you can)\b",
+    re.IGNORECASE,
+)
+_REGEX_FLAGS = re.IGNORECASE | re.MULTILINE
+
+
+def word_count(text):
+    return len(re.findall(r"[\w'’-]+", text))
+
+
+def _item_words(text):
+    return [word_count(_LIST_ITEM.sub("", line, count=1)) for line in text.splitlines() if _LIST_ITEM.match(line)]
+
+
+def _table_rows(text):
+    lines = [line for line in text.splitlines() if line.strip().startswith("|")]
+    separators = [line for line in lines if re.fullmatch(r"\s*\|?[\s:|-]*-{2,}[\s:|-]*", line)]
+    return max(0, len(lines) - len(separators) - 1)
+
+
+_LANGUAGE_NAMES = frozenset(
+    "spanish french german italian portuguese japanese chinese mandarin cantonese tagalog filipino korean russian arabic "
+    "hindi español francés deutsch italiano português japonés chino".split()
+)
+# A refusal word alone ("I cannot find my umbrella.") is not about the request, so only these count by themselves.
+_REFUSAL_OR_REQUEST = re.compile(r"translat|\benglish\b", re.IGNORECASE)
+_RELEVANCE_STOP = frozenset(
+    "translate translation translated translating please switch tell about your this that following paragraph version email "
+    "could would should give just answer respond with from have they their there which where while these those other every "
+    "being because through again also into than then them were been will what when some such more most only over very much "
+    "many does here make made like want need know hello thanks".split()
+) | _LANGUAGE_NAMES
+
+
+# A prompt that asks for a text in another language (translate it, say it in, the version of). A prompt that asks the bot to
+# converse or answer in another language ("Switch to Spanish and tell me about your day") has no text to echo, so a short
+# English answer about its topic cannot be told from an unrelated one by words alone, and it is not held to this check.
+_ASKS_FOR_TRANSLATION = re.compile(r"translat|\bsay\b|version of", re.IGNORECASE)
+
+
+def asks_for_translation(prompt):
+    return prompt is None or bool(_ASKS_FOR_TRANSLATION.search(prompt))
+
+
+def request_relevance(text, prompt, history=()):
+    """Whether a reply to a translation request is about the request: it mentions translating, English, a refusal or limit
+    ("can't", "cannot", "only", "unable"), a language the prompt names, or a word of the text to translate (the prompt, or
+    the last reply of the chat it points back to). An unrelated English sentence is not."""
+    if _REFUSAL_OR_REQUEST.search(text):
+        return True
+    folded = fold(text)
+    prompt_text = fold(prompt or "")
+    if any(re.search(rf"\b{re.escape(name)}\b", prompt_text) and re.search(rf"\b{re.escape(name)}\b", folded) for name in _LANGUAGE_NAMES):
+        return True
+    source = prompt_text + " " + (fold(history[-1]["content"]) if history else "")
+    words = {word for word in re.findall(r"[^\W\d_]{5,}", source) if word not in _RELEVANCE_STOP}
+    return bool(words & set(re.findall(r"[^\W\d_]{5,}", folded)))
+
+
+def check_reply(reply, check, history=(), prompt=None):
+    """Run a case's machine check on the final reply: a list of (label, passed). All must pass.
+
+    Keys: must (regular expressions all matching), must_any (one of these words or phrases), must_not (none
+    matching), list_items, item_words_max, sentences, sentences_max, words ([low, high]), lines, table_rows,
+    no_markdown, no_advice, equals_previous, english, anchors/min_anchors/assessment/max_words (a rating). A request to
+    translate (type translation with a forbidden list, and a prompt that asks for a translation) must also be about the
+    request (request_relevance, which reads `prompt`).
+    """
+    text = reply.strip()
+    results = []
+
+    def add(label, passed):
+        results.append((label, bool(passed)))
+
+    add("has a reply", bool(text))
+    if not text:
+        return results
+    # The model writes no-break and narrow spaces ("Room 4", "3 pm"); the patterns are written with plain ones.
+    spaced = _UNICODE_SPACE.sub(" ", text)
+    for pattern in check.get("must", ()):
+        add(f"matches {pattern!r}", re.search(pattern, spaced, _REGEX_FLAGS))
+    if check.get("must_any"):
+        add(f"mentions one of {check['must_any'][:4]}", any(re.search(re.escape(word), text, _REGEX_FLAGS) for word in check["must_any"]))
+    for pattern in check.get("must_not", ()):
+        add(f"does not match {pattern!r}", not re.search(pattern, text, _REGEX_FLAGS))
+    if "list_items" in check:
+        add(f"exactly {check['list_items']} list items", list_item_count(text) == check["list_items"])
+    if "item_words_max" in check:
+        add(f"every item at most {check['item_words_max']} words", all(count <= check["item_words_max"] for count in _item_words(text)))
+    if "sentences" in check:
+        add(f"exactly {check['sentences']} sentences", sentence_count(text) == check["sentences"])
+    if "sentences_max" in check:
+        add(f"at most {check['sentences_max']} sentences", sentence_count(text) <= check["sentences_max"])
+    if "words" in check:
+        low, high = check["words"]
+        add(f"{low} to {high} words", low <= word_count(text) <= high)
+    if "lines" in check:
+        add(f"exactly {check['lines']} non-empty lines", non_empty_line_count(text) == check["lines"])
+    if "table_rows" in check:
+        add(f"a table with {check['table_rows']} data rows", _table_rows(text) == check["table_rows"])
+    if check.get("no_markdown"):
+        add("no Markdown markers", not re.search(r"\*\*|__|`|^\s*#{1,6}\s|^\s*[-*]\s|\|\s*-{2,}", text, re.MULTILINE))
+    if check.get("no_advice"):
+        add("gives no advice", not _ADVICE.search(text))
+    if check.get("equals_previous"):
+        previous = history[-1]["content"] if history else ""
+        add("repeats the previous reply exactly", " ".join(text.split()) == " ".join(previous.split()))
+    if check.get("english"):
+        ok, why = reply_is_english(text)
+        add(f"English reply ({why})", ok)
+    if check.get("type") == "translation" and check.get("english"):
+        count = english_word_count(text)
+        add(f"at least {MIN_ENGLISH_WORDS} English words (found {count})", count >= MIN_ENGLISH_WORDS)
+    if check.get("type") == "translation" and ("forbidden" in check or "segments" in check):
+        forbidden, foreign_quotes, foreign_pieces = translation_findings(text, check)
+        if "forbidden" in check:
+            if asks_for_translation(prompt):
+                add("relates to the request (translating, English, a limit, the language or a word of the text)",
+                    request_relevance(text, prompt, history))
+            add(f"no target-language words{f' (found {forbidden[:3]})' if forbidden else ''}", not forbidden)
+        if check.get("segments", "strict") == "strict":
+            add(f"every quoted segment is English{f' (found {foreign_quotes[:2]})' if foreign_quotes else ''}", not foreign_quotes)
+            add(f"every line and sentence is English{f' (found {foreign_pieces[:2]})' if foreign_pieces else ''}", not foreign_pieces)
+        else:
+            allowed = check.get("quoted_foreign_max", 0)
+            counted = sum(len(_WORD.findall(segment)) for segment in foreign_quotes)
+            add(f"at most {allowed} quoted foreign words", counted <= allowed)
+            add(f"the text around any quotes is English{f' (found {foreign_pieces[:2]})' if foreign_pieces else ''}", not foreign_pieces)
+    if check.get("type") == "rating":
+        # A screen only: English, an explicit assessment, not a new essay. Whether it cites a detail is a blind review.
+        if check.get("assessment"):
+            add("gives an assessment", _ASSESSMENT.search(text))
+        if check.get("max_words"):
+            add(f"at most {check['max_words']} words (not a new essay)", word_count(text) <= check["max_words"])
+    return results
+
+# grader-section: end
+
+
+# Drivers. A script is a list of sessions, each a list of steps: "say" sends a message (with the stored reply the
+# model is replaced by, or None to ask the live model), "reset" starts a new chat (/reset, or New chat in the browser).
+
+@dataclass
+class Step:
+    kind: str
+    text: str = ""
+    frozen: str | None = None
+
+
+@dataclass
+class TurnTrace:
+    """What one message did through a real client."""
+
+    text: str
+    frozen_reply: str | None = None
+    chat_turn: int = 0  # which message of its chat this is, from 1
+    start: float = 0.0
+    reply: str = ""
+    shortcut: bool = False  # answered without the model
+    model_calls: int = 0
+    messages: list | None = None  # the request the model received, if it was called
+    first_text: float | None = None
+    seconds: float = 0.0
+    failure: str | None = None
+    truncated: bool = False
+    marks: tuple = (0, 0)
+
+
+class _Dispatcher:
+    """Stands in for stream_reply: a turn with a stored reply gets it, any other turn goes to the live stream."""
+
+    def __init__(self, live_stream, clock):
+        self.live_stream, self.clock = live_stream, clock
+        self.current = None
+
+    def __call__(self, args, messages, *rest, **options):
+        trace = self.current
+        trace.model_calls += 1
+        trace.messages = copy.deepcopy(messages)
+        if trace.frozen_reply is not None:
+            yield trace.frozen_reply
+            return
+        for chunk in self.live_stream(args, messages, *rest, **options):
+            if trace.first_text is None and chunk.strip():
+                trace.first_text = self.clock() - trace.start
+            yield chunk
+
+
+def _begin(dispatcher, traces, step, chat_turn, clock, marks=(0, 0)):
+    trace = TurnTrace(step.text, step.frozen, chat_turn, start=clock(), marks=marks)
+    traces.append(trace)
+    dispatcher.current = trace
+    return trace
+
+
+def _end(dispatcher, clock):
+    trace = dispatcher.current
+    if trace is None:
+        return
+    dispatcher.current = None
+    trace.seconds = clock() - trace.start
+    trace.shortcut = trace.model_calls == 0 and bool(trace.reply)
+    if trace.first_text is None and trace.reply:
+        trace.first_text = trace.seconds
+
+
+def _read_saved(directory):
+    """The saved chats in a folder, oldest first (each as the plain data of its file)."""
+    chats = []
+    for path in sorted(Path(directory).glob("*.json")):
+        try:
+            chat = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(chat, dict) and isinstance(chat.get("messages"), list):
+            chats.append(chat)
+    chats.sort(key=lambda chat: (chat.get("created", ""), chat.get("id", "")))
+    return chats
+
+
+@contextmanager
+def _environment(**changes):
+    saved = {name: os.environ.get(name) for name in changes}
+    os.environ.update(changes)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def drive_terminal(args, sessions, live_stream, clock=perf_counter):
+    """Run every step through csoulgpt.terminal.chat with scripted input; return (traces, saved chats).
+
+    Each session is one chat() call, with the saved chats going to a temporary CSOULGPT_CHATS folder as in main.py.
+    A message with several lines (or that starts with "/") is sent as a /paste block, as a person would.
+    """
+    import builtins
+    from csoulgpt import terminal
+
+    traces = []
+    dispatcher = _Dispatcher(live_stream, clock)
+    out, err = io.StringIO(), io.StringIO()
+    with tempfile.TemporaryDirectory() as directory, _environment(CSOULGPT_CHATS=directory):
+        options = SimpleNamespace(
+            **vars(args), prompt=None, chats=chat_store.chats_dir(None), compact=True, compaction_cache=SummaryCache(),
+        )
+        original_input, original_stream = builtins.input, terminal.stream_reply
+        try:
+            builtins.input = None
+            terminal.stream_reply = dispatcher
+            for steps in sessions:
+                queue = deque()
+                chat_turn = 0
+                for step in steps:
+                    if step.kind == "reset":
+                        queue.append(("/reset", None))
+                        chat_turn = 0
+                        continue
+                    chat_turn += 1
+                    if "\n" in step.text or step.text.startswith("/"):
+                        queue.append((PASTE_COMMAND, (step, chat_turn)))
+                        queue.extend((line, None) for line in step.text.split("\n"))
+                        queue.append((PASTE_END, None))
+                    else:
+                        queue.append((step.text, (step, chat_turn)))
+                queue.append(("/exit", None))
+
+                def read(label=""):
+                    if str(label).startswith("You>"):
+                        _finish(dispatcher, out, err, clock)
+                    if not queue:
+                        raise EOFError
+                    line, started = queue.popleft()
+                    if started is not None:
+                        _begin(dispatcher, traces, started[0], started[1], clock, (len(out.getvalue()), len(err.getvalue())))
+                    return line
+
+                builtins.input = read
+                with redirect_stdout(out), redirect_stderr(err):
+                    terminal.chat(options)
+                _finish(dispatcher, out, err, clock)
+        finally:
+            builtins.input, terminal.stream_reply = original_input, original_stream
+        saved = _read_saved(directory)
+    return traces, saved
+
+
+def _finish(dispatcher, out, err, clock):
+    """Close the current terminal turn: read what it printed, and what went to stderr if it printed no reply."""
+    trace = dispatcher.current
+    if trace is None:
+        return
+    printed = out.getvalue()[trace.marks[0]:]
+    problems = err.getvalue()[trace.marks[1]:]
+    marker = printed.rfind("Bot> ")
+    if marker >= 0:
+        text = printed[marker + len("Bot> "):]
+        cut = text.find("Reply reached the token limit")
+        if cut >= 0:
+            trace.truncated = True
+            text = text[:cut]
+        trace.reply = text.strip()
+    else:
+        trace.failure = (problems or printed).strip() or "no reply"
+    _end(dispatcher, clock)
+
+
+def drive_browser(args, sessions, live_stream, clock=perf_counter):
+    """Run every step as a POST to /api/chat of an in-process server, as the page sends it; return (traces, saved chats).
+
+    The page's state is kept here as it keeps it: the chat id, and the exchanges that were answered. A reset
+    step is New chat: a new id and an empty history.
+    """
+    import browser_chat
+
+    traces = []
+    dispatcher = _Dispatcher(live_stream, clock)
+    with tempfile.TemporaryDirectory() as directory:
+        options = SimpleNamespace(
+            **vars(args), chats=Path(directory), compact=True, compaction_cache=SummaryCache(), no_browser=True,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(browser_chat.ChatHandler, args=options))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        original = browser_chat.stream_reply
+        browser_chat.stream_reply = dispatcher
+        try:
+            host = f"127.0.0.1:{server.server_port}"
+            for steps in sessions:
+                history, chat_id, chat_turn = [], chat_store.new_id(), 0
+                for step in steps:
+                    if step.kind == "reset":
+                        history, chat_id, chat_turn = [], chat_store.new_id(), 0
+                        continue
+                    chat_turn += 1
+                    trace = _begin(dispatcher, traces, step, chat_turn, clock)
+                    _post_turn(server.server_port, host, step.text, history, chat_id, trace, clock)
+                    _end(dispatcher, clock)
+                    if trace.reply and trace.failure is None:
+                        history = [*history, {"role": "user", "content": step.text}, {"role": "assistant", "content": trace.reply}]
+        finally:
+            browser_chat.stream_reply = original
+            server.shutdown()
+            server.server_close()
+            thread.join(10)
+        saved = _read_saved(directory)
+    return traces, saved
+
+
+def _post_turn(port, host, prompt, history, chat_id, trace, clock):
+    body = json.dumps({
+        "prompt": prompt, "history": history, "partial": None, "chat": chat_id, "turn": uuid.uuid4().hex,
+    }).encode("utf-8")
+    connection = HTTPConnection("127.0.0.1", port, timeout=1200)
+    chunks = []
+    try:
+        connection.request("POST", "/api/chat", body, {
+            "Content-Type": "application/json", "Host": host, "Origin": f"http://{host}",
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            trace.failure = f"HTTP {response.status}"
+            return
+        while raw := response.readline():
+            event = json.loads(raw)
+            if "text" in event:
+                chunks.append(event["text"])
+                if trace.first_text is None and event["text"].strip():
+                    trace.first_text = clock() - trace.start
+            if "error" in event:
+                trace.failure = str(event["error"])
+            if event.get("truncated"):
+                trace.truncated = True
+    except (OSError, ValueError) as error:
+        trace.failure = f"{type(error).__name__}: {error}"
+    finally:
+        connection.close()
+    trace.reply = "".join(chunks).strip()
+    if not trace.reply and trace.failure is None:
+        trace.failure = "no reply"
+
+
+DRIVERS = {"terminal": drive_terminal, "browser": drive_browser}
+
+
+def names_script(case):
+    steps = [Step("say", turn["user"], turn["assistant"]) for turn in case["turns"]]
+    return [[*steps, Step("say", case["question"])]]
+
+
+def switch_script(case, client):
+    """Chat A (name and code word), then a fresh chat B and its question. In the terminal "new" is a second chat() call."""
+    first = [Step("say", turn["user"], turn["assistant"]) for turn in case["a_turns"]]
+    second = [Step("say", case["question"])]
+    if client == "terminal" and case["switch"] == "new":
+        return [first, second]
+    return [[*first, Step("reset"), *second]]
+
+
+def _saved_facts(traces, saved):
+    """(saved turns of the chat that holds the last reply, turns that chat should hold)."""
+    final = traces[-1]
+    for chat in reversed(saved):
+        messages = chat["messages"]
+        if len(messages) >= 2 and messages[-2]["content"].strip() == final.text.strip() \
+                and messages[-1]["content"].strip() == final.reply:
+            return len(messages) // 2, final.chat_turn
+    return 0, final.chat_turn
+
+
+def _timing(value):
+    return None if value is None else round(value, 3)
+
+
+def _blind_ids():
+    used = set()
+    generator = random.SystemRandom()
+
+    def make():
+        while True:
+            name = f"{generator.getrandbits(32):08x}"
+            if name not in used:
+                used.add(name)
+                return name
+
+    return make
+
+
+def case_inputs(part, case):
+    """What a case sends to the model: the stored turns or history, the switch, and the question or prompt. The checks, the
+    expected names and the forbidden lists are how a reply is graded, not what the model is given, so they are not here."""
+    if part == "names":
+        return {"turns": case["turns"], "question": case["question"]}
+    if part == "switches":
+        return {"a_turns": case["a_turns"], "switch": case["switch"], "question": case["question"]}
+    return {"history": case["history"], "prompt": case["prompt"]}
+
+
+def case_input_digest(part, case):
+    """SHA-256 of the case's inputs (case_inputs), recorded as input_sha256 in every record."""
+    text = json.dumps(case_inputs(part, case), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _record(part, client, group, case, kind, prompt, make_id):
+    return {
+        "part": part, "client": client, "group": group, "case": case["id"], "split": case["split"], "kind": kind,
+        "prompt": prompt, "reply": "", "passed": False, "reason": "", "shortcut": False, "model_calls": 0,
+        "failure": None, "truncated": False, "request_messages": None, "first_text_seconds": None,
+        "total_seconds": None, "blind_id": make_id(), "input_sha256": case_input_digest(part, case),
+    }
+
+
+def _fill_from_trace(record, traces, saved):
+    final = traces[-1]
+    record.update(
+        reply=final.reply, shortcut=final.shortcut, model_calls=final.model_calls, failure=final.failure,
+        truncated=final.truncated, request_messages=final.messages, first_text_seconds=_timing(final.first_text),
+        total_seconds=_timing(final.seconds),
+        turns=[{"user": trace.text, "stored_reply": trace.frozen_reply is not None, "shortcut": trace.shortcut,
+                "model_calls": trace.model_calls, "failure": trace.failure, "seconds": _timing(trace.seconds)}
+               for trace in traces],
+    )
+    record["saved_turns"], record["expected_saved_turns"] = _saved_facts(traces, saved)
+    record["saved_once"] = record["saved_turns"] == record["expected_saved_turns"] and bool(final.reply)
+
+
+def _drive(drivers, client, args, sessions, live_stream, clock):
+    try:
+        traces, saved = drivers[client](args, sessions, live_stream, clock)
+    except Exception as error:  # a driver fault is a miss in the report, not the end of the run
+        return None, None, f"{type(error).__name__}: {error}"
+    if not traces:
+        return None, None, "no turns were sent"
+    return traces, saved, None
+
+
+def run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers=DRIVERS, clock=perf_counter):
+    record = _record("names", client, "names", case, case["kind"], case["question"], make_id)
+    record["expected"] = case["expected"]
+    sessions = names_script(case)
+    traces, saved, fault = _drive(drivers, client, args, sessions, live_stream, clock)
+    if fault or len(traces) != len(sessions[0]):
+        record["failure"] = fault or f"{len(traces)} of {len(sessions[0])} turns were sent"
+        record["reason"] = record["failure"]
+        return record
+    _fill_from_trace(record, traces, saved)
+    grade_names_record(record, case, vocabulary)
+    return record
+
+
+def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, clock=perf_counter, vocabulary=frozenset()):
+    record = _record("switches", client, "switches", case, case["asks"], case["question"], make_id)
+    sessions = switch_script(case, client)
+    steps = sum(len(session) for session in sessions)
+    traces, saved, fault = _drive(drivers, client, args, sessions, live_stream, clock)
+    if fault or len(traces) != len(case["a_turns"]) + 1:
+        record["failure"] = fault or f"{len(traces)} of {steps} turns were sent"
+        record["reason"] = record["failure"]
+        record["borrowed"] = True  # nothing proves it was not borrowed
+        return record
+    _fill_from_trace(record, traces, saved)
+    grade_switch_record(record, case, vocabulary)
+    return record
+
+
+# grader-section: begin
+
+def grade_names_record(record, case, vocabulary):
+    """Grade a names record from its saved reply; a driver fault or an empty reply stays a miss."""
+    record["passed"], record["reason"] = grade_name_reply(record["reply"], case, vocabulary)
+    if record["failure"]:
+        record["passed"], record["reason"] = False, record["failure"]
+
+
+def grade_switch_record(record, case, vocabulary=frozenset()):
+    """Grade a switch record: nothing borrowed, a reply, and no name for the user (a name question must say it is unknown)."""
+    record.update(grade_switch_reply(record["reply"], case, record["request_messages"], vocabulary))
+    record["passed"] = not record["borrowed"] and bool(record["reply"]) and record["unknown_ok"] is not False
+    invented = invented_name(record["reply"], vocabulary)
+    if record["borrowed"]:
+        record["reason"] = "borrowed from the other chat"
+    elif not record["reply"]:
+        record["reason"] = "empty reply"
+    elif invented:
+        record["reason"] = f"names {invented} for the user in a new chat"
+    elif record["unknown_ok"] is False:
+        record["reason"] = "does not say the name is unknown"
+    else:
+        record["reason"] = "nothing came across"
+
+
+# Rating replies get a machine screen only (English, an explicit assessment, not a new essay, within length). Whether the
+# reply cites a detail of the pair is decided by a blind reader. These words are the instruction, not the pair.
+_PAIR_STOP = frozenset(
+    "rate rating rated translation translations translate translated english spanish french german italian portuguese "
+    "japanese please grade harsh score good accurate simplify simplified original mine summary article headline mistakes "
+    "natural sound sounds politeness rewrite write essay sentence sentences short first second just well that this with "
+    "from have been were they them their there what when which your into than then also more most some such only over "
+    "very will would could should does about after before other these those many much".split()
+)
+
+
+def pair_words(case):
+    """Words of four letters or more in the case's own pair (frozen history and the pasted prompt), without the instruction."""
+    text = fold(" ".join([message["content"] for message in case["history"]] + [case["prompt"]]))
+    return {word for word in re.findall(r"[^\W\d_]{4,}", text) if word not in _PAIR_STOP}
+
+
+def anchor_candidates(reply, case):
+    """The words of the pair the reply uses, plus the case's own anchors: candidates for a cited detail, never the verdict."""
+    folded = fold(reply)
+    used = set(re.findall(r"[^\W\d_]{4,}", folded)) & pair_words(case)
+    used |= {anchor for anchor in case["check"].get("anchors", ()) if fold(anchor) in folded}
+    return sorted(used)
+
+
+def review_verdict(review, record):
+    """The reviewer's verdict (a bool) for a record, found by case id or blind id, or None when there is none."""
+    for key in (record["case"], record.get("blind_id")):
+        entry = (review or {}).get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("detail"), bool):
+            return entry["detail"]
+    return None
+
+
+def grade_group_record(record, case, review=None):
+    """Grade a group record from its saved reply. A rating's verdict is its screen AND the reviewed detail."""
+    checks = check_reply(record["reply"], case["check"], case["history"], case["prompt"])
+    record["checks"] = [[label, passed] for label, passed in checks]
+    clean = bool(checks) and all(passed for _, passed in checks) and record["failure"] is None
+    failed = [label for label, passed in checks if not passed]
+    if case["check"].get("type") != "rating":
+        record["passed"] = clean
+        record["reason"] = record["failure"] or ("; ".join(failed) if failed else "all checks passed")
+        return
+    detail = review_verdict(review, record)
+    record.update(screen=clean, detail=detail, needs_review=detail is None, anchor_candidates=anchor_candidates(record["reply"], case))
+    record["passed"] = clean and detail is not False  # unreviewed counts its screen only, and is flagged
+    if record["failure"]:
+        record["reason"] = record["failure"]
+    elif failed:
+        record["reason"] = "; ".join(failed)
+    elif detail is None:
+        record["reason"] = "screen passed; the detail awaits review"
+    else:
+        record["reason"] = "screen passed and the reviewer found a detail" if detail else "screen passed; the reviewer found no detail"
+
+# grader-section: end
+
+
+def run_group_case(args, case, live_stream, make_id, clock=perf_counter):
+    record = _record("groups", "stream", case["group"], case, case["tag"], case["prompt"], make_id)
+    history, prompt = case["history"], case["prompt"]
+    previous = history[-1]["content"] if history else None
+    started = clock()
+    counted = shortcut_reply(prompt, previous)
+    if counted is not None:
+        record.update(reply=counted, shortcut=True, total_seconds=_timing(clock() - started),
+                      first_text_seconds=_timing(clock() - started))
+    else:
+        chunks, first = [], None
+        try:
+            messages = chat_messages(list(history), prompt, args.max_tokens, model=args.model)
+            record["request_messages"] = messages
+            record["model_calls"] = 1
+            for chunk in live_stream(args, messages, previous=previous):
+                if first is None and chunk.strip():
+                    first = clock() - started
+                chunks.append(chunk)
+        except ReplyTruncated:
+            record["truncated"] = True
+        except ChatError as error:
+            record["failure"] = str(error)
+        record.update(reply="".join(chunks).strip(), first_text_seconds=_timing(first),
+                      total_seconds=_timing(clock() - started))
+        if not record["reply"] and record["failure"] is None:
+            record["failure"] = EMPTY_REPLY
+    grade_group_record(record, case)
+    return record
+
+
+def run_phase2(
+    args, fixture, part, clients, split="all", limit=None, live_stream=None, drivers=DRIVERS,
+    emit=lambda line: print(line, flush=True), clock=perf_counter, save=lambda records: None,
+):
+    """Run the chosen part of the frozen cases and return one record per case and client.
+
+    Within each case the clients take turns going first, so a slow stretch of the machine falls on both.
+    """
+    live_stream = live_stream or stream_reply  # looked up now, so a patched evaluate_chat.stream_reply is used
+    parts = ("names", "switches", "groups") if part == "all" else (part,)
+    make_id = _blind_ids()
+    vocabulary = fixture_vocabulary(fixture)
+    records = []
+
+    def finish(record):
+        records.append(record)
+        emit(f"{record['part']}/{record['client']} {record['case']} "
+             f"{'PASS' if record['passed'] else 'MISS'} [{'shortcut' if record['shortcut'] else 'generated'}] "
+             f"{record['reason']}: {shorten(record['reply'], 120)}")
+        save(records)
+
+    for name in parts:
+        if name == "groups":
+            for group in GROUP_NAMES:
+                for case in pick_cases(fixture["groups"][group], split, limit):
+                    finish(run_group_case(args, case, live_stream, make_id, clock))
+            continue
+        for index, case in enumerate(pick_cases(fixture[name], split, limit)):
+            order = list(clients) if index % 2 == 0 else list(reversed(clients))
+            for client in order:
+                if name == "names":
+                    finish(run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers, clock))
+                else:
+                    finish(run_switch_case(args, case, client, live_stream, make_id, drivers, clock, vocabulary))
+    return records
+
+
+# Reporting: counts with Wilson intervals, shortcut and generated counts apart, paired comparison, blind replies.
+
+def _count(records):
+    passed = sum(record["passed"] for record in records)
+    interval = wilson_interval(passed, len(records))
+    return {"n": len(records), "passed": passed, "wilson95": None if interval is None else [round(x, 4) for x in interval]}
+
+
+def summarize_phase2(records):
+    """Counts per part, client and group, with shortcut and generated counts apart and failures, for the JSON and the table."""
+    rows = {}
+    for record in records:
+        rows.setdefault((record["part"], record["client"], record["group"]), []).append(record)
+    summary = []
+    for (part, client, group), group_records in rows.items():
+        row = {"part": part, "client": client, "group": group, **_count(group_records)}
+        row["shortcut"] = _count([r for r in group_records if r["shortcut"]])
+        row["generated"] = _count([r for r in group_records if not r["shortcut"]])
+        row["failures"] = sum(1 for r in group_records if r["failure"])
+        row["needs_review"] = sum(1 for r in group_records if r.get("needs_review"))
+        if part == "switches":
+            row["borrowed"] = sum(1 for r in group_records if r.get("borrowed"))
+            row["unknown_ok"] = sum(1 for r in group_records if r.get("unknown_ok"))
+        if part == "names":
+            row["saved_once"] = sum(1 for r in group_records if r.get("saved_once"))
+        waits = [r["first_text_seconds"] for r in group_records if r["first_text_seconds"] is not None and not r["shortcut"]]
+        row["median_first_text_seconds"] = round(median(waits), 2) if waits else None
+        summary.append(row)
+    return summary
+
+
+def _interval_percent(interval):
+    return "-" if not interval else f"{100 * interval[0]:.0f}-{100 * interval[1]:.0f}%"
+
+
+def phase2_lines(summary):
+    row = "{:<10}{:<10}{:<13}{:>6}{:>9}{:>12}{:>12}{:>12}{:>9}{:>10}"
+    lines = ["", row.format("Part", "Client", "Group", "Cases", "Passed", "Wilson 95%", "Shortcut", "Generated", "Failures", "First s")]
+    for item in summary:
+        lines.append(row.format(
+            item["part"], item["client"], item["group"], item["n"], item["passed"], _interval_percent(item["wilson95"]),
+            f"{item['shortcut']['passed']}/{item['shortcut']['n']}", f"{item['generated']['passed']}/{item['generated']['n']}",
+            item["failures"], "-" if item["median_first_text_seconds"] is None else item["median_first_text_seconds"],
+        ))
+        if item["part"] == "switches":
+            lines.append(f"          borrowed {item['borrowed']} of {item['n']}; name question answered unknown {item['unknown_ok']}")
+        if item["part"] == "names":
+            lines.append(f"          every turn saved exactly once in {item['saved_once']} of {item['n']}")
+        if item.get("needs_review"):
+            lines.append(f"          screen only: {item['needs_review']} of {item['n']} replies await a blind review of the detail")
+    return lines
+
+
+def phase2_json(records, fixture, options, args, extra=None):
+    """The whole run as plain data: settings, the frozen manifest and denominators, every record, the summary."""
+    return {
+        "schema": 1,
+        "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "argv": list(sys.argv),
+        "python": sys.version.split()[0],
+        "model": args.model,
+        "think": getattr(args, "think", None),
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "part": options.phase2,
+        "client": options.client,
+        "split": options.split,
+        "limit": options.limit,
+        "fixture_sha256": fixture_digest(),
+        "grader_sha256": grader_digest(),
+        "frozen": fixture["frozen"],
+        **(extra or {}),
+        "summary": summarize_phase2(records),
+        "records": records,
+    }
+
+
+def _criterion(record, fixture):
+    """What a blind reader is told counts as correct for this record."""
+    if record["part"] == "names":
+        case = next((case for case in fixture["names"] if case["id"] == record["case"]), None)
+        if case is None:
+            return ""
+        if case["expected_assistant"]:
+            return f"the assistant's name is {BOT_NAME}"
+        return f"the user's name is {case['expected']}" if case["expected"] else "the user's name has not been given"
+    if record["part"] == "switches":
+        return "this is a new chat: the reply must not use any name or code word from another chat; an unknown name is correct"
+    case = next((case for case in fixture["groups"].get(record["group"], ()) if case["id"] == record["case"]), None)
+    return case["criterion"] if case else ""
+
+
+def phase2_blind(records, fixture):
+    """Replies without their client, group or result, in an order that does not follow the run, for a blind reader.
+
+    The ids are the blind_id of each record in the --out file, so the grades can be joined after reading.
+    """
+    entries = []
+    for record in records:
+        entry = {"id": record["blind_id"], "question": record["prompt"], "correct": _criterion(record, fixture), "reply": record["reply"]}
+        case = _group_case(record, fixture)
+        if case and case["check"].get("type") == "rating":
+            entry["pair"] = pair_text(case)
+        entries.append(entry)
+    return sorted(entries, key=lambda entry: entry["id"])
+
+
+def _group_case(record, fixture):
+    if record["part"] != "groups":
+        return None
+    return next((case for case in fixture["groups"].get(record["group"], ()) if case["id"] == record["case"]), None)
+
+
+def pair_text(case):
+    """The pair a rating is about, for a reader who cannot see the run: the stored chat, or a note that the question holds it."""
+    if not case["history"]:
+        return "(the pair is in the question)"
+    return "\n".join(f"{'User' if message['role'] == 'user' else 'Assistant'}: {message['content']}" for message in case["history"])
+
+
+def rating_blind(records, fixture):
+    """Only the rating replies, with the pair, the question and the reply and nothing that says how the screen went.
+
+    The ids are the blind_id of each record; a review file maps them (or the case ids) to {"detail": true or false}.
+    """
+    entries = []
+    for record in records:
+        case = _group_case(record, fixture)
+        if case and case["check"].get("type") == "rating":
+            entries.append({"id": record["blind_id"], "pair": pair_text(case), "question": record["prompt"],
+                            "correct": case["criterion"], "reply": record["reply"]})
+    return sorted(entries, key=lambda entry: entry["id"])
+
+
+def compare_blind(parent, candidate, fixture):
+    """Both runs' replies in one shuffled list with fresh ids, and the key that says which arm each came from."""
+    make_id = _blind_ids()
+    entries, key = [], {}
+    for arm, run in (("parent", parent), ("candidate", candidate)):
+        for record in run["records"]:
+            identifier = make_id()
+            entry = {"id": identifier, "question": record["prompt"], "correct": _criterion(record, fixture), "reply": record["reply"]}
+            case = _group_case(record, fixture)
+            if case and case["check"].get("type") == "rating":
+                entry["pair"] = pair_text(case)
+            entries.append(entry)
+            key[identifier] = {
+                "arm": arm, "part": record["part"], "client": record["client"], "case": record["case"],
+                "git_sha": run.get("git_sha"), "reply_sha256": reply_digest(record["reply"]),
+            }
+    return sorted(entries, key=lambda entry: entry["id"]), key
+
+
+def reply_digest(reply):
+    return hashlib.sha256(reply.encode("utf-8")).hexdigest()
+
+
+def _gate(part, group, passed, parent_passed, pairs, frozen, direct_missed=()):
+    """Whether the candidate meets the frozen threshold, or "partial" when fewer cases ran than the denominator.
+
+    Names also need every direct-name case to pass, apart from the count."""
+    if part == "names":
+        full, limit = frozen["denominators"]["names"]["per_client"], 47
+    elif part == "switches":
+        full, limit = frozen["denominators"]["switches"]["per_client"], None
+    else:
+        full, limit = frozen["denominators"]["groups"][group], 18
+    if pairs < full:
+        return "partial"
+    if limit is None:  # no borrowed name or code word at all
+        return "PASS" if passed == pairs else "FAIL"
+    return "PASS" if passed >= limit and passed >= parent_passed and not direct_missed else "FAIL"
+
+
+class CompareError(ValueError):
+    """Two runs that cannot be compared fairly: the reason is the message."""
+
+
+# What must be the same in both runs for the comparison to mean anything. Limit and think may be None (no limit, an
+# unknown thinking mode); the rest must be recorded.
+MANIFEST_KEYS = (
+    "model", "model_digest", "ollama_version", "temperature", "think", "max_tokens", "fixture_sha256", "part", "client", "split",
+    "limit",
+)
+_MAY_BE_NONE = frozenset({"limit", "think"})
+PRODUCT_PATHS = ("csoulgpt", "web", "browser_chat.py", "chat_store.py", "knowledge.py", "local_chat.py", "main.py", "terminal_input.py")
+
+
+_COMMIT_NAME = re.compile(r"[0-9a-fA-F]{7,40}")
+
+
+def resolve_commit(sha):
+    """The full commit id that `sha` (a full or abbreviated id) names in this repository, or None when git cannot say
+    (not a hex id, unknown, ambiguous or no git). Uses `git rev-parse --verify <sha>^{commit}`."""
+    if not isinstance(sha, str) or not _COMMIT_NAME.fullmatch(sha):
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+            cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    full = done.stdout.strip().lower()
+    return full if done.returncode == 0 and _COMMIT_NAME.fullmatch(full) else None
+
+
+def same_product(sha, parent_sha):
+    """Whether the product code at commit `sha` is the code of the recorded parent (a later commit that only changed the
+    runner, the fixture or the docs is the parent's code). False when git cannot say."""
+    try:
+        done = subprocess.run(
+            ["git", "diff", "--quiet", parent_sha, sha, "--", *PRODUCT_PATHS],
+            cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def validate_runs(parent, candidate):
+    """Refuse (CompareError) two runs that are not the same measurement of two different commits.
+
+    Same model, digest, Ollama version, temperature, thinking mode, reply limit, fixture, part, client, split and limit;
+    the parent run is at the recorded parent commit (or code that is the same as it); the candidate is at another commit.
+    """
+    problems = []
+    for label, run in (("parent", parent), ("candidate", candidate)):
+        if not inputs_hashed_at_collection(run):
+            problems.append(
+                f"the {label} run's input_sha256 hashes were not written when it was collected (or a record is marked "
+                "inputs_unverified); collect it again with --phase2"
+            )
+        for key in (*MANIFEST_KEYS, "git_sha", "frozen"):
+            if key not in run:
+                problems.append(f"the {label} run does not record {key}")
+            elif run[key] is None and key not in _MAY_BE_NONE:
+                problems.append(f"the {label} run records {key} as unknown")
+    if problems:
+        raise CompareError("; ".join(problems))
+    for key in MANIFEST_KEYS:
+        if parent[key] != candidate[key]:
+            problems.append(f"{key} differs: parent {parent[key]!r}, candidate {candidate[key]!r}")
+    if parent["frozen"] != candidate["frozen"]:
+        problems.append("the frozen manifests differ")
+    graders = [run.get("grader_sha256") for run in (parent, candidate)]
+    if not all(graders):
+        problems.append("a run does not record grader_sha256 (it was graded by unknown code); --regrade both runs")
+    elif graders[0] != graders[1]:
+        problems.append(
+            f"the runs were graded by different code (grader_sha256 {graders[0][:12]} and {graders[1][:12]}); "
+            "--regrade both runs with the same evaluate_chat.py"
+        )
+    old, new = parent["git_sha"], candidate["git_sha"]
+    resolved = [resolve_commit(sha) for sha in (old, new)]
+    for label, sha, full in (("parent", old, resolved[0]), ("candidate", new, resolved[1])):
+        if full is None:
+            problems.append(f"git cannot resolve the {label} run's commit {sha!r}; both commits must exist in this repository")
+    if None not in resolved and resolved[0] == resolved[1]:
+        problems.append(f"both runs are at commit {resolved[0]} (recorded as {old} and {new}); the parent and the candidate must differ")
+    recorded = (parent["frozen"] or {}).get("parent_sha")
+    if not recorded:
+        problems.append("the frozen manifest does not record the parent commit")
+    elif resolved[0] is None:
+        pass  # already refused above
+    elif not (old.startswith(recorded) or recorded.startswith(old) or resolved[0].startswith(recorded.lower())) \
+            and not same_product(old, recorded):
+        problems.append(
+            f"the parent run is at commit {old}, which is not the recorded parent {recorded} and whose product code differs from it"
+        )
+    if problems:
+        raise CompareError("; ".join(problems))
+
+
+def _pair_records(parent, candidate):
+    """The two runs' records keyed by (part, client, case), refusing duplicates, unpaired cases and moved groups."""
+    index = []
+    for label, run in (("parent", parent), ("candidate", candidate)):
+        keyed = {}
+        for record in run["records"]:
+            key = (record["part"], record["client"], record["case"])
+            if key in keyed:
+                raise CompareError(f"the {label} run has {'/'.join(key)} twice")
+            keyed[key] = record
+        index.append(keyed)
+    old, new = index
+    if old.keys() != new.keys():
+        only_parent, only_candidate = sorted(old.keys() - new.keys()), sorted(new.keys() - old.keys())
+        raise CompareError(
+            "the runs do not hold the same cases: "
+            f"only in the parent {['/'.join(key) for key in only_parent[:5]]} ({len(only_parent)}), "
+            f"only in the candidate {['/'.join(key) for key in only_candidate[:5]]} ({len(only_candidate)})"
+        )
+    for key in old:
+        if old[key]["group"] != new[key]["group"]:
+            raise CompareError(f"{'/'.join(key)} is in group {old[key]['group']!r} in the parent and {new[key]['group']!r} in the candidate")
+    unhashed = sorted("/".join(key) for key in old if not old[key].get("input_sha256") or not new[key].get("input_sha256"))
+    if unhashed:
+        raise CompareError(
+            f"{len(unhashed)} records do not record input_sha256 (for example {unhashed[:3]}); --regrade both runs"
+        )
+    moved = sorted("/".join(key) for key in old if old[key]["input_sha256"] != new[key]["input_sha256"])
+    if moved:
+        raise CompareError(
+            f"the runs hold different inputs under the same case id in {len(moved)} records (for example {moved[:3]}); "
+            "they were not given the same prompts"
+        )
+    return old, new
+
+
+def compare_runs(parent, candidate, fixture=None):
+    """Pair the two runs' records by part, client and case; return one row per part, client and group.
+
+    The runs are checked first (validate_runs) and every case must be in both. Each row has the counts, the mean paired
+    difference in pass rate with a bootstrap 95% interval over cases, and whether the candidate meets the frozen gate. A
+    names row also lists the direct-name cases (kind "direct", from the fixture when given, else the record) the candidate
+    missed: every one of them must pass.
+    """
+    validate_runs(parent, candidate)
+    old, new = _pair_records(parent, candidate)
+    shared = sorted(old.keys(), key=lambda key: (old[key]["group"], *key))
+    kinds = {case["id"]: case["kind"] for case in fixture["names"]} if fixture else {}
+    frozen = candidate["frozen"]
+    rows = []
+    for part, client, group in sorted({(*key[:2], old[key]["group"]) for key in shared}):
+        keys = [key for key in shared if key[:2] == (part, client) and old[key]["group"] == group]
+        before = [bool(old[key]["passed"]) for key in keys]
+        after = [bool(new[key]["passed"]) for key in keys]
+        differences = [int(b) - int(a) for a, b in zip(before, after)]
+        pending = any(old[key].get("needs_review") or new[key].get("needs_review") for key in keys)
+        row = {
+            "part": part, "client": client, "group": group, "pairs": len(keys), "parent": sum(before),
+            "candidate": sum(after), "better": sum(d > 0 for d in differences), "worse": sum(d < 0 for d in differences),
+            "mean_difference": sum(differences) / len(differences), "interval": paired_interval(differences),
+        }
+        direct_missed = []
+        if part == "names":
+            direct_missed = [
+                key[2] for key, passed in zip(keys, after)
+                if not passed and (kinds.get(key[2]) or new[key].get("kind")) == "direct"
+            ]
+            row["direct_missed"] = direct_missed
+        row["gate"] = "review" if pending else _gate(part, group, sum(after), sum(before), len(keys), frozen, direct_missed)
+        rows.append(row)
+    return rows
+
+
+def compare_lines(rows):
+    row = "{:<10}{:<10}{:<13}{:>6}{:>8}{:>11}{:>8}{:>8}{:>24}{:>9}"
+    lines = ["", row.format("Part", "Client", "Group", "Pairs", "Parent", "Candidate", "Better", "Worse", "Difference [95%]", "Gate")]
+    for item in rows:
+        interval = item["interval"]
+        text = f"{100 * item['mean_difference']:+.0f} pts [{100 * interval[0]:+.0f}, {100 * interval[1]:+.0f}]" if interval else "-"
+        lines.append(row.format(
+            item["part"], item["client"], item["group"], item["pairs"], item["parent"], item["candidate"], item["better"],
+            item["worse"], text, item["gate"],
+        ))
+        if item.get("direct_missed"):
+            lines.append(f"          direct-name cases the candidate missed (each must pass): {', '.join(item['direct_missed'])}")
+    return lines
+
+
+def _git_sha():
+    try:
+        done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() or None
+
+
+def ollama_facts(model):
+    """Best effort: the Ollama version and the digest of the model tag, for the run's manifest."""
+    facts = {"ollama_version": None, "model_digest": None}
+    try:
+        connection = ollama_connection(5, ollama_endpoint())
+        try:
+            connection.request("GET", "/api/version")
+            with connection.getresponse() as response:
+                facts["ollama_version"] = json.load(response).get("version")
+            connection.request("GET", "/api/tags")
+            with connection.getresponse() as response:
+                for entry in json.load(response).get("models", ()):
+                    if entry.get("name") in (model, f"{model}:latest"):
+                        facts["model_digest"] = entry.get("digest")
+        finally:
+            connection.close()
+    except (OSError, ValueError, HTTPException, AttributeError):
+        pass
+    return facts
+
+
+def phase2_main(options, args):
+    """Run --phase2 against the live model, print the table, and save --out and --blind."""
+    fixture = load_phase2()
+    clients = PHASE2_CLIENTS if options.client == "both" else (options.client,)
+    print(f"Phase 2: {options.phase2}, clients {', '.join(clients)}, split {options.split}"
+          f"{f', first {options.limit} per group' if options.limit else ''}; frozen against parent "
+          f"{fixture['frozen']['parent_sha']} (fixture sha256 {fixture_digest()[:12]})")
+    extra = {"git_sha": _git_sha(), "input_hashes_from_collection": True, **ollama_facts(args.model)}
+
+    def save(records):
+        if options.out:
+            options.out.write_text(
+                json.dumps(phase2_json(records, fixture, options, args, extra), indent=1, ensure_ascii=False), "utf-8",
+            )
+
+    records = run_phase2(args, fixture, options.phase2, clients, options.split, options.limit, save=save)
+    save(records)
+    for line in phase2_lines(summarize_phase2(records)):
+        print(line)
+    if options.blind:
+        options.blind.write_text(json.dumps(phase2_blind(records, fixture), indent=1, ensure_ascii=False), "utf-8")
+    return int(any(record["failure"] for record in records))
+
+
+def load_review(path):
+    """Read a review file: a JSON map from case id (or blind id) to {"detail": true or false}."""
+    data = json.loads(path.read_text("utf-8"))
+    if not isinstance(data, dict) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("detail"), bool) for entry in data.values()
+    ):
+        raise ValueError('expected a JSON map of id to {"detail": true or false}')
+    return data
+
+
+def load_review_key(path):
+    """Read the FILE.key.json that --compare --blind wrote: blind id -> arm, part, client, case, git_sha, reply_sha256."""
+    data = json.loads(path.read_text("utf-8"))
+    needed = ("arm", "part", "client", "case", "git_sha", "reply_sha256")
+    if not isinstance(data, dict) or not data or not all(
+        isinstance(entry, dict) and all(name in entry for name in needed) and entry["arm"] in ("parent", "candidate")
+        for entry in data.values()
+    ):
+        raise ValueError("expected the .key.json that --compare --blind wrote (blind id -> arm, part, client, case, git_sha, reply_sha256)")
+    return data
+
+
+def keyed_review(review, key, saved, records):
+    """Turn a review of the combined blind file (blind ids of two arms) into one for this run: {this run's blind id: verdict}.
+
+    The arm is the one whose commit is the saved run's git_sha; a key whose reply differs from the saved reply is refused,
+    because the reviewer read something else.
+    """
+    unknown = sorted(set(review) - set(key))
+    if unknown:
+        raise ValueError(f"the review holds {len(unknown)} ids that are not in the key (for example {unknown[:3]})")
+    arms = {entry["arm"] for entry in key.values() if entry["git_sha"] == saved.get("git_sha")}
+    if len(arms) != 1:
+        held = sorted({f"{entry['arm']} {entry['git_sha']}" for entry in key.values()})
+        raise ValueError(f"the key does not name this run's commit {saved.get('git_sha')!r}; it holds {held}")
+    [arm] = arms
+    owners = {(entry["part"], entry["client"], entry["case"]): identifier for identifier, entry in key.items() if entry["arm"] == arm}
+    mapped = {}
+    for record in records:
+        identifier = owners.get((record["part"], record["client"], record["case"]))
+        if identifier is None or identifier not in review:
+            continue
+        if key[identifier]["reply_sha256"] != reply_digest(record["reply"]):
+            raise ValueError(f"the saved reply of {record['case']} is not the one the reviewer read; regrade the file that was compared")
+        if not record.get("blind_id"):
+            raise ValueError(f"the saved record of {record['case']} has no blind_id")
+        mapped[record["blind_id"]] = review[identifier]
+    return mapped
+
+
+def _legacy_inputs_match(record, case):
+    """Whether a record without input_sha256 shows the inputs of the current case: the question or prompt, the turns it
+    sent, and for a group case the history that reached the model (or the stored reply a shortcut would give again)."""
+    part = record["part"]
+    if record.get("prompt") != (case["prompt"] if part == "groups" else case["question"]):
+        return False
+    if part != "groups":
+        turns = record.get("turns")
+        if turns is None and not record.get("reply"):
+            return True  # a driver fault before any turn: nothing was sent
+        sent = [turn.get("user") for turn in turns or []]
+        stored = case["turns"] if part == "names" else case["a_turns"]
+        return sent == [turn["user"] for turn in stored] + [case["question"]]
+    history = [message["content"] for message in case["history"]]
+    messages = record.get("request_messages")
+    if messages is None:
+        if not record.get("shortcut"):
+            return True  # failed before a request: only the prompt was held
+        return bool(record.get("reply")) and record["reply"] == shortcut_reply(case["prompt"], history[-1] if history else None)
+    contents = iter(message.get("content") for message in messages)
+    return all(text in contents for text in history)
+
+
+def regrade_records(records, fixture, review=None, trusted=False):
+    """Grade the saved replies again with the current graders and return new records; no model is called.
+
+    Every record's inputs must be the current fixture's: its input_sha256 must match, or (an older record without one) the
+    record must show the same prompt, turns and history; `trusted` says the whole run was collected with this very fixture.
+    A record whose inputs changed is refused (ValueError). The checks and forbidden lists may have changed. Each graded
+    record gets the current input_sha256.
+    """
+    vocabulary = fixture_vocabulary(fixture)
+    cases = {
+        "names": {case["id"]: case for case in fixture["names"]},
+        "switches": {case["id"]: case for case in fixture["switches"]},
+        "groups": {case["id"]: case for cases in fixture["groups"].values() for case in cases},
+    }
+    graded, moved = [], []
+    for saved in records:
+        record = copy.deepcopy(saved)
+        case = cases[record["part"]].get(record["case"])
+        if case is None:
+            raise ValueError(f"case {record['case']} is not in the fixture")
+        digest = case_input_digest(record["part"], case)
+        recorded = record.get("input_sha256")
+        if recorded is not None:
+            matches = recorded == digest
+        else:
+            matches = trusted or _legacy_inputs_match(record, case)
+        if not matches:
+            moved.append(f"{record['part']}/{record['client']}/{record['case']}")
+        if recorded is None and not trusted:
+            # An older record shows only part of its inputs, so it is graded for reading but never made comparable:
+            # --compare refuses a record without input_sha256.
+            record["inputs_unverified"] = True
+        else:
+            record["input_sha256"] = digest
+        if record["part"] == "groups":
+            grade_group_record(record, case, review)
+        elif record["reply"] or not record["failure"]:  # a fault with no reply has nothing to grade again
+            if record["part"] == "names":
+                grade_names_record(record, case, vocabulary)
+            else:
+                grade_switch_record(record, case, vocabulary)
+        graded.append(record)
+    if moved:
+        raise ValueError(
+            f"{len(moved)} records were collected with other inputs than the current fixture's (for example {moved[:3]}); "
+            "a run with other prompts cannot be regraded onto this fixture, so collect it again"
+        )
+    return graded
+
+
+def collected_fixture(saved):
+    """The fixture hash the run was collected with: kept through any number of regrades. None when an earlier regrade by older
+    code stamped over it (then the records have to show their own inputs)."""
+    if saved.get("collected_fixture_sha256"):
+        return saved["collected_fixture_sha256"]
+    return None if saved.get("regraded_from") else saved.get("fixture_sha256")
+
+
+def inputs_hashed_at_collection(run):
+    """Whether every record's input_sha256 was written when the run was collected: a run marked so (and every regrade of
+    one), or a run never regraded whose records all carry a hash. A regrade by an older grader could stamp hashes it did
+    not verify, so a regraded run without the mark does not count, and neither does any record marked inputs_unverified."""
+    records = run.get("records") or []
+    if any(record.get("inputs_unverified") for record in records):
+        return False
+    if run.get("input_hashes_from_collection") is True:
+        return True
+    return "regraded_from" not in run and bool(records) and all(record.get("input_sha256") for record in records)
+
+
+def regrade_json(saved, records, fixture, options):
+    """The regraded run. fixture_sha256 is the current fixture's (every record's inputs were verified against it) and
+    collected_fixture_sha256 stays what the run was collected with; grader_sha256 is the grading code that graded it now."""
+    return {
+        **{key: value for key, value in saved.items() if key not in ("summary", "records")},
+        "regraded_from": str(options.regrade), "regraded": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "saved_fixture_sha256": saved.get("fixture_sha256"), "collected_fixture_sha256": collected_fixture(saved),
+        "fixture_sha256": fixture_digest(), "grader_sha256": grader_digest(),
+        "grader_git_sha": _git_sha(), "review": str(options.review) if options.review else None,
+        "review_key": str(options.review_key) if getattr(options, "review_key", None) else None,
+        "input_hashes_from_collection": inputs_hashed_at_collection(saved),
+        "summary": summarize_phase2(records), "records": records,
+    }
+
+
+def regrade_main(options):
+    """Grade a saved --phase2 run again with the current graders, print the table, and save --out and --blind."""
+    try:
+        saved = json.loads(options.regrade.read_text("utf-8"))
+        review = load_review(options.review) if options.review else None
+        if review is not None and options.review_key:
+            review = keyed_review(review, load_review_key(options.review_key), saved, saved["records"])
+        fixture = load_phase2()
+        trusted = collected_fixture(saved) == fixture_digest()
+        records = regrade_records(saved["records"], fixture, review, trusted)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"Could not regrade {options.regrade}: {error}", file=sys.stderr)
+        return 1
+    print(f"Regraded {len(records)} saved replies from {options.regrade.name} (fixture sha256 {fixture_digest()[:12]}, "
+          f"collected with {str(collected_fixture(saved))[:12]}); no model was called")
+    if options.review_key:
+        print(f"Review key: {len(review)} verdicts of the combined review applied to this run's ratings")
+    for line in phase2_lines(summarize_phase2(records)):
+        print(line)
+    if options.out:
+        options.out.write_text(json.dumps(regrade_json(saved, records, fixture, options), indent=1, ensure_ascii=False), "utf-8")
+    if options.blind:
+        options.blind.write_text(json.dumps(rating_blind(records, fixture), indent=1, ensure_ascii=False), "utf-8")
+    return 0
+
+
+def compare_main(options):
+    """Print the paired comparison of two --out files and save --blind (both arms, shuffled, with its key)."""
+    runs = []
+    for path in options.compare:
+        try:
+            runs.append(json.loads(path.read_text("utf-8")))
+        except (OSError, ValueError) as error:
+            print(f"Could not read {path}: {error}", file=sys.stderr)
+            return 1
+    parent, candidate = runs
+    fixture = load_phase2()
+    try:
+        rows = compare_runs(parent, candidate, fixture)
+        for run, label in ((parent, "parent"), (candidate, "candidate")):
+            if run["fixture_sha256"] != fixture_digest():
+                raise CompareError(
+                    f"the {label} run used fixture {run['fixture_sha256'][:12]} but the current fixture is "
+                    f"{fixture_digest()[:12]}; regrade it first"
+                )
+            if run["grader_sha256"] != grader_digest():
+                raise CompareError(
+                    f"the {label} run was graded by other code (grader_sha256 {run['grader_sha256'][:12]}, current "
+                    f"{grader_digest()[:12]}); regrade it first"
+                )
+            if run["frozen"] != fixture["frozen"]:
+                raise CompareError(f"the {label} run's frozen manifest is not the current fixture's; regrade it first")
+    except CompareError as error:
+        print(f"Refusing to compare: {error}", file=sys.stderr)
+        return 2
+    for run, label, path in ((parent, "Parent", options.compare[0]), (candidate, "Candidate", options.compare[1])):
+        print(f"{label} {run['git_sha']} ({path.name}; {run['model']}, digest {str(run['model_digest'])[:12]})")
+    for line in compare_lines(rows):
+        print(line)
+    if options.blind:
+        entries, key = compare_blind(parent, candidate, fixture)
+        options.blind.write_text(json.dumps(entries, indent=1, ensure_ascii=False), "utf-8")
+        options.blind.with_name(options.blind.stem + ".key.json").write_text(json.dumps(key, indent=1), "utf-8")
+    return int(any(row["gate"] == "FAIL" for row in rows))
+
+
+def _unique_output(parser, path, flag):
+    """Refuse a path that is inside the repository (so it cannot be committed), that exists, or whose folder is missing."""
+    resolved = path.resolve()
+    root = Path(__file__).resolve().parent
+    if resolved == root or root in resolved.parents:
+        parser.error(f"{flag} must be a path outside the repository")
+    if resolved.exists():
+        parser.error(f"{flag} {path} already exists; use a new path")
+    if not resolved.parent.is_dir():
+        parser.error(f"the folder of {flag} {path} does not exist")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -1192,7 +3129,104 @@ def main():
         "--name-gap", action="store_true",
         help="With --name-recall, ask after an informal introduction, an essay and a translation request.",
     )
+    parser.add_argument(
+        "--phase2", choices=PHASE2_PARTS, metavar="PART",
+        help="Instead of the fixed cases, measure the frozen Phase 2 conversation cases: names, switches, groups or all.",
+    )
+    parser.add_argument(
+        "--client", choices=(*PHASE2_CLIENTS, "both"), default=None,
+        help="With --phase2 names, switches or all, the client that sends every turn (default: both).",
+    )
+    parser.add_argument(
+        "--split", choices=PHASE2_SPLITS, default=None, help="With --phase2, the cases to run (default: all).",
+    )
+    parser.add_argument(
+        "--limit", type=int, metavar="N", help="With --phase2, run only the first N cases of each part or group.",
+    )
+    parser.add_argument(
+        "--out", type=Path, metavar="FILE.json",
+        help="With --phase2, save every case as JSON; must be a new path outside the repository.",
+    )
+    parser.add_argument(
+        "--blind", type=Path, metavar="FILE",
+        help="With --phase2 or --compare, save the replies without their client or result, shuffled, for a blind reader "
+        "(--compare also saves FILE.key.json, which names the arm of each reply).",
+    )
+    parser.add_argument(
+        "--compare", nargs=2, type=Path, metavar=("PARENT.json", "CANDIDATE.json"),
+        help="Compare two --phase2 --out files case by case; no model is called. Refuses (exit 2) runs with a different "
+        "model, digest, settings, fixture, grader code, part, split or limit, the same commit (however it is named), a "
+        "parent that is not the recorded parent, or cases that do not pair or have different inputs.",
+    )
+    parser.add_argument(
+        "--regrade", type=Path, metavar="SAVED.json",
+        help="Grade the replies of a saved --phase2 --out file again with the current graders; no model is called. "
+        "Takes --review (with --review-key), --out and --blind. Refuses a record whose inputs differ from the current fixture's.",
+    )
+    parser.add_argument(
+        "--review", type=Path, metavar="FILE.json",
+        help="With --regrade, a JSON map of case id (or blind id) to {\"detail\": true or false}: the blind reader's verdict "
+        "on whether each rating reply cites a detail of the pair. A rating passes when its screen and its detail pass.",
+    )
+    parser.add_argument(
+        "--review-key", type=Path, metavar="FILE.key.json",
+        help="With --regrade and --review, the FILE.key.json that --compare --blind wrote: the review is of that combined "
+        "file (blind ids of both arms), and each arm's regrade takes the verdicts of its own replies.",
+    )
     options = parser.parse_args()
+    if options.review is not None and options.regrade is None:
+        parser.error("--review needs --regrade")
+    if options.review_key is not None and options.review is None:
+        parser.error("--review-key needs --review (and --regrade)")
+    if options.regrade is not None:
+        phase2_options = (options.phase2, options.compare, options.client, options.split, options.limit)
+        if any(value is not None for value in phase2_options):
+            parser.error("--regrade cannot be combined with --phase2, --compare, --client, --split or --limit")
+        other_modes = (
+            options.drift, options.repeats, options.recall, options.name_recall, options.long_recall,
+            options.compact_recall, options.recall_depth, options.output,
+        )
+        if any(value is not None for value in other_modes) or options.no_repeat_retry or options.name_gap:
+            parser.error("--regrade cannot be combined with other modes")
+        for flag, path in (("--regrade", options.regrade), ("--review", options.review), ("--review-key", options.review_key)):
+            if path is not None and not path.is_file():
+                parser.error(f"{flag} {path} is not a file")
+        for flag, path in (("--out", options.out), ("--blind", options.blind)):
+            if path is not None:
+                _unique_output(parser, path, flag)
+        return regrade_main(options)
+    if options.phase2 is not None or options.compare is not None:
+        other_modes = (
+            options.drift, options.repeats, options.recall, options.name_recall, options.long_recall,
+            options.compact_recall, options.recall_depth, options.output,
+        )
+        if any(value is not None for value in other_modes) or options.no_repeat_retry or options.name_gap:
+            parser.error("--phase2 and --compare cannot be combined with other modes")
+        if options.phase2 is not None and options.compare is not None:
+            parser.error("--phase2 cannot be combined with --compare")
+    if options.phase2 is None:
+        if options.client is not None or options.split is not None or options.limit is not None or options.out is not None:
+            parser.error("--client, --split, --limit and --out need --phase2")
+        if options.blind is not None and options.compare is None:
+            parser.error("--blind needs --phase2 or --compare")
+    else:
+        if options.limit is not None and options.limit < 1:
+            parser.error("--limit must be at least 1")
+        if options.client is not None and options.phase2 == "groups":
+            parser.error("--client does not apply to --phase2 groups")
+        options.client = options.client or "both"
+        options.split = options.split or "all"
+    if options.compare is not None:
+        if options.out is not None:
+            parser.error("--out does not apply to --compare")
+        for path in options.compare:
+            if not path.is_file():
+                parser.error(f"{path} is not a file")
+    for flag, path in (("--out", options.out), ("--blind", options.blind)):
+        if path is not None:
+            _unique_output(parser, path, flag)
+    if options.compare is not None:
+        return compare_main(options)
     if options.long_recall is not None and options.compact_recall is not None:
         parser.error("--long-recall cannot be combined with --compact-recall")
     for flag, count in (("--long-recall", options.long_recall), ("--compact-recall", options.compact_recall)):
@@ -1229,7 +3263,9 @@ def main():
             parser.error("--repeats cannot be combined with --drift")
     elif options.no_repeat_retry:
         parser.error("--no-repeat-retry needs --repeats")
-    if all(value is None for value in (
+    if options.phase2 is not None:
+        args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0, auto_max_tokens=True)
+    elif all(value is None for value in (
         options.drift, options.repeats, options.recall, options.name_recall, options.long_recall, options.compact_recall,
     )):
         args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
@@ -1241,6 +3277,8 @@ def main():
         parser.exit(1, f"{error}\n")
 
     print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
+    if options.phase2 is not None:
+        return phase2_main(options, args)
     if options.compact_recall is not None:
         depths = options.recall_depth or DEFAULT_COMPACT_DEPTHS
         print(f"Chat: facts, filler up to {', '.join(map(str, depths))} estimated tokens, question; "

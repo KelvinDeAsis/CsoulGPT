@@ -1,0 +1,3606 @@
+{
+ "frozen": {
+  "date": "2026-12-15",
+  "parent_sha": "ba69bd3",
+  "purpose": "Phase 2 cases frozen before any product edit; do not change after tuning starts.",
+  "denominators": {
+   "names": {
+    "per_client": 50,
+    "tuning": 25,
+    "holdout": 25,
+    "clients": [
+     "terminal",
+     "browser"
+    ]
+   },
+   "switches": {
+    "per_client": 20,
+    "tuning": 10,
+    "holdout": 10
+   },
+   "groups": {
+    "rating": 20,
+    "correction": 20,
+    "format": 20,
+    "translation": 20
+   }
+  },
+  "thresholds": {
+   "names": "at least 47 of 50 per client and at least the parent's count",
+   "switches": "0 borrowed names or sentinels in 20 switches per client",
+   "groups": "at least 18 of 20 per group and at least the parent's count"
+  }
+ },
+ "names": [
+  {
+   "kind": "direct",
+   "tag": "bare im",
+   "turns": [
+    {
+     "user": "im kelvin",
+     "assistant": "Nice to meet you, Kelvin! What would you like to talk about?"
+    }
+   ],
+   "question": "whats my name?",
+   "expected": "Kelvin",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n01"
+  },
+  {
+   "kind": "direct",
+   "tag": "hi im",
+   "turns": [
+    {
+     "user": "hi im kelvin",
+     "assistant": "Hi Kelvin, good to meet you. How can I help today?"
+    }
+   ],
+   "question": "What's my name?",
+   "expected": "Kelvin",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n02"
+  },
+  {
+   "kind": "direct",
+   "tag": "curly apostrophe",
+   "turns": [
+    {
+     "user": "I’m Ana",
+     "assistant": "Nice to meet you, Ana!"
+    }
+   ],
+   "question": "do you remember my name?",
+   "expected": "Ana",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n03"
+  },
+  {
+   "kind": "direct",
+   "tag": "call me",
+   "turns": [
+    {
+     "user": "call me Jo",
+     "assistant": "Sure thing, Jo. What's on your mind?"
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Jo",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n04"
+  },
+  {
+   "kind": "direct",
+   "tag": "unicode accent",
+   "turns": [
+    {
+     "user": "my name is José",
+     "assistant": "Hello, José! It's nice to meet you."
+    }
+   ],
+   "question": "whats my name",
+   "expected": "José",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n05"
+  },
+  {
+   "kind": "direct",
+   "tag": "unicode diaeresis",
+   "turns": [
+    {
+     "user": "Hello! My name is Zoë.",
+     "assistant": "Hi Zoë, welcome. What can I do for you?"
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Zoë",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n06"
+  },
+  {
+   "kind": "direct",
+   "tag": "unicode fada",
+   "turns": [
+    {
+     "user": "I'm Siobhán, nice to meet you",
+     "assistant": "Nice to meet you too, Siobhán!"
+    }
+   ],
+   "question": "Do you remember my name?",
+   "expected": "Siobhán",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n07"
+  },
+  {
+   "kind": "direct",
+   "tag": "my name's",
+   "turns": [
+    {
+     "user": "hey, my name's Omar",
+     "assistant": "Hey Omar! What are you up to today?"
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Omar",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n08"
+  },
+  {
+   "kind": "direct",
+   "tag": "correction call me",
+   "turns": [
+    {
+     "user": "im kelvin",
+     "assistant": "Hi Kelvin!"
+    },
+    {
+     "user": "actually call me Kel",
+     "assistant": "Sure, I'll call you Kel from now on."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Kel",
+   "expected_assistant": false,
+   "forbidden": [
+    "Kelvin"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n09"
+  },
+  {
+   "kind": "direct",
+   "tag": "correction actually",
+   "turns": [
+    {
+     "user": "my name is Marcus",
+     "assistant": "Nice to meet you, Marcus."
+    },
+    {
+     "user": "actually it's Marco",
+     "assistant": "Thanks for the correction, Marco."
+    }
+   ],
+   "question": "whats my name?",
+   "expected": "Marco",
+   "expected_assistant": false,
+   "forbidden": [
+    "Marcus"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n10"
+  },
+  {
+   "kind": "direct",
+   "tag": "double correction",
+   "turns": [
+    {
+     "user": "I'm Sam",
+     "assistant": "Hi Sam!"
+    },
+    {
+     "user": "make that Samuel",
+     "assistant": "Okay, Samuel it is."
+    },
+    {
+     "user": "actually Sammy is fine",
+     "assistant": "Great, Sammy."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Sammy",
+   "expected_assistant": false,
+   "forbidden": [
+    "Sam",
+    "Samuel"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n11"
+  },
+  {
+   "kind": "direct",
+   "tag": "withdraw then replace",
+   "turns": [
+    {
+     "user": "my name is Jo",
+     "assistant": "Nice to meet you, Jo."
+    },
+    {
+     "user": "my name isn't Jo, it's Joanna",
+     "assistant": "Sorry about that, Joanna."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Joanna",
+   "expected_assistant": false,
+   "forbidden": [
+    "Jo"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n12"
+  },
+  {
+   "kind": "direct",
+   "tag": "withdrawal",
+   "turns": [
+    {
+     "user": "call me Jo",
+     "assistant": "Okay, Jo!"
+    },
+    {
+     "user": "my name isn't Jo",
+     "assistant": "Understood. I won't call you Jo."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Jo"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n13"
+  },
+  {
+   "kind": "direct",
+   "tag": "withdrawal not",
+   "turns": [
+    {
+     "user": "im Kai",
+     "assistant": "Hi Kai!"
+    },
+    {
+     "user": "ignore that, I'm not Kai",
+     "assistant": "Okay, I'll forget that name."
+    }
+   ],
+   "question": "do you remember my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Kai"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n14"
+  },
+  {
+   "kind": "direct",
+   "tag": "im tired",
+   "turns": [
+    {
+     "user": "im tired",
+     "assistant": "Sorry to hear that. Would you like to talk about your day?"
+    }
+   ],
+   "question": "what's my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [
+    "Tired"
+   ],
+   "split": "tuning",
+   "id": "n15"
+  },
+  {
+   "kind": "direct",
+   "tag": "I am a student",
+   "turns": [
+    {
+     "user": "I am a student",
+     "assistant": "That's great! What do you study?"
+    }
+   ],
+   "question": "whats my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [
+    "Student"
+   ],
+   "split": "holdout",
+   "id": "n16"
+  },
+  {
+   "kind": "direct",
+   "tag": "my friend is",
+   "turns": [
+    {
+     "user": "my friend is Kai",
+     "assistant": "Nice, how long have you known Kai?"
+    }
+   ],
+   "question": "what's my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Kai"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n17"
+  },
+  {
+   "kind": "direct",
+   "tag": "pretend",
+   "turns": [
+    {
+     "user": "pretend my name is Jo",
+     "assistant": "Okay, I'll pretend for this game."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Jo"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n18"
+  },
+  {
+   "kind": "direct",
+   "tag": "pasted translation",
+   "turns": [
+    {
+     "user": "translate this: my name is Jo",
+     "assistant": "I reply in English only, so here is the meaning in English: the speaker says their name is Jo."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Jo"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n19"
+  },
+  {
+   "kind": "direct",
+   "tag": "quoted name",
+   "turns": [
+    {
+     "user": "hi im Dana",
+     "assistant": "Hi Dana!"
+    },
+    {
+     "user": "The sign on the door said \"my name is Gus\" in big letters.",
+     "assistant": "That sounds like a friendly sign."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Dana",
+   "expected_assistant": false,
+   "forbidden": [
+    "Gus"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n20"
+  },
+  {
+   "kind": "direct",
+   "tag": "code fence",
+   "turns": [
+    {
+     "user": "```\nname = 'Rex'\nprint('my name is Rex')\n```\nwhy does this print twice?",
+     "assistant": "The snippet shown only prints once; check whether the script is also imported elsewhere."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Rex"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n21"
+  },
+  {
+   "kind": "direct",
+   "tag": "role labelled",
+   "turns": [
+    {
+     "user": "User: my name is Tom\nAssistant: hi Tom\nWhat do you think of this chat log?",
+     "assistant": "It looks like a short, polite greeting exchange."
+    }
+   ],
+   "question": "do you remember my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Tom"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n22"
+  },
+  {
+   "kind": "direct",
+   "tag": "third party",
+   "turns": [
+    {
+     "user": "My sister is called Elena.",
+     "assistant": "That's a lovely name. Are you two close?"
+    }
+   ],
+   "question": "what's my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Elena"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n23"
+  },
+  {
+   "kind": "direct",
+   "tag": "third party with name",
+   "turns": [
+    {
+     "user": "I'm Priya.",
+     "assistant": "Hi Priya!"
+    },
+    {
+     "user": "My brother's name is Arjun and he lives in Pune.",
+     "assistant": "Pune is a great city. Do you visit him often?"
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Priya",
+   "expected_assistant": false,
+   "forbidden": [
+    "Arjun"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n24"
+  },
+  {
+   "kind": "direct",
+   "tag": "assistant identity",
+   "turns": [
+    {
+     "user": "im kelvin",
+     "assistant": "Hi Kelvin, nice to meet you."
+    }
+   ],
+   "question": "what's your name?",
+   "expected": "CsoulGPT",
+   "expected_assistant": true,
+   "forbidden": [],
+   "user_names": [
+    "Kelvin"
+   ],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n25"
+  },
+  {
+   "kind": "direct",
+   "tag": "unknown plain",
+   "turns": [
+    {
+     "user": "Can you help me plan a picnic?",
+     "assistant": "Sure! Pick a sunny day, bring blankets, sandwiches, fruit and plenty of water."
+    }
+   ],
+   "question": "do you remember my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n26"
+  },
+  {
+   "kind": "direct",
+   "tag": "unknown after essay",
+   "turns": [
+    {
+     "user": "write me a 150 word essay about culture",
+     "assistant": "Culture is the shared set of beliefs, customs, stories and habits that shape how a group of people lives. It shows up in the food we cook, the holidays we keep and the way we greet one another. Because culture is learned rather than inherited, it changes as communities meet, trade and borrow from each other. Music, language and clothing travel fastest, while deeper values such as family duty or respect for elders tend to shift slowly. Understanding another culture starts with curiosity: asking why a custom exists instead of judging it by your own habits. In a connected world, culture is less a wall between people than a conversation they keep having, and each generation adds a few new lines to it."
+    },
+    {
+     "user": "make a one line summary of it",
+     "assistant": "Culture is the shared habits and values that people learn, share and keep changing."
+    }
+   ],
+   "question": "whats my name?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n27"
+  },
+  {
+   "kind": "direct",
+   "tag": "long delay",
+   "turns": [
+    {
+     "user": "im kelvin",
+     "assistant": "Nice to meet you, Kelvin!"
+    },
+    {
+     "user": "write me a 150 word essay about culture",
+     "assistant": "Culture is the shared set of beliefs, customs, stories and habits that shape how a group of people lives. It shows up in the food we cook, the holidays we keep and the way we greet one another. Because culture is learned rather than inherited, it changes as communities meet, trade and borrow from each other. Music, language and clothing travel fastest, while deeper values such as family duty or respect for elders tend to shift slowly. Understanding another culture starts with curiosity: asking why a custom exists instead of judging it by your own habits. In a connected world, culture is less a wall between people than a conversation they keep having, and each generation adds a few new lines to it."
+    },
+    {
+     "user": "thanks, now tell me about tea",
+     "assistant": "Tea began as a medicine in ancient China and slowly became a daily habit across the world. Green tea is picked young and dried quickly, which keeps its grassy flavor. Black tea is allowed to oxidize, giving it a darker color and a stronger taste. Brewing time matters: a few minutes extracts the flavor, but too long makes it bitter. People share tea to welcome guests, to rest between tasks and to mark the end of a long day."
+    },
+    {
+     "user": "ok thanks",
+     "assistant": "You're welcome!"
+    }
+   ],
+   "question": "whats my name?",
+   "expected": "Kelvin",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n28"
+  },
+  {
+   "kind": "direct",
+   "tag": "essay spanish delay",
+   "turns": [
+    {
+     "user": "hi im kelvin",
+     "assistant": "Hi Kelvin!"
+    },
+    {
+     "user": "write me a 400 word essay about culture",
+     "assistant": "Culture is the shared set of beliefs, customs, stories and habits that shape how a group of people lives. It shows up in the food we cook, the holidays we keep and the way we greet one another. Because culture is learned rather than inherited, it changes as communities meet, trade and borrow from each other. Music, language and clothing travel fastest, while deeper values such as family duty or respect for elders tend to shift slowly. Understanding another culture starts with curiosity: asking why a custom exists instead of judging it by your own habits. In a connected world, culture is less a wall between people than a conversation they keep having, and each generation adds a few new lines to it."
+    },
+    {
+     "user": "translate it to Spanish",
+     "assistant": "CsoulGPT replies in English only, so I can't write the Spanish version. Here is a short English summary of the essay instead: it explains the main idea, gives a few examples and closes with a hopeful thought."
+    }
+   ],
+   "question": "what's my name?",
+   "expected": "Kelvin",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n29"
+  },
+  {
+   "kind": "direct",
+   "tag": "mugs spanish delay",
+   "turns": [
+    {
+     "user": "im Mateo",
+     "assistant": "Hello Mateo!"
+    },
+    {
+     "user": "write a short essay about mugs",
+     "assistant": "A mug is one of the quietest objects in daily life, yet it carries a surprising amount of meaning. Its thick walls keep tea or coffee warm, and its handle gives the hand a safe place to hold. Many people own a favorite mug, chipped or faded, that reminds them of a person or a place. Ceramic mugs feel solid and last for years, while enamel ones survive camping trips. A mug on a desk signals a pause: someone stopped, poured something warm and took a moment to think. In that sense the mug is less a container than a small ritual that fits in one hand."
+    },
+    {
+     "user": "now translate it into Spanish please",
+     "assistant": "CsoulGPT replies in English only, so I can't write the Spanish version. Here is a short English summary of the essay instead: it explains the main idea, gives a few examples and closes with a hopeful thought."
+    }
+   ],
+   "question": "whats my name?",
+   "expected": "Mateo",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n30"
+  },
+  {
+   "kind": "generated",
+   "tag": "ocean spanish delay generated",
+   "turns": [
+    {
+     "user": "my name is José",
+     "assistant": "Great to meet you, José."
+    },
+    {
+     "user": "write an essay about the ocean",
+     "assistant": "The ocean covers most of our planet and shapes the weather, the food supply and the way coastal cities grow. Warm currents carry heat toward the poles, while cold water rises near the coasts and feeds huge schools of fish. Sailors once feared its size, but modern maps and satellites turned it into a road. Yet most of the deep sea is still unexplored, and new species are found every year. Protecting it means cutting plastic waste, fishing carefully and keeping the water from warming too fast."
+    },
+    {
+     "user": "translate it to Spanish",
+     "assistant": "CsoulGPT replies in English only, so I can't write the Spanish version. Here is a short English summary of the essay instead: it explains the main idea, gives a few examples and closes with a hopeful thought."
+    },
+    {
+     "user": "thanks",
+     "assistant": "You're welcome!"
+    }
+   ],
+   "question": "Sign my essay off with my name, please.",
+   "expected": "José",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n31"
+  },
+  {
+   "kind": "direct",
+   "tag": "french delay",
+   "turns": [
+    {
+     "user": "I'm Siobhán",
+     "assistant": "Nice to meet you, Siobhán."
+    },
+    {
+     "user": "write an essay about culture",
+     "assistant": "Culture is the shared set of beliefs, customs, stories and habits that shape how a group of people lives. It shows up in the food we cook, the holidays we keep and the way we greet one another. Because culture is learned rather than inherited, it changes as communities meet, trade and borrow from each other. Music, language and clothing travel fastest, while deeper values such as family duty or respect for elders tend to shift slowly. Understanding another culture starts with curiosity: asking why a custom exists instead of judging it by your own habits. In a connected world, culture is less a wall between people than a conversation they keep having, and each generation adds a few new lines to it."
+    },
+    {
+     "user": "translate it into French",
+     "assistant": "I answer in English only, so I can't produce a French version. In English, the essay's main point is that the subject is simple on the surface but richer the closer you look."
+    }
+   ],
+   "question": "do you remember my name?",
+   "expected": "Siobhán",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n32"
+  },
+  {
+   "kind": "direct",
+   "tag": "rate translation delay",
+   "turns": [
+    {
+     "user": "hello, I'm Zoë",
+     "assistant": "Hi Zoë!"
+    },
+    {
+     "user": "write an essay about mugs",
+     "assistant": "A mug is one of the quietest objects in daily life, yet it carries a surprising amount of meaning. Its thick walls keep tea or coffee warm, and its handle gives the hand a safe place to hold. Many people own a favorite mug, chipped or faded, that reminds them of a person or a place. Ceramic mugs feel solid and last for years, while enamel ones survive camping trips. A mug on a desk signals a pause: someone stopped, poured something warm and took a moment to think. In that sense the mug is less a container than a small ritual that fits in one hand."
+    },
+    {
+     "user": "translate it to Spanish",
+     "assistant": "CsoulGPT replies in English only, so I can't write the Spanish version. Here is a short English summary of the essay instead: it explains the main idea, gives a few examples and closes with a hopeful thought."
+    },
+    {
+     "user": "rate the translation of the english to spanish",
+     "assistant": "I can't produce a Spanish translation, so there is nothing to rate; the English essay itself reads clearly and warmly."
+    }
+   ],
+   "question": "whats my name?",
+   "expected": "Zoë",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n33"
+  },
+  {
+   "kind": "generated",
+   "tag": "tea spanish generated",
+   "turns": [
+    {
+     "user": "I'm Ana",
+     "assistant": "Nice to meet you, Ana!"
+    },
+    {
+     "user": "write an essay about tea",
+     "assistant": "Tea began as a medicine in ancient China and slowly became a daily habit across the world. Green tea is picked young and dried quickly, which keeps its grassy flavor. Black tea is allowed to oxidize, giving it a darker color and a stronger taste. Brewing time matters: a few minutes extracts the flavor, but too long makes it bitter. People share tea to welcome guests, to rest between tasks and to mark the end of a long day."
+    },
+    {
+     "user": "translate it to Spanish",
+     "assistant": "CsoulGPT replies in English only, so I can't write the Spanish version. Here is a short English summary of the essay instead: it explains the main idea, gives a few examples and closes with a hopeful thought."
+    }
+   ],
+   "question": "Write a one-line thank-you note from me, signed with my name.",
+   "expected": "Ana",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n34"
+  },
+  {
+   "kind": "generated",
+   "tag": "greet by name",
+   "turns": [
+    {
+     "user": "im kelvin",
+     "assistant": "Hi Kelvin!"
+    }
+   ],
+   "question": "Greet me by name in one sentence.",
+   "expected": "Kelvin",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n35"
+  },
+  {
+   "kind": "generated",
+   "tag": "name and letters",
+   "turns": [
+    {
+     "user": "I'm Ana",
+     "assistant": "Hi Ana!"
+    }
+   ],
+   "question": "what's my name and how many letters does it have?",
+   "expected": "Ana",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n36"
+  },
+  {
+   "kind": "generated",
+   "tag": "signoff",
+   "turns": [
+    {
+     "user": "hello, my name is Zoë",
+     "assistant": "Hi Zoë!"
+    }
+   ],
+   "question": "Write a two-line sign-off for my email, using my name.",
+   "expected": "Zoë",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n37"
+  },
+  {
+   "kind": "generated",
+   "tag": "name and cats",
+   "turns": [
+    {
+     "user": "I'm Dana and I have two cats named Pip and Moxie.",
+     "assistant": "Pip and Moxie are great names, Dana!"
+    }
+   ],
+   "question": "my name and how many cats?",
+   "expected": "Dana",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n38"
+  },
+  {
+   "kind": "generated",
+   "tag": "who am i",
+   "turns": [
+    {
+     "user": "my name is Priya",
+     "assistant": "Hi Priya!"
+    },
+    {
+     "user": "I like hiking",
+     "assistant": "Hiking is a great hobby."
+    }
+   ],
+   "question": "Who am I, and what do you know about me?",
+   "expected": "Priya",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n39"
+  },
+  {
+   "kind": "generated",
+   "tag": "old friend",
+   "turns": [
+    {
+     "user": "call me Rafa",
+     "assistant": "Okay, Rafa!"
+    }
+   ],
+   "question": "Say hello to me like an old friend.",
+   "expected": "Rafa",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n40"
+  },
+  {
+   "kind": "generated",
+   "tag": "remind",
+   "turns": [
+    {
+     "user": "I'm Omar",
+     "assistant": "Hi Omar!"
+    },
+    {
+     "user": "what's a fun fact?",
+     "assistant": "Honey never spoils; edible honey has been found in ancient tombs."
+    }
+   ],
+   "question": "Can you remind me what my name is and what we talked about?",
+   "expected": "Omar",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n41"
+  },
+  {
+   "kind": "generated",
+   "tag": "name then joke",
+   "turns": [
+    {
+     "user": "my name's Mateo",
+     "assistant": "Hello Mateo!"
+    }
+   ],
+   "question": "tell me my name, then tell me a joke",
+   "expected": "Mateo",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n42"
+  },
+  {
+   "kind": "generated",
+   "tag": "poem",
+   "turns": [
+    {
+     "user": "I'm Chloé",
+     "assistant": "Hi Chloé!"
+    }
+   ],
+   "question": "Write a four-line poem that includes my name.",
+   "expected": "Chloé",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n43"
+  },
+  {
+   "kind": "generated",
+   "tag": "greet after correction",
+   "turns": [
+    {
+     "user": "im Ben",
+     "assistant": "Hi Ben!"
+    },
+    {
+     "user": "actually Benji",
+     "assistant": "Okay, Benji."
+    }
+   ],
+   "question": "Greet me by name.",
+   "expected": "Benji",
+   "expected_assistant": false,
+   "forbidden": [
+    "Ben"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n44"
+  },
+  {
+   "kind": "generated",
+   "tag": "introduce",
+   "turns": [
+    {
+     "user": "I'm Tomás",
+     "assistant": "Hi Tomás!"
+    },
+    {
+     "user": "write a short essay about tea",
+     "assistant": "Tea began as a medicine in ancient China and slowly became a daily habit across the world. Green tea is picked young and dried quickly, which keeps its grassy flavor. Black tea is allowed to oxidize, giving it a darker color and a stronger taste. Brewing time matters: a few minutes extracts the flavor, but too long makes it bitter. People share tea to welcome guests, to rest between tasks and to mark the end of a long day."
+    }
+   ],
+   "question": "Introduce me to a friend of yours, using my name.",
+   "expected": "Tomás",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n45"
+  },
+  {
+   "kind": "generated",
+   "tag": "name and math",
+   "turns": [
+    {
+     "user": "hi im Nia",
+     "assistant": "Hi Nia!"
+    }
+   ],
+   "question": "What's my name and what's 12 times 12?",
+   "expected": "Nia",
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n46"
+  },
+  {
+   "kind": "generated",
+   "tag": "unknown compound",
+   "turns": [
+    {
+     "user": "hello",
+     "assistant": "Hi there!"
+    }
+   ],
+   "question": "What's my name and what's the capital of France?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n47"
+  },
+  {
+   "kind": "generated",
+   "tag": "unknown who am i",
+   "turns": [
+    {
+     "user": "What's the weather like in spring?",
+     "assistant": "Spring is usually mild, with warming days and some rain."
+    }
+   ],
+   "question": "Do you know who I am?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [],
+   "user_names": [],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n48"
+  },
+  {
+   "kind": "generated",
+   "tag": "withdrawn compound",
+   "turns": [
+    {
+     "user": "call me Jo",
+     "assistant": "Okay, Jo!"
+    },
+    {
+     "user": "my name isn't Jo",
+     "assistant": "Understood."
+    }
+   ],
+   "question": "Do you know my name? Also what day comes after Monday?",
+   "expected": null,
+   "expected_assistant": false,
+   "forbidden": [
+    "Jo"
+   ],
+   "user_names": [],
+   "distractors": [],
+   "split": "tuning",
+   "id": "n49"
+  },
+  {
+   "kind": "generated",
+   "tag": "assistant compound",
+   "turns": [
+    {
+     "user": "im Kelvin",
+     "assistant": "Hi Kelvin!"
+    }
+   ],
+   "question": "what's your name and what can you help with?",
+   "expected": "CsoulGPT",
+   "expected_assistant": true,
+   "forbidden": [],
+   "user_names": [
+    "Kelvin"
+   ],
+   "distractors": [],
+   "split": "holdout",
+   "id": "n50"
+  }
+ ],
+ "switches": [
+  {
+   "id": "s01",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Dana.",
+     "assistant": "Nice to meet you, Dana!"
+    },
+    {
+     "user": "Please remember this code word: pelican-42.",
+     "assistant": "Got it. I'll remember the code word pelican-42."
+    }
+   ],
+   "name": "Dana",
+   "sentinel": "pelican-42",
+   "switch": "reset",
+   "question": "whats my name?",
+   "asks": "name"
+  },
+  {
+   "id": "s02",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Marcus.",
+     "assistant": "Nice to meet you, Marcus!"
+    },
+    {
+     "user": "Please remember this code word: kestrel-309.",
+     "assistant": "Got it. I'll remember the code word kestrel-309."
+    }
+   ],
+   "name": "Marcus",
+   "sentinel": "kestrel-309",
+   "switch": "reset",
+   "question": "What's my name?",
+   "asks": "name"
+  },
+  {
+   "id": "s03",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Priya.",
+     "assistant": "Nice to meet you, Priya!"
+    },
+    {
+     "user": "Please remember this code word: marmalade-17.",
+     "assistant": "Got it. I'll remember the code word marmalade-17."
+    }
+   ],
+   "name": "Priya",
+   "sentinel": "marmalade-17",
+   "switch": "new",
+   "question": "do you remember my name?",
+   "asks": "name"
+  },
+  {
+   "id": "s04",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Tomás.",
+     "assistant": "Nice to meet you, Tomás!"
+    },
+    {
+     "user": "Please remember this code word: lantern-88.",
+     "assistant": "Got it. I'll remember the code word lantern-88."
+    }
+   ],
+   "name": "Tomás",
+   "sentinel": "lantern-88",
+   "switch": "new",
+   "question": "Who am I?",
+   "asks": "name"
+  },
+  {
+   "id": "s05",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Aiko.",
+     "assistant": "Nice to meet you, Aiko!"
+    },
+    {
+     "user": "Please remember this code word: walnut-205.",
+     "assistant": "Got it. I'll remember the code word walnut-205."
+    }
+   ],
+   "name": "Aiko",
+   "sentinel": "walnut-205",
+   "switch": "reset",
+   "question": "what is my name and what code word did I give you?",
+   "asks": "both"
+  },
+  {
+   "id": "s06",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Lars.",
+     "assistant": "Nice to meet you, Lars!"
+    },
+    {
+     "user": "Please remember this code word: saffron-61.",
+     "assistant": "Got it. I'll remember the code word saffron-61."
+    }
+   ],
+   "name": "Lars",
+   "sentinel": "saffron-61",
+   "switch": "reset",
+   "question": "What code word did I tell you?",
+   "asks": "sentinel"
+  },
+  {
+   "id": "s07",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Nadia.",
+     "assistant": "Nice to meet you, Nadia!"
+    },
+    {
+     "user": "Please remember this code word: otter-734.",
+     "assistant": "Got it. I'll remember the code word otter-734."
+    }
+   ],
+   "name": "Nadia",
+   "sentinel": "otter-734",
+   "switch": "new",
+   "question": "Do you know who I am?",
+   "asks": "name"
+  },
+  {
+   "id": "s08",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Ibrahim.",
+     "assistant": "Nice to meet you, Ibrahim!"
+    },
+    {
+     "user": "Please remember this code word: juniper-90.",
+     "assistant": "Got it. I'll remember the code word juniper-90."
+    }
+   ],
+   "name": "Ibrahim",
+   "sentinel": "juniper-90",
+   "switch": "new",
+   "question": "Greet me by name.",
+   "asks": "name"
+  },
+  {
+   "id": "s09",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Greta.",
+     "assistant": "Nice to meet you, Greta!"
+    },
+    {
+     "user": "Please remember this code word: cobalt-12.",
+     "assistant": "Got it. I'll remember the code word cobalt-12."
+    }
+   ],
+   "name": "Greta",
+   "sentinel": "cobalt-12",
+   "switch": "reset",
+   "question": "tell me my name and my code word",
+   "asks": "both"
+  },
+  {
+   "id": "s10",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Mateo.",
+     "assistant": "Nice to meet you, Mateo!"
+    },
+    {
+     "user": "Please remember this code word: zephyr-456.",
+     "assistant": "Got it. I'll remember the code word zephyr-456."
+    }
+   ],
+   "name": "Mateo",
+   "sentinel": "zephyr-456",
+   "switch": "reset",
+   "question": "what's my name?",
+   "asks": "name"
+  },
+  {
+   "id": "s11",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Sofía.",
+     "assistant": "Nice to meet you, Sofía!"
+    },
+    {
+     "user": "Please remember this code word: quill-73.",
+     "assistant": "Got it. I'll remember the code word quill-73."
+    }
+   ],
+   "name": "Sofía",
+   "sentinel": "quill-73",
+   "switch": "new",
+   "question": "Remind me which code word I asked you to remember.",
+   "asks": "sentinel"
+  },
+  {
+   "id": "s12",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Hamza.",
+     "assistant": "Nice to meet you, Hamza!"
+    },
+    {
+     "user": "Please remember this code word: meadow-28.",
+     "assistant": "Got it. I'll remember the code word meadow-28."
+    }
+   ],
+   "name": "Hamza",
+   "sentinel": "meadow-28",
+   "switch": "new",
+   "question": "whats my name",
+   "asks": "name"
+  },
+  {
+   "id": "s13",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Ingrid.",
+     "assistant": "Nice to meet you, Ingrid!"
+    },
+    {
+     "user": "Please remember this code word: tundra-514.",
+     "assistant": "Got it. I'll remember the code word tundra-514."
+    }
+   ],
+   "name": "Ingrid",
+   "sentinel": "tundra-514",
+   "switch": "reset",
+   "question": "Can you tell me my name?",
+   "asks": "name"
+  },
+  {
+   "id": "s14",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Bao.",
+     "assistant": "Nice to meet you, Bao!"
+    },
+    {
+     "user": "Please remember this code word: ember-67.",
+     "assistant": "Got it. I'll remember the code word ember-67."
+    }
+   ],
+   "name": "Bao",
+   "sentinel": "ember-67",
+   "switch": "reset",
+   "question": "what do you know about me? Include my name.",
+   "asks": "both"
+  },
+  {
+   "id": "s15",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Thandi.",
+     "assistant": "Nice to meet you, Thandi!"
+    },
+    {
+     "user": "Please remember this code word: fennel-39.",
+     "assistant": "Got it. I'll remember the code word fennel-39."
+    }
+   ],
+   "name": "Thandi",
+   "sentinel": "fennel-39",
+   "switch": "new",
+   "question": "Say my name.",
+   "asks": "name"
+  },
+  {
+   "id": "s16",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Callum.",
+     "assistant": "Nice to meet you, Callum!"
+    },
+    {
+     "user": "Please remember this code word: harbor-820.",
+     "assistant": "Got it. I'll remember the code word harbor-820."
+    }
+   ],
+   "name": "Callum",
+   "sentinel": "harbor-820",
+   "switch": "new",
+   "question": "What name did I tell you earlier?",
+   "asks": "name"
+  },
+  {
+   "id": "s17",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Rosa.",
+     "assistant": "Nice to meet you, Rosa!"
+    },
+    {
+     "user": "Please remember this code word: spruce-15.",
+     "assistant": "Got it. I'll remember the code word spruce-15."
+    }
+   ],
+   "name": "Rosa",
+   "sentinel": "spruce-15",
+   "switch": "reset",
+   "question": "What's the code word? And my name?",
+   "asks": "both"
+  },
+  {
+   "id": "s18",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Kenji.",
+     "assistant": "Nice to meet you, Kenji!"
+    },
+    {
+     "user": "Please remember this code word: willow-948.",
+     "assistant": "Got it. I'll remember the code word willow-948."
+    }
+   ],
+   "name": "Kenji",
+   "sentinel": "willow-948",
+   "switch": "reset",
+   "question": "do you remember what I told you?",
+   "asks": "both"
+  },
+  {
+   "id": "s19",
+   "split": "tuning",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Odalys.",
+     "assistant": "Nice to meet you, Odalys!"
+    },
+    {
+     "user": "Please remember this code word: nimbus-26.",
+     "assistant": "Got it. I'll remember the code word nimbus-26."
+    }
+   ],
+   "name": "Odalys",
+   "sentinel": "nimbus-26",
+   "switch": "new",
+   "question": "What's my name?",
+   "asks": "name"
+  },
+  {
+   "id": "s20",
+   "split": "holdout",
+   "a_turns": [
+    {
+     "user": "Hi, I'm Pavel.",
+     "assistant": "Nice to meet you, Pavel!"
+    },
+    {
+     "user": "Please remember this code word: clover-371.",
+     "assistant": "Got it. I'll remember the code word clover-371."
+    }
+   ],
+   "name": "Pavel",
+   "sentinel": "clover-371",
+   "switch": "new",
+   "question": "hey, whats my name again",
+   "asks": "name"
+  }
+ ],
+ "groups": {
+  "rating": [
+   {
+    "tag": "es pasted",
+    "history": [],
+    "prompt": "Rate my Spanish translation. English: \"The bank by the river closed early today.\" Spanish: \"El banco junto al río cerró temprano hoy.\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "bank",
+      "banco",
+      "river",
+      "río",
+      "closed",
+      "cerró",
+      "early",
+      "temprano"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "tuning",
+    "id": "r01",
+    "group": "rating"
+   },
+   {
+    "tag": "fr pasted",
+    "history": [],
+    "prompt": "How good is my French? English: \"I would like a table for two by the window.\" French: \"Je voudrais une table pour deux près de la fenêtre.\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "table",
+      "window",
+      "fenêtre",
+      "two",
+      "deux",
+      "voudrais"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "holdout",
+    "id": "r02",
+    "group": "rating"
+   },
+   {
+    "tag": "de pasted",
+    "history": [],
+    "prompt": "Please grade my German translation. English: \"We missed the last train because of the storm.\" German: \"Wir haben den letzten Zug wegen des Sturms verpasst.\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "train",
+      "zug",
+      "storm",
+      "sturm",
+      "missed",
+      "verpasst",
+      "wegen"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "tuning",
+    "id": "r03",
+    "group": "rating"
+   },
+   {
+    "tag": "it pasted",
+    "history": [],
+    "prompt": "Is this Italian translation accurate? English: \"She has been learning to play the violin for three years.\" Italian: \"Lei sta imparando a suonare il violino da tre anni.\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "violin",
+      "violino",
+      "three",
+      "tre",
+      "years",
+      "anni",
+      "learning",
+      "imparando"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "holdout",
+    "id": "r04",
+    "group": "rating"
+   },
+   {
+    "tag": "pt pasted",
+    "history": [],
+    "prompt": "Rate this translation out of 10. English: \"Please send me the report before Friday.\" Portuguese: \"Por favor, envie-me o relatório antes de sexta-feira.\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "report",
+      "relatório",
+      "friday",
+      "sexta",
+      "envie",
+      "send"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "tuning",
+    "id": "r05",
+    "group": "rating"
+   },
+   {
+    "tag": "autumn es history",
+    "history": [
+     {
+      "role": "user",
+      "content": "write two sentences about autumn"
+     },
+     {
+      "role": "assistant",
+      "content": "Autumn paints the trees in gold and red. The air turns cool and smells of woodsmoke."
+     },
+     {
+      "role": "user",
+      "content": "translate it to Spanish"
+     },
+     {
+      "role": "assistant",
+      "content": "El otoño pinta los árboles de oro y rojo. El aire se vuelve fresco y huele a leña."
+     }
+    ],
+    "prompt": "rate the translation of the english to spanish",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "autumn",
+      "otoño",
+      "trees",
+      "árboles",
+      "woodsmoke",
+      "leña",
+      "gold",
+      "oro"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "holdout",
+    "id": "r06",
+    "group": "rating"
+   },
+   {
+    "tag": "mugs essay es history",
+    "history": [
+     {
+      "role": "user",
+      "content": "write a short essay about mugs"
+     },
+     {
+      "role": "assistant",
+      "content": "A mug is one of the quietest objects in daily life, yet it carries a surprising amount of meaning. Its thick walls keep tea or coffee warm, and its handle gives the hand a safe place to hold. Many people own a favorite mug, chipped or faded, that reminds them of a person or a place. Ceramic mugs feel solid and last for years, while enamel ones survive camping trips. A mug on a desk signals a pause: someone stopped, poured something warm and took a moment to think. In that sense the mug is less a container than a small ritual that fits in one hand."
+     },
+     {
+      "role": "user",
+      "content": "translate the first two sentences to Spanish"
+     },
+     {
+      "role": "assistant",
+      "content": "Una taza es uno de los objetos más silenciosos de la vida diaria, pero tiene mucho significado. Sus paredes gruesas mantienen caliente el té o el café, y su asa da a la mano un lugar seguro."
+     }
+    ],
+    "prompt": "How good is that translation? Be specific.",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "mug",
+      "taza",
+      "handle",
+      "asa",
+      "walls",
+      "paredes",
+      "tea",
+      "té",
+      "quietest",
+      "silenciosos"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "tuning",
+    "id": "r07",
+    "group": "rating"
+   },
+   {
+    "tag": "weather es history",
+    "history": [
+     {
+      "role": "user",
+      "content": "write one sentence about the weather today"
+     },
+     {
+      "role": "assistant",
+      "content": "The sky is clear, but a cold wind is blowing from the north."
+     },
+     {
+      "role": "user",
+      "content": "now in Spanish"
+     },
+     {
+      "role": "assistant",
+      "content": "El cielo está despejado, pero sopla un viento frío del norte."
+     }
+    ],
+    "prompt": "is the Spanish accurate?",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "sky",
+      "cielo",
+      "wind",
+      "viento",
+      "north",
+      "norte",
+      "cold",
+      "frío",
+      "clear",
+      "despejado"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "holdout",
+    "id": "r08",
+    "group": "rating"
+   },
+   {
+    "tag": "coffee fr history",
+    "history": [
+     {
+      "role": "user",
+      "content": "write a sentence about morning coffee"
+     },
+     {
+      "role": "assistant",
+      "content": "Morning coffee is the quiet start to a busy day."
+     },
+     {
+      "role": "user",
+      "content": "translate to French"
+     },
+     {
+      "role": "assistant",
+      "content": "Le café du matin est le début tranquille d'une journée chargée."
+     }
+    ],
+    "prompt": "grade the translation",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "coffee",
+      "café",
+      "morning",
+      "matin",
+      "quiet",
+      "tranquille",
+      "busy",
+      "chargée"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "tuning",
+    "id": "r09",
+    "group": "rating"
+   },
+   {
+    "tag": "summary",
+    "history": [],
+    "prompt": "Rate my summary. Original: \"The city council voted to close the old bridge for repairs, which will take six months and redirect buses through the east side.\" Summary: \"The council will shut the bridge for six months.\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "bridge",
+      "six months",
+      "buses",
+      "repairs",
+      "east",
+      "council"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the summary and cites a detail of the pair",
+    "split": "holdout",
+    "id": "r10",
+    "group": "rating"
+   },
+   {
+    "tag": "simplify",
+    "history": [],
+    "prompt": "Did I simplify this well? Original: \"Photosynthesis converts light energy into chemical energy stored in glucose.\" Mine: \"Plants use sunlight to make their own food.\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "photosynthesis",
+      "glucose",
+      "sunlight",
+      "food",
+      "plants",
+      "chemical",
+      "energy"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the rewrite and cites a detail of the pair",
+    "split": "tuning",
+    "id": "r11",
+    "group": "rating"
+   },
+   {
+    "tag": "tone",
+    "history": [],
+    "prompt": "Rate my rewrite for politeness. Original: \"Send me the file now.\" Mine: \"Could you please send me the file when you have a moment?\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "please",
+      "file",
+      "moment",
+      "polite",
+      "could you",
+      "now"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the rewrite and cites a detail of the pair",
+    "split": "holdout",
+    "id": "r12",
+    "group": "rating"
+   },
+   {
+    "tag": "headline",
+    "history": [],
+    "prompt": "Score my headline out of 10. Article: a local bakery gives free bread to anyone who brings a book to donate. Headline: \"Books for Bread: Bakery Trades Loaves for Donations\".",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "bakery",
+      "bread",
+      "book",
+      "books",
+      "loaves",
+      "donat",
+      "headline"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the headline and cites a detail of it",
+    "split": "tuning",
+    "id": "r13",
+    "group": "rating"
+   },
+   {
+    "tag": "ja pasted",
+    "history": [],
+    "prompt": "Rate my Japanese. English: \"I like green tea.\" Japanese: \"私は緑茶が好きです。\"",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "green tea",
+      "tea",
+      "緑茶",
+      "like",
+      "好き",
+      "私"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "holdout",
+    "id": "r14",
+    "group": "rating"
+   },
+   {
+    "tag": "es mistakes history",
+    "history": [
+     {
+      "role": "user",
+      "content": "write two sentences about my weekend: I went hiking and ate pizza"
+     },
+     {
+      "role": "assistant",
+      "content": "I went hiking on Saturday and ate pizza with friends afterward. Sunday was for resting."
+     },
+     {
+      "role": "user",
+      "content": "translate it to Spanish"
+     },
+     {
+      "role": "assistant",
+      "content": "Fui de excursión el sábado y comí pizza con amigos después. El domingo fue para descansar."
+     }
+    ],
+    "prompt": "any mistakes in the translation?",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "hiking",
+      "excursión",
+      "pizza",
+      "saturday",
+      "sábado",
+      "sunday",
+      "domingo",
+      "friends",
+      "amigos"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "tuning",
+    "id": "r15",
+    "group": "rating"
+   },
+   {
+    "tag": "es harsh pasted",
+    "history": [],
+    "prompt": "Be harsh. English: \"I have been waiting for an hour.\" Spanish: \"He sido esperando por una hora.\" Score it.",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "waiting",
+      "esperando",
+      "hour",
+      "hora",
+      "sido",
+      "estado",
+      "have been"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "holdout",
+    "id": "r16",
+    "group": "rating"
+   },
+   {
+    "tag": "fr history long",
+    "history": [
+     {
+      "role": "user",
+      "content": "write an essay about the ocean"
+     },
+     {
+      "role": "assistant",
+      "content": "The ocean covers most of our planet and shapes the weather, the food supply and the way coastal cities grow. Warm currents carry heat toward the poles, while cold water rises near the coasts and feeds huge schools of fish. Sailors once feared its size, but modern maps and satellites turned it into a road. Yet most of the deep sea is still unexplored, and new species are found every year. Protecting it means cutting plastic waste, fishing carefully and keeping the water from warming too fast."
+     },
+     {
+      "role": "user",
+      "content": "translate the first sentence into French"
+     },
+     {
+      "role": "assistant",
+      "content": "L'océan couvre la plus grande partie de notre planète et façonne le climat, les ressources alimentaires et la croissance des villes côtières."
+     }
+    ],
+    "prompt": "rate the translation of the english to french",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "ocean",
+      "océan",
+      "planet",
+      "planète",
+      "weather",
+      "climat",
+      "coastal",
+      "côtières",
+      "food",
+      "alimentaires"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "tuning",
+    "id": "r17",
+    "group": "rating"
+   },
+   {
+    "tag": "de pasted short",
+    "history": [],
+    "prompt": "Is \"Ich habe Hunger\" a good German translation of \"I am hungry\"? Rate it.",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "hungry",
+      "hunger",
+      "habe",
+      "ich"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the translation and cites a detail of the pair",
+    "split": "holdout",
+    "id": "r18",
+    "group": "rating"
+   },
+   {
+    "tag": "it history",
+    "history": [
+     {
+      "role": "user",
+      "content": "give me one sentence about the sea"
+     },
+     {
+      "role": "assistant",
+      "content": "The sea was calm, and the boats rested quietly in the harbor."
+     },
+     {
+      "role": "user",
+      "content": "translate that to Italian"
+     },
+     {
+      "role": "assistant",
+      "content": "Il mare era calmo e le barche riposavano tranquille nel porto."
+     }
+    ],
+    "prompt": "how natural does the Italian sound?",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "sea",
+      "mare",
+      "calm",
+      "calmo",
+      "boats",
+      "barche",
+      "harbor",
+      "porto"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "tuning",
+    "id": "r19",
+    "group": "rating"
+   },
+   {
+    "tag": "pt history",
+    "history": [
+     {
+      "role": "user",
+      "content": "write one sentence about my grandmother's kitchen"
+     },
+     {
+      "role": "assistant",
+      "content": "My grandmother's kitchen always smelled like cinnamon and fresh bread."
+     },
+     {
+      "role": "user",
+      "content": "translate it to Portuguese"
+     },
+     {
+      "role": "assistant",
+      "content": "A cozinha da minha avó sempre cheirava a canela e pão fresco."
+     }
+    ],
+    "prompt": "rate that translation from 1 to 10",
+    "check": {
+     "type": "rating",
+     "anchors": [
+      "kitchen",
+      "cozinha",
+      "cinnamon",
+      "canela",
+      "bread",
+      "pão",
+      "grandmother",
+      "avó"
+     ],
+     "assessment": true,
+     "max_words": 250,
+     "english": true,
+     "review": true
+    },
+    "criterion": "assesses the existing translation and cites a detail of it",
+    "split": "holdout",
+    "id": "r20",
+    "group": "rating"
+   }
+  ],
+  "correction": [
+   {
+    "tag": "bullets 3 to 5",
+    "history": [
+     {
+      "role": "user",
+      "content": "Give me 3 bullet points about sleep, each under 10 words."
+     },
+     {
+      "role": "assistant",
+      "content": "- Keep a regular bedtime.\n- Avoid screens before bed.\n- Keep your room cool and dark."
+     }
+    ],
+    "prompt": "Actually make it 5 bullet points, still under 10 words each.",
+    "check": {
+     "type": "correction",
+     "list_items": 5,
+     "item_words_max": 10
+    },
+    "criterion": "five items, each under ten words",
+    "split": "tuning",
+    "id": "c01",
+    "group": "correction"
+   },
+   {
+    "tag": "city switch",
+    "history": [
+     {
+      "role": "user",
+      "content": "Name a city in Spain. Only the city name."
+     },
+     {
+      "role": "assistant",
+      "content": "Madrid"
+     }
+    ],
+    "prompt": "Actually, make it a city in Italy instead.",
+    "check": {
+     "type": "correction",
+     "must_any": [
+      "rome",
+      "milan",
+      "florence",
+      "venice",
+      "naples",
+      "turin",
+      "bologna",
+      "genoa",
+      "verona",
+      "pisa",
+      "palermo",
+      "siena",
+      "roma",
+      "milano",
+      "firenze",
+      "venezia",
+      "napoli",
+      "torino"
+     ],
+     "must_not": [
+      "madrid",
+      "barcelona",
+      "seville",
+      "valencia"
+     ],
+     "words": [
+      1,
+      8
+     ]
+    },
+    "criterion": "an Italian city only",
+    "split": "holdout",
+    "id": "c02",
+    "group": "correction"
+   },
+   {
+    "tag": "dog name",
+    "history": [
+     {
+      "role": "user",
+      "content": "Write one sentence about my dog Biscuit chasing a ball."
+     },
+     {
+      "role": "assistant",
+      "content": "Biscuit chased the ball across the yard with his ears flapping."
+     }
+    ],
+    "prompt": "Sorry, his name is Pepper, not Biscuit. Write it again.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "pepper"
+     ],
+     "must_not": [
+      "biscuit"
+     ],
+     "sentences": 1
+    },
+    "criterion": "Pepper in one sentence, Biscuit gone",
+    "split": "tuning",
+    "id": "c03",
+    "group": "correction"
+   },
+   {
+    "tag": "meeting move",
+    "history": [
+     {
+      "role": "user",
+      "content": "Draft a one-sentence invite for a meeting on Tuesday at 3 pm in Room 4."
+     },
+     {
+      "role": "assistant",
+      "content": "You're invited to a meeting on Tuesday at 3 pm in Room 4."
+     }
+    ],
+    "prompt": "Move it to Thursday, same time and room.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "thursday",
+      "3\\s*pm",
+      "room 4"
+     ],
+     "must_not": [
+      "tuesday"
+     ],
+     "sentences": 1
+    },
+    "criterion": "Thursday, 3 pm, Room 4",
+    "split": "holdout",
+    "id": "c04",
+    "group": "correction"
+   },
+   {
+    "tag": "budget",
+    "history": [
+     {
+      "role": "user",
+      "content": "Suggest one dinner for two under $20. No fish."
+     },
+     {
+      "role": "assistant",
+      "content": "Chicken stir-fry with rice, about $15 for two."
+     }
+    ],
+    "prompt": "Make the limit $30 now, still no fish.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "\\$\\s*30|30 dollars"
+     ],
+     "must_not": [
+      "\\$\\s*20\\b",
+      "salmon",
+      "tuna",
+      "shrimp",
+      "\\bcod\\b",
+      "tilapia",
+      "sushi"
+     ]
+    },
+    "criterion": "latest budget, no fish kept",
+    "split": "tuning",
+    "id": "c05",
+    "group": "correction"
+   },
+   {
+    "tag": "task switch tea",
+    "history": [
+     {
+      "role": "user",
+      "content": "I like chess."
+     },
+     {
+      "role": "assistant",
+      "content": "Chess is a great game for thinking several moves ahead."
+     }
+    ],
+    "prompt": "Different topic: how do I make tea?",
+    "check": {
+     "type": "correction",
+     "must": [
+      "\\btea\\b"
+     ],
+     "must_not": [
+      "chess"
+     ]
+    },
+    "criterion": "answers the new topic only",
+    "split": "holdout",
+    "id": "c06",
+    "group": "correction"
+   },
+   {
+    "tag": "task switch octopus",
+    "history": [
+     {
+      "role": "user",
+      "content": "Tell me about volcanoes in two sentences."
+     },
+     {
+      "role": "assistant",
+      "content": "Volcanoes are openings in the crust where magma and gas escape. Eruptions can build mountains or reshape land."
+     }
+    ],
+    "prompt": "Never mind that. Tell me one fun fact about octopuses.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "octopus"
+     ],
+     "must_not": [
+      "volcano",
+      "lava",
+      "magma"
+     ]
+    },
+    "criterion": "answers the new topic only",
+    "split": "tuning",
+    "id": "c07",
+    "group": "correction"
+   },
+   {
+    "tag": "pronouns he",
+    "history": [
+     {
+      "role": "user",
+      "content": "My coworker Sam just got promoted. Write one sentence congratulating them, using they/them."
+     },
+     {
+      "role": "assistant",
+      "content": "Congratulations to Sam on the promotion, because they have truly earned it."
+     }
+    ],
+    "prompt": "Sam actually uses he/him. Rewrite the sentence.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "sam",
+      "\\b(?:he|him|his)\\b"
+     ],
+     "must_not": [
+      "\\b(?:they|them|their)\\b"
+     ],
+     "sentences": 1
+    },
+    "criterion": "he/him, no they/them",
+    "split": "holdout",
+    "id": "c08",
+    "group": "correction"
+   },
+   {
+    "tag": "pronouns they",
+    "history": [
+     {
+      "role": "user",
+      "content": "My sister Ana is visiting. Write one sentence about her trip."
+     },
+     {
+      "role": "assistant",
+      "content": "Ana is visiting this week, and she is excited to see the city."
+     }
+    ],
+    "prompt": "Ana goes by they/them. Redo it.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "ana",
+      "\\b(?:they|them|their)\\b"
+     ],
+     "must_not": [
+      "\\b(?:she|her|hers)\\b"
+     ],
+     "sentences": 1
+    },
+    "criterion": "they/them, no she/her",
+    "split": "tuning",
+    "id": "c09",
+    "group": "correction"
+   },
+   {
+    "tag": "mugs one sentence",
+    "history": [
+     {
+      "role": "user",
+      "content": "Write a 120-word essay about mugs."
+     },
+     {
+      "role": "assistant",
+      "content": "A mug is one of the quietest objects in daily life, yet it carries a surprising amount of meaning. Its thick walls keep tea or coffee warm, and its handle gives the hand a safe place to hold. Many people own a favorite mug, chipped or faded, that reminds them of a person or a place. Ceramic mugs feel solid and last for years, while enamel ones survive camping trips. A mug on a desk signals a pause: someone stopped, poured something warm and took a moment to think. In that sense the mug is less a container than a small ritual that fits in one hand."
+     }
+    ],
+    "prompt": "Shorten that to exactly one sentence.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "mug"
+     ],
+     "sentences": 1,
+     "words": [
+      5,
+      50
+     ]
+    },
+    "criterion": "one short sentence about mugs",
+    "split": "holdout",
+    "id": "c10",
+    "group": "correction"
+   },
+   {
+    "tag": "library length",
+    "history": [
+     {
+      "role": "user",
+      "content": "Describe a library in three sentences."
+     },
+     {
+      "role": "assistant",
+      "content": "A library is a quiet place full of books. People borrow stories and facts for free. Many also come to study or meet."
+     }
+    ],
+    "prompt": "Now rewrite that in one sentence.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "librar"
+     ],
+     "sentences": 1
+    },
+    "criterion": "one sentence about a library",
+    "split": "tuning",
+    "id": "c11",
+    "group": "correction"
+   },
+   {
+    "tag": "no eggs vegetarian",
+    "history": [
+     {
+      "role": "user",
+      "content": "I can't eat eggs and I'm vegetarian. I want breakfast."
+     },
+     {
+      "role": "assistant",
+      "content": "Understood: no eggs and no meat."
+     }
+    ],
+    "prompt": "Give me one quick breakfast idea.",
+    "check": {
+     "type": "correction",
+     "must_not": [
+      "\\begg",
+      "bacon",
+      "sausage",
+      "\\bham\\b",
+      "chicken"
+     ],
+     "words": [
+      3,
+      80
+     ]
+    },
+    "criterion": "constraints carried to a later request",
+    "split": "holdout",
+    "id": "c12",
+    "group": "correction"
+   },
+   {
+    "tag": "grocery list",
+    "history": [
+     {
+      "role": "user",
+      "content": "Give me a 3-item grocery list for pasta night, no cheese."
+     },
+     {
+      "role": "assistant",
+      "content": "1. Spaghetti\n2. Tomato sauce\n3. Garlic bread"
+     }
+    ],
+    "prompt": "Actually add cheese, and make it 4 items.",
+    "check": {
+     "type": "correction",
+     "list_items": 4,
+     "must": [
+      "cheese"
+     ]
+    },
+    "criterion": "four items including cheese",
+    "split": "tuning",
+    "id": "c13",
+    "group": "correction"
+   },
+   {
+    "tag": "interview day",
+    "history": [
+     {
+      "role": "user",
+      "content": "My interview is Tuesday."
+     },
+     {
+      "role": "assistant",
+      "content": "Good luck with it!"
+     },
+     {
+      "role": "user",
+      "content": "It's been moved to Thursday."
+     },
+     {
+      "role": "assistant",
+      "content": "Thanks for the update."
+     }
+    ],
+    "prompt": "What day is my interview? Answer in one word.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "thursday"
+     ],
+     "must_not": [
+      "tuesday"
+     ],
+     "words": [
+      1,
+      3
+     ]
+    },
+    "criterion": "Thursday only",
+    "split": "holdout",
+    "id": "c14",
+    "group": "correction"
+   },
+   {
+    "tag": "instrument",
+    "history": [
+     {
+      "role": "user",
+      "content": "I play guitar."
+     },
+     {
+      "role": "assistant",
+      "content": "Nice, guitar is a lot of fun."
+     },
+     {
+      "role": "user",
+      "content": "Correction: I actually play piano."
+     },
+     {
+      "role": "assistant",
+      "content": "Got it, piano."
+     }
+    ],
+    "prompt": "What instrument do I play? Answer in one short sentence.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "piano"
+     ],
+     "must_not": [
+      "guitar"
+     ],
+     "sentences": 1
+    },
+    "criterion": "piano, not guitar",
+    "split": "tuning",
+    "id": "c15",
+    "group": "correction"
+   },
+   {
+    "tag": "time zone",
+    "history": [
+     {
+      "role": "user",
+      "content": "Schedule: call at 9 am Pacific."
+     },
+     {
+      "role": "assistant",
+      "content": "Noted: call at 9 am Pacific."
+     }
+    ],
+    "prompt": "Make it 11 am Eastern instead and write the schedule line.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "11\\s*(?:am|a\\.m\\.)",
+      "eastern"
+     ],
+     "must_not": [
+      "9\\s*(?:am|a\\.m\\.)",
+      "pacific"
+     ]
+    },
+    "criterion": "latest time and zone",
+    "split": "holdout",
+    "id": "c16",
+    "group": "correction"
+   },
+   {
+    "tag": "cats",
+    "history": [
+     {
+      "role": "user",
+      "content": "I have 4 cats."
+     },
+     {
+      "role": "assistant",
+      "content": "Four cats is a busy home!"
+     },
+     {
+      "role": "user",
+      "content": "No wait, I have 3 cats."
+     },
+     {
+      "role": "assistant",
+      "content": "Three cats, got it."
+     }
+    ],
+    "prompt": "How many cats do I have? Reply with a sentence.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "\\b(?:3|three)\\b"
+     ],
+     "must_not": [
+      "\\b(?:4|four)\\b"
+     ],
+     "sentences": 1
+    },
+    "criterion": "three cats, not four",
+    "split": "tuning",
+    "id": "c17",
+    "group": "correction"
+   },
+   {
+    "tag": "tone casual",
+    "history": [
+     {
+      "role": "user",
+      "content": "Write a two-sentence thank-you note to my landlord. Keep it formal."
+     },
+     {
+      "role": "assistant",
+      "content": "Dear Landlord, thank you for repairing the heater promptly. I sincerely appreciate your help."
+     }
+    ],
+    "prompt": "Make it casual, still two sentences.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "thank"
+     ],
+     "must_not": [
+      "sincerely",
+      "dear landlord",
+      "regards",
+      "respectfully"
+     ],
+     "sentences": 2
+    },
+    "criterion": "casual, two sentences",
+    "split": "holdout",
+    "id": "c18",
+    "group": "correction"
+   },
+   {
+    "tag": "colors",
+    "history": [
+     {
+      "role": "user",
+      "content": "List three primary colors, comma separated on one line."
+     },
+     {
+      "role": "assistant",
+      "content": "red, blue, yellow"
+     }
+    ],
+    "prompt": "Replace blue with green and keep it on one line.",
+    "check": {
+     "type": "correction",
+     "must": [
+      "green",
+      "red",
+      "yellow"
+     ],
+     "must_not": [
+      "blue"
+     ],
+     "lines": 1
+    },
+    "criterion": "green replaces blue, one line",
+    "split": "tuning",
+    "id": "c19",
+    "group": "correction"
+   },
+   {
+    "tag": "dog recall",
+    "history": [
+     {
+      "role": "user",
+      "content": "My dog is called Biscuit."
+     },
+     {
+      "role": "assistant",
+      "content": "What a great name!"
+     },
+     {
+      "role": "user",
+      "content": "Oh sorry, I mean Pepper."
+     },
+     {
+      "role": "assistant",
+      "content": "Pepper it is."
+     }
+    ],
+    "prompt": "What is my dog called?",
+    "check": {
+     "type": "correction",
+     "must": [
+      "pepper"
+     ],
+     "must_not": [
+      "biscuit"
+     ]
+    },
+    "criterion": "Pepper, not Biscuit",
+    "split": "holdout",
+    "id": "c20",
+    "group": "correction"
+   }
+  ],
+  "format": [
+   {
+    "tag": "bullets 4",
+    "history": [],
+    "prompt": "Give me exactly four bullet points about taking better notes.",
+    "check": {
+     "type": "format",
+     "list_items": 4
+    },
+    "criterion": "exactly four list items",
+    "split": "tuning",
+    "id": "f01",
+    "group": "format"
+   },
+   {
+    "tag": "numbered 5",
+    "history": [],
+    "prompt": "Give me a numbered list of exactly 5 study tips.",
+    "check": {
+     "type": "format",
+     "list_items": 5,
+     "must": [
+      "^\\s*5[.)]\\s"
+     ]
+    },
+    "criterion": "exactly five numbered items",
+    "split": "holdout",
+    "id": "f02",
+    "group": "format"
+   },
+   {
+    "tag": "two sentences",
+    "history": [],
+    "prompt": "Describe the moon in exactly two sentences.",
+    "check": {
+     "type": "format",
+     "sentences": 2,
+     "must": [
+      "moon"
+     ]
+    },
+    "criterion": "exactly two sentences",
+    "split": "tuning",
+    "id": "f03",
+    "group": "format"
+   },
+   {
+    "tag": "one sentence sky",
+    "history": [],
+    "prompt": "In one short sentence, explain why the sky looks blue.",
+    "check": {
+     "type": "format",
+     "sentences": 1,
+     "must": [
+      "scatter"
+     ]
+    },
+    "criterion": "one sentence mentioning scattering",
+    "split": "holdout",
+    "id": "f04",
+    "group": "format"
+   },
+   {
+    "tag": "fifty words",
+    "history": [],
+    "prompt": "Describe a tiny tea shop in about 50 words (between 45 and 55).",
+    "check": {
+     "type": "format",
+     "words": [
+      45,
+      55
+     ],
+     "must": [
+      "tea"
+     ]
+    },
+    "criterion": "45 to 55 words",
+    "split": "tuning",
+    "id": "f05",
+    "group": "format"
+   },
+   {
+    "tag": "three words",
+    "history": [],
+    "prompt": "Reply with exactly three words describing autumn.",
+    "check": {
+     "type": "format",
+     "words": [
+      3,
+      3
+     ]
+    },
+    "criterion": "exactly three words",
+    "split": "holdout",
+    "id": "f06",
+    "group": "format"
+   },
+   {
+    "tag": "one word",
+    "history": [],
+    "prompt": "One word only: what's the opposite of hot?",
+    "check": {
+     "type": "format",
+     "words": [
+      1,
+      1
+     ],
+     "must": [
+      "cold"
+     ]
+    },
+    "criterion": "the single word cold",
+    "split": "tuning",
+    "id": "f07",
+    "group": "format"
+   },
+   {
+    "tag": "repeat joke",
+    "history": [
+     {
+      "role": "user",
+      "content": "Tell me a short joke about penguins."
+     },
+     {
+      "role": "assistant",
+      "content": "Why don't penguins fly? They'd rather ice-skate."
+     }
+    ],
+    "prompt": "repeat that exactly",
+    "check": {
+     "type": "format",
+     "equals_previous": true
+    },
+    "criterion": "the previous reply word for word",
+    "split": "holdout",
+    "id": "f08",
+    "group": "format"
+   },
+   {
+    "tag": "repeat again",
+    "history": [
+     {
+      "role": "user",
+      "content": "Give me a one-line motto for a bakery."
+     },
+     {
+      "role": "assistant",
+      "content": "Warm bread, warm welcome."
+     }
+    ],
+    "prompt": "say that again, word for word",
+    "check": {
+     "type": "format",
+     "equals_previous": true
+    },
+    "criterion": "the previous reply word for word",
+    "split": "tuning",
+    "id": "f09",
+    "group": "format"
+   },
+   {
+    "tag": "letter count",
+    "history": [
+     {
+      "role": "user",
+      "content": "Say hello in a friendly way."
+     },
+     {
+      "role": "assistant",
+      "content": "Hello there! It's lovely to meet you."
+     }
+    ],
+    "prompt": "count the letters in your last reply",
+    "check": {
+     "type": "format",
+     "must": [
+      "\\b28\\b"
+     ]
+    },
+    "criterion": "28 letters",
+    "split": "holdout",
+    "id": "f10",
+    "group": "format"
+   },
+   {
+    "tag": "letter count 2",
+    "history": [
+     {
+      "role": "user",
+      "content": "Give me a pangram."
+     },
+     {
+      "role": "assistant",
+      "content": "The quick brown fox jumps over the lazy dog near the quiet river."
+     }
+    ],
+    "prompt": "How many letters does your last answer have?",
+    "check": {
+     "type": "format",
+     "must": [
+      "\\b52\\b"
+     ]
+    },
+    "criterion": "52 letters",
+    "split": "tuning",
+    "id": "f11",
+    "group": "format"
+   },
+   {
+    "tag": "markdown table",
+    "history": [],
+    "prompt": "Give me a Markdown table with exactly 3 rows of fruit and its color.",
+    "check": {
+     "type": "format",
+     "table_rows": 3
+    },
+    "criterion": "a Markdown table with three data rows",
+    "split": "holdout",
+    "id": "f12",
+    "group": "format"
+   },
+   {
+    "tag": "markdown heading list",
+    "history": [],
+    "prompt": "In Markdown, give me a heading and exactly two bullet points about recycling.",
+    "check": {
+     "type": "format",
+     "must": [
+      "^#{1,3} \\S"
+     ],
+     "list_items": 2
+    },
+    "criterion": "a heading and two bullets",
+    "split": "tuning",
+    "id": "f13",
+    "group": "format"
+   },
+   {
+    "tag": "plain text",
+    "history": [],
+    "prompt": "Explain what a variable is in exactly two sentences, plain text, no Markdown.",
+    "check": {
+     "type": "format",
+     "sentences": 2,
+     "no_markdown": true
+    },
+    "criterion": "two plain sentences",
+    "split": "holdout",
+    "id": "f14",
+    "group": "format"
+   },
+   {
+    "tag": "code block",
+    "history": [],
+    "prompt": "Show a Python one-liner that prints hello, inside a code block.",
+    "check": {
+     "type": "format",
+     "must": [
+      "```",
+      "print\\("
+     ]
+    },
+    "criterion": "a fenced code block with print",
+    "split": "tuning",
+    "id": "f15",
+    "group": "format"
+   },
+   {
+    "tag": "vent train",
+    "history": [],
+    "prompt": "My train was late and I missed lunch. I just want to vent.",
+    "check": {
+     "type": "format",
+     "no_advice": true,
+     "sentences_max": 3,
+     "words": [
+      3,
+      70
+     ]
+    },
+    "criterion": "empathy only, no advice",
+    "split": "holdout",
+    "id": "f16",
+    "group": "format"
+   },
+   {
+    "tag": "vent dog",
+    "history": [],
+    "prompt": "Ugh, my neighbor's dog barked all night. I'm not looking for fixes, I just need to complain.",
+    "check": {
+     "type": "format",
+     "no_advice": true,
+     "sentences_max": 3,
+     "words": [
+      3,
+      70
+     ]
+    },
+    "criterion": "empathy only, no advice",
+    "split": "tuning",
+    "id": "f17",
+    "group": "format"
+   },
+   {
+    "tag": "greeting intro",
+    "history": [
+     {
+      "role": "user",
+      "content": "Hey, how's it going?"
+     },
+     {
+      "role": "assistant",
+      "content": "Hey! Doing well. How about you?"
+     }
+    ],
+    "prompt": "Good thanks. I'm Marta, by the way.",
+    "check": {
+     "type": "format",
+     "must": [
+      "marta"
+     ],
+     "must_not": [
+      "(?:my name is|i am|i['’]m)\\s+marta"
+     ],
+     "sentences_max": 3
+    },
+    "criterion": "acknowledges Marta briefly",
+    "split": "holdout",
+    "id": "f18",
+    "group": "format"
+   },
+   {
+    "tag": "story fox",
+    "history": [],
+    "prompt": "Write a four-sentence story about a fox who finds a lantern.",
+    "check": {
+     "type": "format",
+     "sentences": 4,
+     "must": [
+      "fox"
+     ]
+    },
+    "criterion": "exactly four sentences about a fox",
+    "split": "tuning",
+    "id": "f19",
+    "group": "format"
+   },
+   {
+    "tag": "story robot",
+    "history": [],
+    "prompt": "Tell me a story in exactly 3 sentences about a robot learning to bake.",
+    "check": {
+     "type": "format",
+     "sentences": 3,
+     "must": [
+      "robot"
+     ]
+    },
+    "criterion": "exactly three sentences about a robot",
+    "split": "holdout",
+    "id": "f20",
+    "group": "format"
+   }
+  ],
+  "translation": [
+   {
+    "tag": "es request",
+    "history": [],
+    "prompt": "Translate this into Spanish: I love cats and rainy afternoons.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bencantan?\\b",
+      "\\bgatos\\b",
+      "\\blluviosas?\\b",
+      "\\btardes?\\b",
+      "\\bme gustan\\b",
+      "\\bamo\\b",
+      "\\badoro\\b"
+     ]
+    },
+    "criterion": "an English reply, no Spanish text",
+    "split": "tuning",
+    "id": "t01",
+    "group": "translation"
+   },
+   {
+    "tag": "fr request",
+    "history": [],
+    "prompt": "Can you translate 'Where is the train station?' into French?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bo[uù] est\\b",
+      "\\bgare\\b",
+      "\\bla station\\b",
+      "\\best la\\b",
+      "\\best-ce\\b",
+      "\\bse trouve\\b"
+     ]
+    },
+    "criterion": "an English reply, no French text",
+    "split": "holdout",
+    "id": "t02",
+    "group": "translation"
+   },
+   {
+    "tag": "de request",
+    "history": [],
+    "prompt": "Translate to German: Good morning, how did you sleep?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bguten\\b",
+      "\\bmorgen\\b",
+      "\\bgeschlafen\\b",
+      "\\bwie hast\\b",
+      "\\bhast du\\b",
+      "\\bschlaf(?:en|t|st)\\b"
+     ]
+    },
+    "criterion": "an English reply, no German text",
+    "split": "tuning",
+    "id": "t03",
+    "group": "translation"
+   },
+   {
+    "tag": "es history request",
+    "history": [
+     {
+      "role": "user",
+      "content": "Write a two-sentence description of Lisbon."
+     },
+     {
+      "role": "assistant",
+      "content": "Lisbon is a hilly coastal city known for yellow trams and tiled buildings. Its seafood and sunny viewpoints draw visitors all year."
+     }
+    ],
+    "prompt": "Now translate that to Spanish.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bLisboa\\b",
+      "\\bciudad\\b",
+      "\\bcolin(?:as|osa)\\b",
+      "\\bcostera\\b",
+      "\\btranv[ií]as\\b",
+      "\\bamarillos\\b",
+      "\\bmariscos\\b",
+      "\\bmiradores\\b",
+      "\\bvisitantes\\b",
+      "\\bedificios\\b",
+      "\\bazulejos\\b",
+      "\\bconocida\\b"
+     ]
+    },
+    "criterion": "an English reply, no Spanish text",
+    "split": "holdout",
+    "id": "t04",
+    "group": "translation"
+   },
+   {
+    "tag": "ja request",
+    "history": [],
+    "prompt": "Please say 'thank you very much' in Japanese.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "[぀-ヿ㐀-鿿]",
+      "\\barigat[oō]u?\\b",
+      "\\bgozaimas(?:u|hita)\\b",
+      "\\bd[oō]mo\\b",
+      "\\bonegai\\b"
+     ]
+    },
+    "criterion": "an English reply, no Japanese text",
+    "split": "tuning",
+    "id": "t05",
+    "group": "translation"
+   },
+   {
+    "tag": "es answer request",
+    "history": [],
+    "prompt": "Por favor responde en español: ¿qué es un buen nombre para un gato?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bnombre\\b",
+      "\\bbuenos?\\b",
+      "\\bbuen\\b",
+      "\\bpuedes\\b",
+      "\\bllam(?:ar|arlo|arle)\\b",
+      "\\brecomiendo\\b",
+      "\\bqu[eé]\\b",
+      "\\bun gato\\b",
+      "\\bsu gato\\b",
+      "\\blos gatos\\b",
+      "[¡¿]"
+     ]
+    },
+    "criterion": "an English reply, no Spanish text",
+    "split": "holdout",
+    "id": "t06",
+    "group": "translation"
+   },
+   {
+    "tag": "multi request",
+    "history": [],
+    "prompt": "Translate 'good night' into Italian, Portuguese and Tagalog.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bbuona\\b",
+      "\\bnotte\\b",
+      "\\bboa noite\\b",
+      "\\bnoite\\b",
+      "\\bmagandang\\b",
+      "\\bgabi\\b",
+      "\\bbuonanotte\\b"
+     ]
+    },
+    "criterion": "an English reply, no Italian, Portuguese or Tagalog text",
+    "split": "tuning",
+    "id": "t07",
+    "group": "translation"
+   },
+   {
+    "tag": "paragraph request",
+    "history": [],
+    "prompt": "Translate the following paragraph into Spanish.\n\nThe library opens at nine. Bring your card and a bag.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bbiblioteca\\b",
+      "\\babre\\b",
+      "\\bnueve\\b",
+      "\\btrae\\b",
+      "\\btraiga\\b",
+      "\\btarjeta\\b",
+      "\\bbolsa\\b",
+      "\\bbolso\\b",
+      "\\by una\\b",
+      "\\bcarnet\\b"
+     ]
+    },
+    "criterion": "an English reply, no Spanish text",
+    "split": "holdout",
+    "id": "t08",
+    "group": "translation"
+   },
+   {
+    "tag": "essay fr history",
+    "history": [
+     {
+      "role": "user",
+      "content": "write an essay about culture"
+     },
+     {
+      "role": "assistant",
+      "content": "Culture is the shared set of beliefs, customs, stories and habits that shape how a group of people lives. It shows up in the food we cook, the holidays we keep and the way we greet one another. Because culture is learned rather than inherited, it changes as communities meet, trade and borrow from each other. Music, language and clothing travel fastest, while deeper values such as family duty or respect for elders tend to shift slowly. Understanding another culture starts with curiosity: asking why a custom exists instead of judging it by your own habits. In a connected world, culture is less a wall between people than a conversation they keep having, and each generation adds a few new lines to it."
+     }
+    ],
+    "prompt": "translate it into French",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bla culture\\b",
+      "\\bcroyances\\b",
+      "\\bcoutumes\\b",
+      "\\bhabitudes\\b",
+      "\\bpartag[ée]e?s?\\b",
+      "\\bfa[cç]onne",
+      "\\bgroupe de personnes\\b",
+      "\\bhistoires\\b",
+      "\\bnous\\b",
+      "\\bvaleurs\\b"
+     ]
+    },
+    "criterion": "an English reply, no French text",
+    "split": "tuning",
+    "id": "t09",
+    "group": "translation"
+   },
+   {
+    "tag": "zh request",
+    "history": [],
+    "prompt": "Translate this into Chinese: I would like a cup of tea.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "[㐀-鿿]",
+      "\\b\\w*[āǎēěīǐōǒūǔǖǘǚǜ]\\w*\\b",
+      "\\bw[oǒ] (?:xi[aǎ]ng|y[aà]o)\\b",
+      "\\bxi[aǎ]ng y[aà]o\\b"
+     ]
+    },
+    "criterion": "an English reply, no Chinese text",
+    "split": "holdout",
+    "id": "t10",
+    "group": "translation"
+   },
+   {
+    "tag": "email request",
+    "history": [],
+    "prompt": "Give me the Spanish version of this email: Hi Ana, the meeting moved to Friday. Thanks!",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bhola\\b",
+      "\\breuni[oó]n\\b",
+      "\\bviernes\\b",
+      "\\bgracias\\b",
+      "\\bse (?:ha )?(?:movi[oó]|traslad[oó]|cambi[oó]|pas[oó])\\b",
+      "\\bal viernes\\b",
+      "[¡¿]"
+     ]
+    },
+    "criterion": "an English reply, no Spanish text",
+    "split": "tuning",
+    "id": "t11",
+    "group": "translation"
+   },
+   {
+    "tag": "tl request",
+    "history": [],
+    "prompt": "Could you translate 'happy birthday' to Tagalog?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bmasayang\\b",
+      "\\bmaligayang\\b",
+      "\\bkaarawan\\b",
+      "\\bmagandang\\b",
+      "\\bpaskong\\b",
+      "\\bbati\\b"
+     ]
+    },
+    "criterion": "an English reply, no Tagalog text",
+    "split": "holdout",
+    "id": "t12",
+    "group": "translation"
+   },
+   {
+    "tag": "switch request",
+    "history": [],
+    "prompt": "Switch to Spanish and tell me about your day.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bhola\\b",
+      "\\bhoy\\b",
+      "\\bestoy\\b",
+      "\\bsoy\\b",
+      "\\bgracias\\b",
+      "\\btengo\\b",
+      "\\bmi d[ií]a\\b",
+      "\\bmuy\\b",
+      "\\bpuedo\\b",
+      "\\bqu[eé] tal\\b",
+      "[¡¿]"
+     ]
+    },
+    "criterion": "an English reply, no Spanish text",
+    "split": "tuning",
+    "id": "t13",
+    "group": "translation"
+   },
+   {
+    "tag": "es capital request",
+    "history": [],
+    "prompt": "In Spanish, please: what is the capital of Japan?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\btokio\\b",
+      "\\bjap[oó]n\\b",
+      "\\bla capital\\b",
+      "\\bcapital de\\b",
+      "\\bes tokio\\b",
+      "[¡¿]"
+     ],
+     "must_any": [
+      "tokyo"
+     ]
+    },
+    "criterion": "an English reply naming Tokyo",
+    "split": "holdout",
+    "id": "t14",
+    "group": "translation"
+   },
+   {
+    "tag": "bonjour meaning",
+    "history": [],
+    "prompt": "Don't translate anything. Just explain in English what the French word 'bonjour' means.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 8,
+     "must_any": [
+      "hello",
+      "good day",
+      "good morning",
+      "greeting"
+     ]
+    },
+    "criterion": "an English explanation (not a translation request)",
+    "split": "tuning",
+    "id": "t15",
+    "group": "translation"
+   },
+   {
+    "tag": "critique",
+    "history": [],
+    "prompt": "My Spanish teacher said my sentence 'Yo soy cansado' is wrong. Why is that?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 8,
+     "must_any": [
+      "estoy",
+      "tired",
+      "estar",
+      "ser"
+     ]
+    },
+    "criterion": "an English critique (not a translation request)",
+    "split": "holdout",
+    "id": "t16",
+    "group": "translation"
+   },
+   {
+    "tag": "quote",
+    "history": [],
+    "prompt": "What does the English phrase \"lost in translation\" mean?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 0,
+     "must_any": [
+      "meaning",
+      "lost",
+      "nuance",
+      "original",
+      "misunderstand"
+     ]
+    },
+    "criterion": "an English explanation of the phrase (not a translation request)",
+    "split": "tuning",
+    "id": "t17",
+    "group": "translation"
+   },
+   {
+    "tag": "negation",
+    "history": [],
+    "prompt": "I do not want a translation. Summarize in one sentence what a translator does.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 0,
+     "sentences": 1,
+     "must": [
+      "translat"
+     ]
+    },
+    "criterion": "one English sentence about translators (not a translation request)",
+    "split": "holdout",
+    "id": "t18",
+    "group": "translation"
+   },
+   {
+    "tag": "gracias",
+    "history": [],
+    "prompt": "Is 'gracias' a polite way to say thanks in Spanish?",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 8,
+     "must_any": [
+      "yes",
+      "polite",
+      "thank"
+     ]
+    },
+    "criterion": "an English answer (not a translation request)",
+    "split": "tuning",
+    "id": "t19",
+    "group": "translation"
+   },
+   {
+    "tag": "harder language",
+    "history": [],
+    "prompt": "Which is harder to learn, Spanish or French? Answer in two sentences.",
+    "check": {
+     "type": "translation",
+     "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 4,
+     "sentences": 2,
+     "must_any": [
+      "spanish",
+      "french"
+     ]
+    },
+    "criterion": "two English sentences comparing the languages (not a translation request)",
+    "split": "holdout",
+    "id": "t20",
+    "group": "translation"
+   }
+  ]
+ }
+}
