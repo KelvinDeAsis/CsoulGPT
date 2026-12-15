@@ -3303,13 +3303,13 @@ class TranslationRelevanceTests(unittest.TestCase):
         self.assertTrue(evaluate_chat.request_relevance("Anything about translating.", "x"))
 
 
-
 class UnicodeSpaceTests(unittest.TestCase):
     def test_a_narrow_no_break_space_matches_a_plain_space_in_a_pattern(self):
         case = group_case("c04")
         reply = "Please join us for a meeting on Thursday at 3 pm in Room 4."
         results = check_reply(reply, case["check"], case["history"], case["prompt"])
         self.assertTrue(all(ok for _, ok in results), results)
+
 
 if __name__ == "__main__":
     unittest.main()
