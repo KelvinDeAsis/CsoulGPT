@@ -368,6 +368,9 @@ _NOT_NAMES = frozenset(
     "retired pregnant finished fed beat blessed flattered grumpy hopeful hopeless horrible terrible terrific fantastic "
     "amazing wonderful lucky unlucky unhappy unwell ill fit fat thin tall bald broken bummed jetlagged stoked "
     "determined desperate dizzy dumb stupid silly nice kind rude mean polite honest 18 "
+    # Places and conditions: "im outside", "im alive".
+    "alive outside inside indoors outdoors upstairs downstairs abroad away around nearby asleep afk available "
+    "unavailable bilingual allergic open closed sure certain unsure lost stuck sorry "
     # Jobs, roles and kinds of person.
     "student teacher professor engineer nurse developer doctor programmer designer lawyer writer artist musician "
     "manager parent mom dad mother father boy girl man woman guy human robot person kid child adult teen teenager "

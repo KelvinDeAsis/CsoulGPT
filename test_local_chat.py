@@ -2633,6 +2633,7 @@ class CasualIntroductionTests(unittest.TestCase):
 
     def test_states_jobs_and_things_that_are_not_names_are_ignored(self):
         self.check(None, "im tired", "I am a student", "im exhausted", "I'm unemployed.", "im joking", "i'm kidding!",
+                   "im alive", "im outside", "i am upstairs", "im afk",
                    "I am serious", "im a student", "I'm a teacher", "im an engineer", "i am nurse", "I'm a developer",
                    "im doctor", "i'm happy", "im sorry", "i am bored today", "I'm ready to start", "im hungry and tired",
                    "i'm so tired", "im here", "I am sure", "im fine", "I'm good at chess", "im thinking about dinner",
