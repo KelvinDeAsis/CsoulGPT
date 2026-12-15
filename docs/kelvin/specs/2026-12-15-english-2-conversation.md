@@ -31,9 +31,9 @@ In the three 20-case groups freeze distinct examples before tuning. A rating req
 
 | # | Slice and file owners | Done check | Status | Commit |
 |---|---|---|---|---|
-| 0 | A · `fixtures/conversation_phase2.json`, `evaluate_chat.py`, `test_evaluate_chat.py` (no product edits) | Frozen name, switch and four 20-case groups with tuning/holdout split; runner drives both clients; parent measured | todo | — |
-| 1 | A · `csoulgpt/language.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `browser_chat.py`, `test_local_chat.py`, `test_csoulgpt.py`, `test_chat_store.py`, `test_compaction.py` | Direct, ambiguous, compound, corrected, withdrawn and isolated name cases pass in both clients; current identity outranks pinned memory | todo | — |
-| 2 | A · same prompt files, `input_battery.py`, `test_input_battery.py`. B · `README.md`, `docs/usage.md`, `docs/evaluation.md`, `docs/measurements.md`, Word guide. Lead · spec, decisions, sign-off | Rating, correction, format and translation groups, name gate, switches, repeats, drift, battery, 24-case and compaction gates pass against the parent | todo | — |
+| 0 | A · `fixtures/conversation_phase2.json`, `evaluate_chat.py`, `test_evaluate_chat.py` (no product edits) | Frozen name, switch and four 20-case groups with tuning/holdout split; runner drives both clients; parent measured | done | `6f4b944`, graders `76882e3` |
+| 1 | A · `csoulgpt/language.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `browser_chat.py`, `test_local_chat.py`, `test_csoulgpt.py`, `test_chat_store.py`, `test_compaction.py` | Direct, ambiguous, compound, corrected, withdrawn and isolated name cases pass in both clients; current identity outranks pinned memory | done | `564db36`, `af6bae9` |
+| 2 | A · same prompt files, `input_battery.py`, `test_input_battery.py`. B · `README.md`, `docs/usage.md`, `docs/evaluation.md`, `docs/measurements.md`, Word guide. Lead · spec, decisions, sign-off | Rating, correction, format and translation groups, name gate, switches, repeats, drift, battery, 24-case and compaction gates pass against the parent | in progress | `dec064b`, `cc3f3d7` |
 
 ## Revisions
 
