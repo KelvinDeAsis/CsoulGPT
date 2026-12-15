@@ -332,10 +332,21 @@ _TRANSLATION_PATTERNS = (
         rf"\b(?:in|into)[ \t]+{_TARGET}",
         re.IGNORECASE,
     ),
-    # "what is 'good luck' in Portuguese?", "what's the word for cat in French?": a short phrase, not "what is the best way to ...".
+    # "what is 'good luck' in Portuguese?", "what's the word for cat in French?": a quoted phrase, or one named as a word.
     re.compile(
-        r"\bwhat(?:['’]?s| is| would be)[ \t]+(?:the[ \t]+(?:word|phrase|term|name)[ \t]+for[ \t]+)?"
-        rf"(?:\"[^\"\n]{{1,60}}\"|'[^'\n]{{1,60}}'|[\w'’-]+(?:[ \t]+[\w'’-]+){{0,2}})[ \t]+in[ \t]+{_TARGET}",
+        r"\bwhat(?:['’]?s| is| would be)[ \t]+(?:the[ \t]+(?:word|phrase|term|name)[ \t]+for[ \t]+"
+        r"(?:\"[^\"\n]{1,60}\"|'[^'\n]{1,60}'|[\w'’-]+(?:[ \t]+[\w'’-]+){0,2})"
+        rf"|\"[^\"\n]{{1,60}}\"|'[^'\n]{{1,60}}')[ \t]+in[ \t]+{_TARGET}",
+        re.IGNORECASE,
+    ),
+    # "what's hello in Spanish?": a short bare phrase, and only when the language ends the question, so "what is taught
+    # in French at your school?" and "what is the best way to ..." are left alone.
+    re.compile(
+        r"\bwhat(?:['’]?s| is| would be)[ \t]+(?!the[ \t]+(?:word|phrase|term|name)[ \t]+for\b)"
+        r"(?!(?:taught|spoken|written|said|used|sold|made|done|offered|required|allowed|available|served|known|seen"
+        r"|published|printed|released|stored|shown|sung|played|open|closed)\b)"
+        r"[\w'’-]+(?:[ \t]+[\w'’-]+){0,2}[ \t]+in[ \t]+"
+        rf"{_TARGET}(?=[ \t]*(?:[?.!,;:]|$|(?i:please|pls|thanks?|thx)\b))",
         re.IGNORECASE,
     ),
     re.compile(
@@ -366,11 +377,18 @@ _REVIEW_WORK = (
     r"(?:translation|translated|headline|title|sentence|paragraph|essay|summary|rewrite|wording|slogan|tagline"
     r"|simplification|caption|rendering)"
 )
+# Words that make "rate" a noun or the start of some other phrase: "the rate of a title loan", "rate limits".
+_NOT_A_VERB = r"(?![ \t]+(?:of|is|are|was|were|per|on|at|in|for|has|have|will|would|can|may|limits?|limiting|limited)\b)"
+# A work noun that starts a longer noun: "title loan", "title deed".
+_NOT_COMPOUND = r"(?![ \t]+(?:loans?|deeds?|insurance|compan(?:y|ies)|fees?|searches|holders?|bar|bouts?|fights?|tracks?|screens?|cards?|pages?))"
 _REVIEW_PATTERNS = (
+    # The first two name an action, so the verb must be one asked for: "Rate my essay", "could you review this essay".
     re.compile(
-        rf"\b(?:rate|grade|score|assess|evaluate|critique|review|judge)\b[^.!?\n]{{0,50}}?\b{_REVIEW_WORK}\b", re.IGNORECASE
+        rf"\b(?P<verb>rate|grade|score|assess|evaluate|critique|review|judge)\b{_NOT_A_VERB}"
+        rf"[^.!?\n]{{0,50}}?\b{_REVIEW_WORK}\b{_NOT_COMPOUND}",
+        re.IGNORECASE,
     ),
-    re.compile(r"\bcheck\b[^.!?\n]{0,40}?\btranslat\w+", re.IGNORECASE),
+    re.compile(r"\b(?P<verb>check)\b[^.!?\n]{0,40}?\btranslat\w+", re.IGNORECASE),
     re.compile(
         rf"\bhow[ \t]+(?:good|accurate|natural|fluent|correct|faithful|idiomatic|well)\b[^.!?\n]{{0,50}}?\b{_REVIEW_WORK}\b",
         re.IGNORECASE,
@@ -435,10 +453,23 @@ def _own_matches(text, patterns, *, hide_quoted=False):
                     yield line, match
 
 
-def _sentence_around(line, match):
-    start = max(line.rfind(mark, 0, match.start()) for mark in ".!?;") + 1
-    ends = [position for position in (line.find(mark, match.end()) for mark in ".!?;") if position >= 0]
-    return line[start:min(ends, default=len(line))]
+# How far around a match the sentence and clause checks look, which keeps them from rescanning a long line per match.
+_AROUND = 300
+# Where one task ends and another starts: "Translate it into Spanish and make it natural" asks for two things.
+_TASK_BREAK = re.compile(r"[,:]|\b(?:and|then|but|also|plus|while|because|so)\b", re.IGNORECASE)
+
+
+def _clause_around(line, match):
+    """The part of the sentence around a match that is the same task as the match: it stops at ",", ":" or "and"."""
+    low, high = max(0, match.start() - _AROUND), min(len(line), match.end() + _AROUND)
+    start = max(line.rfind(mark, low, match.start()) for mark in ".!?;") + 1 or low
+    ends = [position for position in (line.find(mark, match.end(), high) for mark in ".!?;") if position >= 0]
+    end = min(ends, default=high)
+    breaks = list(_TASK_BREAK.finditer(line, start, match.start()))
+    if breaks:
+        start = breaks[-1].end()
+    after = _TASK_BREAK.search(line, match.end(), end)
+    return line[start:after.start() if after else end]
 
 
 def translation_request(text):
@@ -451,15 +482,44 @@ def translation_request(text):
     """
     for line, match in _own_matches(text, _TRANSLATION_PATTERNS, hide_quoted=True):
         target = match["target"].lower()
-        if _TRANSLATE_CODES.get(target) in (None, "en") or _CRITIQUE.search(_sentence_around(line, match)):
+        if _TRANSLATE_CODES.get(target) in (None, "en") or _CRITIQUE.search(_clause_around(line, match)):
             continue
         return True
     return False
 
 
+# What comes right before a verb that asks for something: the start of a sentence or clause, "please", "can you", "I want
+# you to", "and". After "the" or "a" it is a noun ("the rate of ...").
+_ASKS = re.compile(
+    r"(?:^|[.!?;:,\n…(\[]|\b(?:please|pls|kindly|and|then|also|just|now|first|next|ok|okay|hey|hi|so|well|actually|quickly|briefly"
+    r"|(?:can|could|would|will)[ \t]+you|you[ \t]+(?:can|could|should|may|might|must)"
+    r"|(?:want|need|like|ask|expect|wish)(?:[ \t]+you)?[ \t]+to|help[ \t]+me(?:[ \t]+to)?|let['’]?s|go[ \t]+ahead(?:[ \t]+and)?"
+    r"|try[ \t]+to|to)\b)[ \t,]*$",
+    re.IGNORECASE,
+)
+
+
 def review_request(text):
     """Report whether the text asks, in the user's own words, for a rating or check of a translation or a short text."""
-    return any(True for _ in _own_matches(text, _REVIEW_PATTERNS))
+    for line, match in _own_matches(text, _REVIEW_PATTERNS):
+        # Only the words just before the verb matter, and a slice keeps this linear on a long line.
+        if match.groupdict().get("verb") and not _ASKS.search(line[max(0, match.start() - 40):match.start()]):
+            continue
+        return True
+    return False
+
+
+def _class_of(wanted):
+    """The inside of a regex character class that lists each character below U+20000 (and the variation selectors)
+    that wanted accepts. re has no \\p{Lu}, so the class is listed once, at import."""
+    ranges = []
+    for code in (*range(0x20000), *range(0xE0100, 0xE01F0)):
+        if wanted(chr(code)):
+            if ranges and ranges[-1][1] == code - 1:
+                ranges[-1][1] = code
+            else:
+                ranges.append([code, code])
+    return "".join(f"\\U{low:08x}" if low == high else f"\\U{low:08x}-\\U{high:08x}" for low, high in ranges)
 
 
 # The user's name, found in their own introductions and restated on the system message.
@@ -471,9 +531,15 @@ def review_request(text):
 # statement wins: an introduction, a correction ("actually Sammy is fine") or a withdrawal ("my name
 # isn't Jo"). A guess is worse than no name, so a sentence that is a question, a hypothetical, about
 # another person, ambiguous, quoted, pasted or text to translate says nothing.
-_NAME = r"(?P<name>[^\W\d_][\w'’-]*)"
+# Combining marks (Mn, Mc), which \w leaves out: "प्रिया" has six characters, three of them marks. Capital letters, so
+# that the surname words of "I'm Zoë Ångström" are told apart from lowercase ones by str.isupper(), not by [A-Z].
+_MARKS = _class_of(lambda character: unicodedata.category(character) in ("Mn", "Mc"))
+_UPPER = _class_of(lambda character: character.isalpha() and character.isupper())
+_NAME_WORD = rf"[^\W\d_][\w{_MARKS}'’-]*"
+_CAP_WORD = rf"(?-i:[{_UPPER}])[\w{_MARKS}'’-]*"
+_NAME = rf"(?P<name>{_NAME_WORD})"
 # Further capitalized words of a full name, as in "My name is Kelvin De Asis".
-_MORE_NAMES = r"(?P<more>(?:[ \t]+[A-Z][\w'’-]*){0,2})"
+_MORE_NAMES = rf"(?P<more>(?:[ \t]+{_CAP_WORD}){{0,2}})"
 _GREETING = r"(?:hi|hello|hey|hiya|hola|buenas)"
 # Words that may come before a casual "im Kelvin" at the start of a line.
 _OPENER = (
@@ -484,28 +550,30 @@ _OPENER = (
 # (after a greeting) and only before the end of the sentence or a short tail such as "and", "from", "btw" or a
 # greeting. "y" and "de" stay, so a surname such as "Kelvin de Asis" or "Maria de la Cruz" still ends a name.
 _INTRO_TAIL = (
-    r"(?:and|from|by the way|btw|here|y|de|please|pls|thanks|thank you|how are you|how['’]?s it going|how is it going"
+    r"(?:and|from|by the way|btw|here|y|de|instead|please|pls|thanks|thank you|how are you|how['’]?s it going|how is it going"
     r"|what['’]?s up|nice to meet you|pleased to meet you|good to meet you|hello|hi|hey|lol|haha)"
 )
 _INTRO_END = rf"(?=[ \t]*(?:$|[.!,;:…]|\b{_INTRO_TAIL}\b))"
 # Up to two more capitalized words after the name of a casual introduction ("I'm Ana Luisa from Lisbon"). A word that
 # ends an introduction (see _INTRO_END), or "or", is never one of them, so "I'm Kelvin De Asis" is still "Kelvin".
-_MORE_CASUAL = rf"(?P<more>(?:[ \t]+(?!(?i:{_INTRO_TAIL}|or)\b)(?-i:[A-Z])[\w'’-]*){{0,2}})"
+_MORE_CASUAL = rf"(?P<more>(?:[ \t]+(?!(?i:{_INTRO_TAIL}|or)\b){_CAP_WORD}){{0,2}})"
 # The same for a withdrawal, which runs to the end of the name or a comma.
-_MORE_FULL = r"(?P<more>(?:[ \t]+(?!(?i:and|or|but|here|please|pls|thanks|thank)\b)(?-i:[A-Z])[\w'’-]*){0,2})"
+_MORE_FULL = rf"(?P<more>(?:[ \t]+(?!(?i:and|or|but|here|please|pls|thanks|thank)\b){_CAP_WORD}){{0,2}})"
 _NAME_PATTERNS = (
-    # Case is ignored in the phrase only, so _MORE_NAMES still needs capitals.
-    re.compile(rf"\b(?i:my name is|my name['’]s)[ \t]+{_NAME}{_MORE_NAMES}"),
+    # Case is ignored in the phrase only, so _MORE_NAMES still needs capitals. "my name is actually Kel" names Kel.
+    re.compile(rf"\b(?i:my name is|my name['’]s)[ \t]+(?:(?i:actually|really)[ \t]+)?{_NAME}{_MORE_NAMES}"),
     re.compile(rf"\bcall me[ \t]+{_NAME}{_MORE_CASUAL}{_INTRO_END}", re.IGNORECASE),
     re.compile(rf"\b{_GREETING}[ \t,!.]+(?:i am|i['’]?m)[ \t]+{_NAME}{_MORE_CASUAL}{_INTRO_END}", re.IGNORECASE),
     # At the start of the line or sentence, behind greetings and the like, in any case: "im kelvin".
     re.compile(rf"^[ \t>*#-]*(?:{_OPENER}\b[ \t,!.:;-]*)*(?:i am|i['’]?m|im)[ \t]+{_NAME}{_MORE_CASUAL}{_INTRO_END}", re.IGNORECASE),
     # A capitalized name after a comma or colon, as in "Well, I'm Kelvin".
-    re.compile(rf"(?:^|(?<=[,:][ \t]))(?:I am|I['’]?m)[ \t]+(?P<name>[A-Z][\w'’-]*){_MORE_CASUAL}{_INTRO_END}"),
+    re.compile(rf"(?:^|(?<=[,:][ \t]))(?:I am|I['’]?m)[ \t]+(?P<name>{_CAP_WORD}){_MORE_CASUAL}{_INTRO_END}"),
 )
+# One run of spaces, then an optional mark and the spaces after it: two adjacent [ \t]* would split a long run of
+# spaces every possible way (7.8 s for "my name isn't Jo" and 10,000 spaces).
 _REPLACEMENT = (
-    r"(?:[ \t]*[,;.]?[ \t]*(?:but[ \t]+|actually[ \t]+)?(?:it['’]?s|it is|its|i['’]?m|i am|im|call me|my name is|my name['’]s)[ \t]+"
-    r"(?P<new>[^\W\d_][\w'’-]*))?"
+    r"(?:[ \t]*(?:[,;.][ \t]*)?(?:but[ \t]+|actually[ \t]+)?(?:it['’]?s|it is|its|i['’]?m|i am|im|call me|my name is|my name['’]s)[ \t]+"
+    rf"(?P<new>{_NAME_WORD}))?"
 )
 _WITHDRAWALS = (
     re.compile(rf"\bmy name (?:is not|isn['’]?t|is n['’]t|ain['’]?t)[ \t]+{_NAME}{_MORE_FULL}{_REPLACEMENT}", re.IGNORECASE),
@@ -525,21 +593,22 @@ _WITHDRAWALS = (
 # A correction is the whole sentence and its name is capitalized: "actually Sammy is fine", "make that Samuel".
 # Only "actually" may come right before the name; after "sorry" or "oops" it needs words like "it's" or "make that",
 # so "sorry Dave" (to someone else) changes nothing.
-_FIX_WORDS = r"(?:it['’]?s|it is|its|that['’]?s|that is|make (?:that|it)|change (?:it|that|my name) to|i meant|should be)"
+# A bare "make it X" is never one: "Make it Lavender" is an edit request, and "it" is no one's name.
+_FIX_WORDS = r"(?:it['’]?s|it is|its|that['’]?s|that is|make that|change (?:it|that|my name) to|i meant|should be)"
 _CORRECTION = re.compile(
     r"(?:(?:no|well|um|uh|ok|okay|wait|oh|hmm)[ \t,.!-]*)*"
     rf"(?:actually[ \t,:!.-]*(?:{_FIX_WORDS}[ \t]+)?"
     rf"|(?:oops|sorry|correction|my mistake|my bad)[ \t,:!.-]*{_FIX_WORDS}[ \t]+"
-    r"|(?:make (?:that|it)|change (?:it|that|my name) to|i meant|should be|it['’]?s (?:actually|really))[ \t]+)"
-    r"(?P<name>[^\W\d_][\w'’-]*)"
+    r"|(?:make that|change (?:it|that|my name) to|i meant|should be|it['’]?s (?:actually|really))[ \t]+)"
+    rf"(?P<name>{_NAME_WORD})"
     r"(?:[ \t]+is[ \t]+(?:fine|good|better|okay|ok|right|correct|perfect|great))?(?:[ \t]+(?:please|pls|thanks))?[.!]*",
     re.IGNORECASE,
 )
 # "It's Anna, not Ana": a correction that names the name it replaces, so it needs no name turn before it.
 _NAME_CONTRAST = re.compile(
     r"(?:(?:no|well|um|uh|ok|okay|wait|oh|hmm|actually|sorry|oops)[ \t,.!-]*)*"
-    r"(?:it['’]?s|it is|its|that['’]?s|that is)[ \t]+(?P<name>[^\W\d_][\w'’-]*)[ \t]*,?[ \t]*(?:and[ \t]+)?not[ \t]+"
-    r"(?P<old>[^\W\d_][\w'’-]*(?:[ \t]+(?-i:[A-Z])[\w'’-]*){0,2})[.!]*",
+    rf"(?:it['’]?s|it is|its|that['’]?s|that is)[ \t]+(?P<name>{_NAME_WORD})(?:[ \t]*,)?[ \t]*(?:and[ \t]+)?not[ \t]+"
+    rf"(?P<old>{_NAME_WORD}(?:[ \t]+{_CAP_WORD}){{0,2}})[.!]*",
     re.IGNORECASE,
 )
 # Words after "I'm", "call me" or "my name is" that are not names.
@@ -549,7 +618,7 @@ _NOT_NAMES = frozenset(
     "excited interested afraid scared worried late early free cool going trying looking learning working "
     "doing feeling thinking asking wondering using writing reading studying playing gonna about in at on "
     "from with your you yours my me later tomorrow maybe crazy whatever anything nothing something "
-    "what who how why when where now anytime hard difficult long short weird unique common spelled pronounced "
+    "actually really instead what who how why when where now anytime hard difficult long short weird unique common spelled pronounced "
     # Short Spanish words that also follow "my name is" or "call me" in mixed text.
     "un una el la muy nuevo nueva de del bien mal aqui aquí estudiante tu su no "
     # Nationalities and languages, which English capitalizes.
@@ -604,7 +673,10 @@ _NOT_CORRECTIONS = frozenset(
     "simple simpler brief concise bold italic detailed polite friendly professional rhyme rhyming public private urgent "
     "clear clearer better worse bigger smaller larger louder softer faster slower darker lighter warmer colder cheaper "
     "stronger harder easier happier nicer kinder plain fancy neutral literal spicy sweet mild extra less more most least "
-    "all none text markdown json python java javascript html css csv sql table list bullets code yaml xml pdf".split()
+    "all none text markdown json python java javascript html css csv sql table list bullets code yaml xml pdf "
+    "lavender crimson indigo salmon burgundy ivory khaki azure aqua fuchsia charcoal mustard "
+    "arial helvetica calibri verdana tahoma roboto courier times cambria garamond futura impact consolas monaco menlo "
+    "lato comic sans serif monospace bolder thinner wider narrower".split()
 )
 
 
@@ -824,8 +896,6 @@ class Speaker(NamedTuple):
 
 # How many earlier names the note lists (the most recent ones): more only make a long chat's request longer.
 MAX_EARLIER = 3
-# A turn that gave a name, or asked about it. Only a correction right after one is taken for a correction of the name.
-_ABOUT_THE_NAME = re.compile(r"\bmy name\b|\bwhat name\b|\bcall(?:ed)? me\b|\bwho am i\b", re.IGNORECASE)
 
 
 def speaker(texts):
@@ -833,13 +903,15 @@ def speaker(texts):
 
     Quoted text, code, role-labelled lines and text to translate are someone else's words, so they are skipped.
     Introductions, corrections and withdrawals are read in order: the latest wins. A correction such as "make that
-    Anna" counts only right after a message about the name, or when it says which name it replaces ("it's Anna, not
-    Ana"), so "Make it Blue" after an introduction leaves the name alone. A withdrawal naming a name counts also when
-    that name was never introduced in these messages: an older record may still hold it.
+    Anna" or "actually Anna" counts only right after a message in which the user gave a name in their own words (as
+    these rules read it: not quoted, pasted or translated, not a question), or when it says which name it replaces
+    ("it's Anna, not Ana"). So "Make it Blue" never renames the user, and "make that Arial" after a quoted "call me
+    Riley" does not either. A withdrawal naming a name counts also when that name was never introduced in these
+    messages: an older record may still hold it.
     """
     current = None
     past = {}  # earlier names, oldest first; a name given again moves to the end
-    after_name_turn = False
+    after_name_turn = False  # the message before gave a name
 
     def remember(name):
         past.pop(name.casefold(), None)
@@ -853,24 +925,22 @@ def speaker(texts):
 
     for text in texts:
         recent = after_name_turn
-        after_name_turn = _ABOUT_THE_NAME.search(text) is not None
+        after_name_turn = False
         for kind, name, old in _statements(unicodedata.normalize("NFC", text)):
-            after_name_turn = True
             if kind in (_WITHDRAWN, _DENIED):
                 if current is not None and (name is None or _withdraws(name, current)):
                     remember(current)
                     current = None
                 elif kind == _DENIED:
                     remember(name)
-            elif kind == _CONTRASTED:
-                if current is not None and _withdraws(old, current):
-                    take(name)
-            elif kind == _CORRECTED:
-                if current is not None and recent:
-                    take(name)
-            else:
-                take(name)
-            recent = True
+                continue
+            if kind == _CONTRASTED:
+                if current is None or not _withdraws(old, current):
+                    continue
+            elif kind == _CORRECTED and (current is None or not recent):
+                continue
+            take(name)
+            recent = after_name_turn = True
     earlier = tuple(name for name in past.values() if current is None or not _same_name(name, current))
     return Speaker(current, earlier[-MAX_EARLIER:])
 
@@ -1038,10 +1108,15 @@ UNKNOWN_NAME_REPLY = "I don't know your name yet."
 BOT_NAME_REPLY = "I'm CsoulGPT."
 
 
+# Whitespace (what \s matches) and the punctuation around a question.
+_EDGE_CHARACTERS = "".join(character for character in map(chr, range(0x3001)) if character.isspace()) + ".,!?;:¿¡"
+
+
 def _plain_question(prompt):
     """The prompt lowercased, without apostrophe styles, punctuation at its ends, lead-ins or trailers."""
     text = prompt.lower().replace("’", "'").replace("‘", "'")
-    text = " ".join(re.sub(r"^[\s.,!?;:¿¡]+|[\s.,!?;:¿¡]+$", "", text).split())
+    # strip() takes the edges in one pass; a regex ending in "$" retried from every space of a long run of them.
+    text = " ".join(text.strip(_EDGE_CHARACTERS).split())
     text = _NAME_LEAD_INS.sub("", re.sub(r"([,;:]) ", " ", text) + " ", count=1).strip()
     return _NAME_TRAILERS.sub("", text)
 

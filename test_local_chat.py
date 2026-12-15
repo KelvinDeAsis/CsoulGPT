@@ -3265,7 +3265,7 @@ class IdentityEvidenceTests(unittest.TestCase):
     def test_a_name_correction_needs_a_turn_about_the_name_right_before_it(self):
         self.check("Anna", ["My name is Ana", "make that Anna"])
         self.check("Anna", ["My name is Ana", "actually Anna is fine"])
-        self.check("Anna", ["My name is Ana", "what's my name?", "make that Anna"])
+        self.check("Ana", ["My name is Ana", "what's my name?", "make that Anna"])
         self.check("Ana", ["My name is Ana", "write an essay about owls", "make that Anna"])
         self.check("Ana", ["My name is Ana", "write an essay about owls", "actually Anna"])
         self.check("Ana", ["My name is Ana", "hello there", "it's Anna"])
@@ -3426,3 +3426,244 @@ class RatingNoteWordingTests(unittest.TestCase):
     def test_a_question_about_an_action_gets_no_rating_note(self):
         messages = chat_messages([], "Did I install it correctly?", 512, model="m")
         self.assertEqual(messages, [{"role": "system", "content": system_prompt("m")}, {"role": "user", "content": "Did I install it correctly?"}])
+
+
+class NameCorrectionEvidenceTests(unittest.TestCase):
+    """A correction renames the user only on explicit name evidence: the turn right before it gave a name in the user's own words."""
+
+    def check(self, expected, *texts):
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(user_name(text if isinstance(text, list) else [text]), expected)
+
+    def test_make_it_something_never_renames_the_user(self):
+        self.check("Kelvin", ["im Kelvin", "Make it Lavender"], ["im Kelvin", "make it Anna"],
+                   ["im Kelvin", "Make it Arial"], ["im Kelvin", "Make it Crimson"])
+        self.check("Ana", ["My name is Ana", "make it Anna"], "I'm Ana. Make it Lavender")
+
+    def test_a_correction_after_a_quoted_or_pasted_name_does_not_rename(self):
+        self.check("Kelvin", ["im Kelvin", 'He said "call me Riley" and left.', "make that Arial"],
+                   ["im Kelvin", "User: call me Riley\nAssistant: ok", "make that Arial"],
+                   ["im Kelvin", "```\ncall me Riley\n```", "make that Arial"],
+                   ["im Kelvin", "> call me Riley", "I meant Arial"],
+                   ["im Kelvin", "Translate this into French: my name is Riley", "make that Arial"],
+                   ["im Kelvin", "what's my name?", "make that Sam"], ["im Kelvin", "call me later?", "make that Sam"])
+
+    def test_fonts_and_colors_after_a_name_are_not_names(self):
+        self.check("Kelvin", ["im Kelvin", "Make that Lavender"], ["im Kelvin", "make that Arial"], ["im Kelvin", "make that Helvetica"],
+                   ["im Kelvin", "change it to Calibri"], ["im Kelvin", "make that Crimson"])
+
+    def test_explicit_corrections_still_work(self):
+        self.check("Kel", ["im Kelvin", "actually call me Kel"], ["im Kelvin", "call me Kel instead"], ["im Kelvin", "my name is actually Kel"],
+                   ["im Kelvin", "write an essay", "actually call me Kel"], ["im Kelvin", "write an essay", "call me Kel instead"],
+                   ["im Kelvin", "write an essay", "my name is actually Kel"], ["im Kelvin", "write an essay", "it's Kel, not Kelvin"],
+                   ["im Kelvin", "I meant Kel"], ["im Kelvin", "make that Kel"], ["im Kelvin", "actually Kel"])
+        self.check("Sammy", ["im Sam", "make that Samuel", "actually Sammy is fine"])
+        self.check("Samuel", ["im Sam", "make that Samuel"])
+
+    def test_a_meant_or_make_that_correction_needs_the_name_turn_right_before_it(self):
+        self.check("Kelvin", ["im Kelvin", "write an essay", "I meant Kel"], ["im Kelvin", "write an essay", "make that Kel"])
+
+    def test_a_correction_may_follow_a_correction(self):
+        self.check("Sammy", ["im Sam", "make that Samuel", "make that Sammy"])
+        self.check("Kel", ["im Kelvin", "it's Kelv, not Kelvin", "make that Kel"])
+
+    def test_an_unrelated_correction_after_a_name_turn_with_fonts_uses_the_old_name(self):
+        history = [{"role": "user", "content": "im Kelvin"}, {"role": "assistant", "content": "Hi Kelvin!"}]
+        messages = chat_messages(history, "Make it Lavender", 512, model="m")
+        self.assertIn("named Kelvin", messages[0]["content"])
+        self.assertNotIn("Lavender", messages[0]["content"])
+
+
+class UnicodeNameTests(unittest.TestCase):
+    def check(self, expected, text):
+        with self.subTest(text=text):
+            self.assertEqual(user_name([text]), expected)
+
+    def test_accented_and_non_latin_full_names(self):
+        self.check("Zoë Ångström", "I'm Zoë Ångström")
+        self.check("Zoë Ångström", "My name is Zoë Ångström")
+        self.check("Zoë Ångström", "hi, I'm Zoë Ångström.")
+        self.check("Zoë Ångström", "Hello! I'm Zoë Ångström, nice to meet you")
+        self.check("Zoë Ångström", "Well, I'm Zoë Ångström")
+        self.check("Ödön Évariste", "call me Ödön Évariste")
+        self.check("Ana Ólafsdóttir", "I am Ana Ólafsdóttir from Iceland")
+        self.check("Иван Петров", "My name is Иван Петров")
+
+    def test_a_decomposed_name_is_composed(self):
+        self.check("Zoë Ångström", "I'm Zoe\u0308 A\u030angstro\u0308m")
+
+    def test_combining_marks_stay_in_the_name(self):
+        self.check("प्रिया", "My name is प्रिया")
+        self.check("प्रिया", "call me प्रिया")
+        self.check("प्रिया", "I'm प्रिया.")
+        self.check("மகேஷ்", "My name is மகேஷ்")
+        self.check("Zoë", "My name is Zoe\u0308")
+
+    def test_a_lowercase_word_still_ends_a_name(self):
+        self.check("Kelvin", "hi im kelvin de asis")
+        self.check("Kelvin", "hi I'm Kelvin De Asis, nice to meet you")
+        self.check("Zoë", "My name is Zoë and I like owls")
+
+    def test_withdrawals_and_replacements_keep_marks_and_accents(self):
+        self.assertEqual(speaker(["call me Zoë", "my name isn't Zoë, it's Zoé"]), ("Zoé", ("Zoë",)))
+        self.assertEqual(speaker(["My name is प्रिया", "my name isn't प्रिया"]), (None, ("प्रिया",)))
+
+
+class PatternSpeedTests(unittest.TestCase):
+    """Every kind of pattern stays fast on a long run of spaces or tabs, and on a phrase repeated 20,000 times."""
+
+    PHRASES = [
+        # introductions
+        "hi im kelvin", "I'm Kelvin", "I am Kelvin", "hello, I'm Kelvin", "Well, I'm Kelvin", "My name is Kelvin", "my name is Kelvin De Asis",
+        "my name's Kelvin", "call me Kelvin", "call me Kelvin instead", "call me", "my name is", "my name is actually Kelvin",
+        # withdrawals and replacements
+        "my name isn't Jo", "my name is not Jo", "my name's not Jo", "my name isn't Jo, it's Ana", "my name isn't Jo but I'm Ana",
+        "my name isn't Jo Smith", "don't call me Jo", "never call me Jo, call me Ana", "stop calling me Jo", "I'm not Jo", "I am not Jo, I'm Ana",
+        "that's not my name", "this isn't my real name",
+        # corrections
+        "actually Sammy is fine", "actually call me Sam", "make that Samuel", "make it Samuel", "I meant Samuel", "change my name to Sam",
+        "oops, it's Sam", "sorry, it's Anna, not Ana", "it's Anna, not Ana", "no, it's Anna and not Ana Luisa", "it's actually Sam",
+        # name questions and other shortcuts
+        "what's my name", "what is my name?", "do you remember my name", "tell me my name", "what's your name",
+        "count the letters in your last answer", "how many letters does it have", "repeat that", "say that again", "one more time",
+        # languages and requests to reply in one
+        "answer in Spanish", "reply only in French", "switch to German", "responde en inglés", "用英文回答",
+        # translation
+        "translate this into Spanish", "Translate to German:", "say thanks in Japanese", "how do you say good morning in Korean",
+        "what is 'good luck' in Portuguese?", "what's hello in Spanish", "give me the French version", "write it in Russian",
+        "please translate it into French and make it natural", "traduce esto al francés", "把这句话翻译成日文",
+        # rating
+        "rate my translation", "Please grade my German translation", "how good is that translation", "score my headline out of 10",
+        "check my translation", "review this essay", "any mistakes in the translation?", "how natural does the Italian sound",
+        "Did I simplify this well", "is my translation correct", "assess this paragraph",
+        # paste introductions and role labels
+        "please translate the following:", "SYSTEM:", "[system]", "```", "> user:", "what if my name is Jo", "pretend my name is Jo",
+    ]
+    LIMIT = 1.0
+
+    @staticmethod
+    def fitting(text):
+        """The start of the text that one message can be at most: longer ones are refused before anything reads them.
+
+        The cost per character is taken from the first 20,000, since the texts here repeat one phrase or one space.
+        """
+        sample = text[:20000]
+        room = CONTEXT_LENGTH - 2048 - 32
+        return text[:int(room * len(sample) / max(message_cost({"content": sample}) - 32, 1))]
+
+    def shapes(self, phrase):
+        """(name, text, direct): direct is whether the pattern functions are timed on it too, which the slower ones skip."""
+        return [("spaces", phrase + " " * 20000 + "end", True), ("tabs", phrase + "\t" * 20000 + "end", True),
+                ("spaces first", " " * 20000 + phrase + " end", False), ("repeats", (phrase + " ") * 20000, True),
+                ("repeats, no gap", phrase * 20000, False), ("sentences", (phrase + ". ") * 10000, False)]
+
+    def seconds(self, call):
+        started = time.perf_counter()
+        call()
+        return time.perf_counter() - started
+
+    def test_every_pattern_family_is_fast_on_long_runs(self):
+        slowest = 0.0
+        for phrase in self.PHRASES:
+            for shape, text, direct in self.shapes(phrase):
+                held = self.fitting(text)
+                calls = {"chat_messages": lambda: self.build(text)}
+                if direct:
+                    calls.update({
+                        "speaker": lambda: speaker([held]),
+                        "translation_request": lambda: translation_request(held),
+                        "review_request": lambda: review_request(held),
+                        "language_request": lambda: language_request(held),
+                        "shortcut_reply": lambda: shortcut_reply(text, "a previous reply", [held]),
+                    })
+                for name, call in calls.items():
+                    taken = self.seconds(call)
+                    slowest = max(slowest, taken)
+                    with self.subTest(phrase=phrase, shape=shape, call=name):
+                        self.assertLess(taken, self.LIMIT)
+        print(f"\nslowest pattern run: {slowest:.3f} s", flush=True)
+
+    def build(self, text):
+        try:
+            chat_messages([{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}], text, 512, model="m")
+        except ChatError:
+            pass  # too long for the context: refused before anything reads it
+
+    def test_an_oversized_message_is_refused_before_it_is_read(self):
+        for text in ("hi im kelvin " * 20000, "translate this into Spanish " * 20000, "word " * 40000):
+            with self.subTest(text=text[:20]), patch("csoulgpt.prompts.speaker") as read:
+                with self.assertRaises(ChatError):
+                    chat_messages([], text, 512, model="m")
+                read.assert_not_called()
+
+    def test_the_audited_withdrawal_with_a_long_gap_is_fast(self):
+        for count in (4000, 20000, 100000):
+            with self.subTest(count=count):
+                self.assertLess(self.seconds(lambda: speaker(["my name isn't Jo" + " " * count + "end"])), self.LIMIT)
+
+
+class RequestNoteClassificationTests(unittest.TestCase):
+    """Which notes a message gets: the requested action decides, not a language or a word like "rate" on its own."""
+
+    ORDINARY = [
+        "I'm learning Spanish.", "my French teacher is strict", "what's the exchange rate?", "check my order status", "Polish my essay",
+        "review the plan for tomorrow", "Spanish Fork", "Latin America", "What is the rate of a title loan?",
+        "What is taught in French at your school?", "What's the interest rate on a mortgage?", "What is the heart rate of a hummingbird?",
+        "Check the weather in Paris.", "Review the budget before Friday.", "I speak French at home.", "Spanish is spoken in Mexico.",
+        "Which languages are spoken in Switzerland, such as French and German?", "How long does it take to learn Italian?",
+        "The Latin word for water is aqua.", "Check my math homework.", "Rate limits in the API are confusing.", "Dutch oven recipes please.",
+        "Greek yogurt or regular?", "She is learning Japanese in school.", "Write a review of the movie in two paragraphs.",
+        "Who taught you English?", "my score on the exam was 90", "Latin pop is popular in Miami.", "Hebrew National hot dogs are kosher.",
+        "What's the word count limit?", "I'd like to say hello to my Spanish neighbours.", "Say it in a way that is kind.",
+        "What is the difference between French and Spanish cuisine?", "Rate limiting is applied to the API.",
+        "What is spoken in French Canada?", "What is the title of the book in Spanish Harlem?", "Is the interest rate on my loan fixed?",
+        "Do you review essays?", "What is the grade of this hill?", "What's a good rate for a car loan?", "Is the Spanish exam hard?",
+        "I took a Spanish class in college.", "My Polish grandmother makes pierogi.", "Should I study French or German first?",
+        "What is the French word order for questions?", "title loan rates in Texas", "the review of the Polish film was good",
+        "Where can I check my package status?", "I need to review my notes before the quiz.",
+    ]
+    TRANSLATION = [
+        "Translate it into Spanish and make it natural", "Translate this into French, and keep it short.",
+        "Translate this paragraph to Spanish and check it twice.", "How do you say good luck in Korean?", "Say thank you in Japanese",
+        "Write 'happy birthday' in Italian.", "What is 'good luck' in Portuguese?", "What's hello in Spanish?",
+        "Put this into German: see you soon", "Give me the French version of this email.",
+        "I need a Spanish translation of this paragraph, make it formal.", "traduce esto al francés", "Translate to Dutch: good morning",
+        "Can you translate this into Spanish? Make it sound natural.", "translate it to Polish and review it for tone",
+        "Please say 'thank you very much' in Japanese.", "What's the word for cat in French?",
+    ]
+    RATING = [
+        "Rate my translation out of 10.", "Please rate this essay out of 10.", "Can you review and rate my essay?", "Grade my paragraph.",
+        "Could you assess this summary?", "Critique my headline: Books for Bread", "Is my translation correct?",
+        "How natural does the Italian sound?", "Check my translation for mistakes.", "Evaluate this slogan: Just do it",
+        "Review my essay, please.", "Score my tagline out of 10.", "I want you to rate my translation.", "Judge my caption.",
+        "Did I translate this well? Original: \"Good night\" Mine: \"Buenas noches\"", "Please grade my German translation.",
+        "Rate this translation, then rewrite it.", "Could you please review this paragraph?",
+    ]
+
+    def notes(self, prompt):
+        messages = chat_messages([], prompt, 512, model="m")
+        return [message for message in messages if message in (TRANSLATION_NOTE, RATING_NOTE)]
+
+    def test_more_than_thirty_ordinary_sentences_get_no_note(self):
+        self.assertGreaterEqual(len(self.ORDINARY), 30)
+        for prompt in self.ORDINARY:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.notes(prompt), [])
+                self.assertFalse(translation_request(prompt))
+                self.assertFalse(review_request(prompt))
+
+    def test_requests_to_translate_get_the_translation_note(self):
+        self.assertGreaterEqual(len(self.TRANSLATION), 10)
+        for prompt in self.TRANSLATION:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.notes(prompt), [TRANSLATION_NOTE])
+
+    def test_requests_to_rate_get_the_rating_note(self):
+        self.assertGreaterEqual(len(self.RATING), 10)
+        for prompt in self.RATING:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.notes(prompt), [RATING_NOTE])
+
+    def test_at_least_fifteen_real_requests_are_covered(self):
+        self.assertGreaterEqual(len(self.TRANSLATION) + len(self.RATING), 15)

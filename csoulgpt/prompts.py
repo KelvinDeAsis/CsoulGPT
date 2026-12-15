@@ -156,6 +156,9 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
             {"role": "user", "content": CONTINUE_PROMPT},
         ])
     own_words = list(latest)
+    # A message that does not fit even before any note or excerpt is added is refused before anything reads it.
+    if CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system) - sum(map(message_cost, latest)) < 0:
+        raise ChatError(MESSAGE_TOO_LONG)
     # The whole history is read, so the name stays known after its exchange is trimmed below.
     # A name that was replaced or withdrawn is called out too: a record of older messages may still hold it.
     note = name_note(
