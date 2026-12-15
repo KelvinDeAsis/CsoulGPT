@@ -654,8 +654,17 @@ _INSTRUCTION = (
     r"|grammar[ \t-]?check|spell[ \t-]?check)"
 )
 _INSTRUCTED = re.compile(rf"\b{_INSTRUCTION}\b", re.IGNORECASE)
-# A line that introduces text to work on, with the text on the lines that follow.
-_PASTE_INTRO = re.compile(rf"\b{_INSTRUCTION}\b[^\n]*[:：][ \t]*$", re.IGNORECASE)
+
+
+def _introduces_paste(line):
+    """Whether a line introduces text to work on, on the lines that follow: an instruction, and a colon at the end.
+
+    Two steps, because one pattern for both backtracked over a long line once per instruction in it (45 s for a
+    pasted line of 20,000 "translate this into Spanish").
+    """
+    return line.rstrip(" \t")[-1:] in (":", "：") and _INSTRUCTED.search(line) is not None
+
+
 _ANOTHER_PERSON = re.compile(
     r"\b(?:he|she|they|him|her|his|their|theirs|friend|brother|sister|mom|mother|dad|father|wife|husband|son|daughter|cousin|boss"
     r"|teacher|colleague|coworker|neighbou?r|boyfriend|girlfriend|partner|uncle|aunt|grandma|grandpa|said|says|told|wrote|asked|named|called)\b",
@@ -805,7 +814,7 @@ def _statements(text):
         for sentence in _SENTENCE.finditer(line):
             yield from _sentence_statements(sentence.group(), masked_at(sentence.start()), pretending)
             pretending = _SETS_UP_PRETENDING.search(sentence.group()) is not None
-        pasted_below = _PASTE_INTRO.search(line) is not None
+        pasted_below = _introduces_paste(line)
 
 
 class Speaker(NamedTuple):

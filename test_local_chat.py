@@ -2546,6 +2546,14 @@ class CommandLineTests(IsolatedEnvironmentTests):
 
 
 class UserNameTests(unittest.TestCase):
+    def test_a_long_pasted_line_of_requests_is_read_in_linear_time(self):
+        # The paste check once backtracked over the whole line for each "translate": 45 s for 20,000 of them.
+        started = time.perf_counter()
+        self.assertEqual(speaker(["translate this into Spanish " * 20000]), (None, ()))
+        self.assertLess(time.perf_counter() - started, 5)
+        self.assertEqual(speaker(["please translate:  \nmy name is Jo"]), (None, ()))
+        self.assertEqual(speaker(["Hello: my name is Jo"]), ("Jo", ()))
+
     def test_finds_introductions(self):
         cases = {
             "hi im kelvin": "Kelvin",
