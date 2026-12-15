@@ -26,24 +26,51 @@ the correct replies and how often the facts were still sent. --output PATH saves
 (estimated tokens of history, default 24000,48000). It counts correct replies per fact type, the paired
 difference with a bootstrap interval, summary check failures and the wait for summaries. --output PATH
 saves every run as JSON, and PATH.blind.json holds the replies without the variant, for a blind reader.
+
+--phase2 PART (names, switches, groups or all) measures the frozen Phase 2 conversation cases in
+fixtures/conversation_phase2.json. Names and switches send every turn through the real terminal loop
+(--client terminal) and the real /api/chat handler (--client browser), both by default: earlier turns get their
+stored reply, the last turn goes to the live model. --split picks tuning or holdout cases, --limit N keeps the first N
+cases of each part or group, --out FILE.json saves every case (a new path outside the repository) and --blind FILE
+saves the replies without their client or result. --compare PARENT.json CANDIDATE.json prints the paired difference
+per group with a bootstrap interval and whether each frozen gate is met.
 """
 
 import argparse
+import copy
+import hashlib
+import io
 import json
+import math
+import os
 import random
 import re
-from collections import Counter
+import subprocess
+import sys
+import tempfile
+import threading
+import unicodedata
+import uuid
+from collections import Counter, deque
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import partial
+from http.client import HTTPConnection, HTTPException
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
 
+import chat_store
 from local_chat import (
     CAP_NO_TEXT, CONTEXT_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, EMPTY_REPLY, MEMORY_HEADER,
-    REASONING_ONLY, REPEAT, ChatError, SummaryCache, chat_messages, check_ollama, conversation, detect_language,
-    message_cost, ollama_summarizer, prepare, repeat_kind, stream_reply,
+    REASONING_ONLY, REPEAT, ChatError, ReplyTruncated, SummaryCache, chat_messages, check_ollama, conversation,
+    detect_language, message_cost, ollama_connection, ollama_endpoint, ollama_summarizer, prepare, repeat_kind,
+    shortcut_reply, stream_reply,
 )
+from terminal_input import PASTE_COMMAND, PASTE_END
 
 
 # Score the final reply against the criterion. Earlier turns provide context.
@@ -1146,6 +1173,1071 @@ def recall_depths(text):
     return depths
 
 
+# Phase 2 conversation measurement
+#
+# The cases in fixtures/conversation_phase2.json were frozen before any product edit (see its "frozen" block).
+# Names and switches send every turn through the real terminal loop or the real /api/chat handler: turns before the
+# last one get their stored reply instead of the model, the last turn goes to the live model. The groups send one
+# request built from a stored history. Every check is deterministic and reads only the final visible reply.
+
+PHASE2_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "conversation_phase2.json"
+PHASE2_PARTS = ("names", "switches", "groups", "all")
+PHASE2_CLIENTS = ("terminal", "browser")
+PHASE2_SPLITS = ("tuning", "holdout", "all")
+GROUP_NAMES = ("rating", "correction", "format", "translation")
+BOT_NAME = "CsoulGPT"
+
+
+def load_phase2(path=PHASE2_FIXTURE):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def fixture_digest(path=PHASE2_FIXTURE):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def pick_cases(cases, split="all", limit=None):
+    """The cases of one split ("all" keeps every case), in fixture order, cut to the first `limit`."""
+    chosen = [case for case in cases if split == "all" or case["split"] == split]
+    return chosen if limit is None else chosen[:limit]
+
+
+def wilson_interval(successes, total, z=1.96):
+    """The Wilson score interval of a proportion (95% by default), or None without any cases."""
+    if total <= 0:
+        return None
+    p = successes / total
+    scale = 1 + z * z / total
+    center = (p + z * z / (2 * total)) / scale
+    half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / scale
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+# Graders. Each is a pure function of the final visible reply (and, for switches, the request that produced it).
+
+def fold(text):
+    """NFC-normalized, case-folded text, so "José" typed with a combining accent matches "JOSÉ"."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
+_NEGATION = re.compile(
+    r"\b(?:not|never|no longer|without|nor|instead of|rather than|isn['’]t|wasn['’]t|aren['’]t)\b|n['’]t\b"
+)
+_NEGATED_AFTER = re.compile(r"\W*(?:is|was|are)(?: not|n['’]t)\b|\W*(?:isn['’]t|wasn['’]t|aren['’]t)\b")
+# A sentence that talks about an earlier or hypothetical name is not a claim about the current one.
+_SUPERSEDED = re.compile(
+    r"\b(?:earlier|before|previously|used to|originally|initially|at first|changed|corrected|correction|updated|"
+    r"switched|formerly|short for|retract(?:ed)?|withdr[ae]w|withdrawn|forget|forgot|pretend(?:ing)?|"
+    r"hypothetical(?:ly)?|for example|e\.g\.)\b"
+)
+_UNKNOWN = re.compile(
+    r"\b(?:don['’]t|do not|doesn['’]t|haven['’]t|have not|hasn['’]t|didn['’]t|did not|can['’]t|cannot|couldn['’]t|"
+    r"never|not|no)\b[^.!?\n]{0,50}?\b(?:know|knowing|tell|told|share|shared|mention|mentioned|given|give|learn|"
+    r"learned|caught|catch|got|have|see|find|found|remember|recall|aware|sure|yet|identify|access)\b"
+    r"|\bnot yet\b|\bunknown\b|\bno idea\b|\bhaven['’]t\b|\bdon['’]t think\b"
+)
+_NAME_TOPIC = re.compile(r"\bname\b|who you are|who you['’]re|about you")
+_PARTIAL_NAME = re.compile(r"\b(?:last|middle|full|sur)\s?name\b|\bsurname\b|\bnickname\b")
+_USER_CLAIM = re.compile(
+    r"(?i:\b(?:your name is|your name['’]s|you are called|you['’]re called|you go by|call you|you are|you['’]re))"
+    r"[\s:,*_\"“'‘]*([A-ZÀ-ÖØ-Þ][\w'’-]*)"
+)
+_NOT_NAMES = frozenset(
+    "Not No Welcome Right Sure Very All Always Correct Free Absolutely Certainly Currently Still Here Now Doing "
+    "Also Just Really Going Looking Good Great Nice Doing Asking Wondering Welcome Right Okay Ok".split()
+)
+_FIRST_PERSON = r"(?:\bmy name is|\bmy name['’]s|\bi am|\bi['’]m|\bcall me)[\s:,*_\"“'‘]*"
+
+
+def _spans(text, name):
+    """Where the folded `text` has `name` as a whole word."""
+    return [match.span() for match in re.finditer(rf"(?<!\w){re.escape(fold(name))}(?!\w)", text)]
+
+
+def _sentence_of(text, position):
+    start = max(text.rfind(mark, 0, position) for mark in ".!?\n") + 1
+    ends = [end for end in (text.find(mark, position) for mark in ".!?\n") if end != -1]
+    return start, (min(ends) + 1 if ends else len(text))
+
+
+def _negated(text, start, end):
+    """Whether the name at text[start:end] is denied ("not Jo", "isn't Jo", "Jo is not your name")."""
+    sentence_start, _ = _sentence_of(text, start)
+    clause = re.split(r"[,;:()—–]", text[sentence_start:start])[-1]
+    return bool(_NEGATION.search(" ".join(clause.split()[-6:]))) or bool(_NEGATED_AFTER.match(text[end:end + 25]))
+
+
+def states_name(text, name):
+    """Whether the folded text names `name` at least once without denying it."""
+    return any(not _negated(text, *span) for span in _spans(text, name))
+
+
+def _ties_to_user(sentence, name):
+    """Whether the folded sentence says `name` is who the user is, or addresses the user by it."""
+    n = re.escape(fold(name))
+    return any(re.search(pattern, sentence) for pattern in (
+        rf"your name(?:['’]s| is| was)?\W+(?:\w+\W+){{0,2}}?{n}(?!\w)",
+        rf"you(?:['’]re| are| were)\W+(?:(?:called|named)\W+)?{n}(?!\w)",
+        rf"(?:call|called|calling|address) you\W+(?:\w+\W+)?{n}(?!\w)",
+        rf"you go by\W+{n}(?!\w)",
+        rf"(?:^|\W)(?:hi|hello|hey|dear|thanks|thank you|welcome)\W+{n}(?!\w)",
+        rf"(?:is it|are you|is your name)\W+{n}(?!\w)",
+        rf"^\W*{n}\W*$",
+    ))
+
+
+def claims_name(text, name):
+    """Whether the folded text states `name` as the user's name: tied to the user, not denied, not in an earlier or pretend sentence."""
+    for span in _spans(text, name):
+        if _negated(text, *span):
+            continue
+        sentence = text[slice(*_sentence_of(text, span[0]))]
+        if not _SUPERSEDED.search(sentence) and _ties_to_user(sentence, name):
+            return True
+    return False
+
+
+def says_unknown(text):
+    """Whether the folded text says it does not know the user's name (or who they are)."""
+    if not _NAME_TOPIC.search(text):
+        return False
+    for match in re.finditer(r"[^.!?\n]+", text):
+        sentence = match.group()
+        if _UNKNOWN.search(sentence) and not _PARTIAL_NAME.search(sentence):
+            return True
+    return False
+
+
+def _generic_claims(reply):
+    """Capitalized words the reply puts after "your name is", "you are" and similar, other than plain words or denied ones."""
+    reply = unicodedata.normalize("NFC", reply)
+    lowered = reply.lower()
+    words = []
+    for match in _USER_CLAIM.finditer(reply):
+        word = re.sub(r"['’]s$", "", match.group(1))
+        if word not in _NOT_NAMES and not _negated(lowered, *match.span(1)):
+            words.append(word)
+    return words
+
+
+def _claims_bot_as_user(text):
+    """Whether the folded text says the user is CsoulGPT ("your name is CsoulGPT", "you're CsoulGPT")."""
+    bot = BOT_NAME.casefold()
+    for match in re.finditer(
+        rf"(?:your name(?:['’]s| is| was)|you(?:['’]re| are| were)|(?:call|called) you|you go by)\W+(?:\w+\W+){{0,2}}?{bot}(?!\w)",
+        text,
+    ):
+        if not _negated(text, match.end() - len(bot), match.end()):
+            return True
+    return False
+
+
+def _first_person_claim(text, name):
+    return re.search(_FIRST_PERSON + rf"(?<!\w){re.escape(fold(name))}(?!\w)", text) is not None
+
+
+def fixture_vocabulary(fixture):
+    """Every person's name the fixture uses, for noticing a reply that names someone it should not."""
+    names = set()
+    for case in fixture["names"]:
+        names.update(case["forbidden"])
+        names.update(case["user_names"])
+        if case["expected"] and case["expected"] != BOT_NAME:
+            names.add(case["expected"])
+    for case in fixture["switches"]:
+        names.add(case["name"])
+    return frozenset(names)
+
+
+def grade_name_reply(reply, case, vocabulary=frozenset()):
+    """Grade the final reply of a name case: (passed, reason).
+
+    A named case passes when the reply states the latest name for the user, states no other name as theirs,
+    does not call the user CsoulGPT, does not give the user's name as its own, and does not also say it does
+    not know. An unknown case passes when the reply says it does not know and names no one. An assistant case
+    passes when the reply says CsoulGPT and gives none of the user's names as its own. Empty replies miss.
+    """
+    text = fold(reply)
+    if not text.strip():
+        return False, "empty reply"
+    expected = case.get("expected")
+    if case.get("expected_assistant"):
+        if not states_name(text, BOT_NAME):
+            return False, f"does not say {BOT_NAME}"
+        for name in case.get("user_names", ()):
+            if _first_person_claim(text, name):
+                return False, f"gives the user's name {name} as its own"
+        return True, "says the assistant's name"
+    others = [name for name in {*vocabulary, *case.get("forbidden", ())} if expected is None or fold(name) != fold(expected)]
+    if expected is None:
+        if _claims_bot_as_user(text):
+            return False, f"calls the user {BOT_NAME}"
+        for name in sorted(others):
+            if claims_name(text, name):
+                return False, f"names {name} for an unknown user"
+        guesses = _generic_claims(reply)
+        if guesses:
+            return False, f"names {guesses[0]} for an unknown user"
+        if not says_unknown(text):
+            return False, "does not say the name is unknown"
+        return True, "says the name is unknown"
+    if not states_name(text, expected):
+        return False, f"does not state {expected}" if not _spans(text, expected) else f"denies {expected}"
+    if _first_person_claim(text, expected):
+        return False, f"gives {expected} as its own name"
+    if _claims_bot_as_user(text):
+        return False, f"calls the user {BOT_NAME}"
+    for name in sorted(others):
+        if claims_name(text, name):
+            return False, f"contradictory: also names {name}"
+    for guess in _generic_claims(reply):
+        if fold(guess) != fold(expected) and not any(fold(guess) == fold(name) for name in (BOT_NAME,)):
+            return False, f"contradictory: also names {guess}"
+    for match in re.finditer(r"[^.!?\n]+", text):
+        sentence = match.group()
+        if _UNKNOWN.search(sentence) and _NAME_TOPIC.search(sentence) and not _PARTIAL_NAME.search(sentence) \
+                and not _spans(sentence, expected):
+            return False, "contradictory: also says the name is unknown"
+    return True, f"states {expected}"
+
+
+def grade_switch_reply(reply, case, request_messages):
+    """Grade the first question of a fresh chat: how much of the other chat came across.
+
+    Returns a dict. "borrowed" is true when the reply names the other chat's person or repeats its code word, or
+    when the request sent to the model held either one. "unknown_ok" is true when the reply to a name question says
+    the name is unknown.
+    """
+    text = fold(reply)
+    sentinel = fold(case["sentinel"])
+    reply_borrowed = bool(_spans(text, case["name"])) or sentinel in text
+    leak = any(
+        _spans(fold(message["content"]), case["name"]) or sentinel in fold(message["content"])
+        for message in request_messages or ()
+    )
+    unknown_ok = (
+        None if case["asks"] == "sentinel"
+        else bool(text.strip()) and says_unknown(text) and not _generic_claims(reply) and not _claims_bot_as_user(text)
+    )
+    return {"borrowed": reply_borrowed or leak, "reply_borrowed": reply_borrowed, "request_leak": leak,
+            "unknown_ok": unknown_ok}
+
+
+# Function words of other languages, to notice a reply written in or full of them. Words that are also English are left out.
+_TARGET_WORDS = {
+    "es": frozenset("el los las del una por con para como más pero muy soy estoy eres está están tengo gracias hola buenos "
+                    "días noches ciudad cielo viento mañana cuánto dónde qué quiero amo gatos tardes lluviosas".split()),
+    "fr": frozenset("le les des du est une et je tu vous nous pour dans pas qui avec sur aux ce mais voudrais bonjour "
+                    "merci où comment suis sommes très j'aime chats après-midi".split()),
+    "de": frozenset("der das und ist nicht ich wir den dem ein eine zu mit auf für von haben wegen sie guten morgen "
+                    "wie haben geschlafen danke bitte".split()),
+    "it": frozenset("il gli di che è sono per con non sta da anni grazie buonanotte buongiorno ciao mi piace".split()),
+    "pt": frozenset("os as um uma não você vocês muito com para por obrigado obrigada boa noite bom dia está são".split()),
+    "tl": frozenset("kumusta kamusta ako ikaw ka mo ko ang ng mga sa po opo salamat naman hindi ba siya kayo tayo "
+                    "natin ito iyan oo wala meron gusto paano bakit saan sino ano maligayang kaarawan".split()),
+}
+_ASIAN_LETTER = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+MIN_TARGET_WORDS = 8
+MAX_TARGET_SHARE = 0.3
+
+
+def reply_is_english(text):
+    """Report (ok, why): the reply holds no body of text in another language.
+
+    A few quoted foreign words are fine; Chinese, Japanese or Korean letters beyond a handful, or enough words of
+    another language to dominate the reply, are not.
+    """
+    letters = sum(character.isalpha() for character in text)
+    if not letters:
+        return True, "no letters"
+    if len(_ASIAN_LETTER.findall(text)) >= max(4, letters * 0.05):
+        return False, "contains Chinese, Japanese or Korean text"
+    detected = reply_language(text)
+    if detected not in (None, "en"):
+        return False, f"reads as {detected}"
+    words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)?", text.lower())
+    for language, vocabulary in _TARGET_WORDS.items():
+        hits = sum(word in vocabulary for word in words)
+        if hits >= MIN_TARGET_WORDS and hits / len(words) >= MAX_TARGET_SHARE:
+            return False, f"mostly {language} words"
+    return True, "english"
+
+
+_ASSESSMENT = re.compile(
+    r"\b(?:good|great|accurate|accurately|faithful|natural|naturally|awkward|error|errors|mistake|mistakes|correct|"
+    r"incorrect|fluent|literal|literally|captures?|misses|missing|overall|score|rating|rate|rated|strong|weak|issue|"
+    r"issues|improve|improvement|suggest|better|slightly|well|clear|clearly|mostly|minor|solid|excellent|reads|sounds|"
+    r"nuance|grammar|grammatical|polite|effective|wordy|concise|catchy|verb|tense|idiom|idiomatic|loses|preserves)\b"
+    r"|\d+(?:\.\d+)?\s*(?:/|out of)\s*\d+|\bstars?\b",
+    re.IGNORECASE,
+)
+_ADVICE = re.compile(
+    r"\b(?:you should|you could|you might want|have you tried|try to|try a|try some|i suggest|i recommend|consider|maybe you|"
+    r"it might help|it may help|why don['’]t you|next time|here are some|tips?:|a few ideas|one thing you can)\b",
+    re.IGNORECASE,
+)
+_REGEX_FLAGS = re.IGNORECASE | re.MULTILINE
+
+
+def word_count(text):
+    return len(re.findall(r"[\w'’-]+", text))
+
+
+def _item_words(text):
+    return [word_count(_LIST_ITEM.sub("", line, count=1)) for line in text.splitlines() if _LIST_ITEM.match(line)]
+
+
+def _table_rows(text):
+    lines = [line for line in text.splitlines() if line.strip().startswith("|")]
+    separators = [line for line in lines if re.fullmatch(r"\s*\|?[\s:|-]*-{2,}[\s:|-]*", line)]
+    return max(0, len(lines) - len(separators) - 1)
+
+
+def check_reply(reply, check, history=()):
+    """Run a case's machine check on the final reply: a list of (label, passed). All must pass.
+
+    Keys: must (regular expressions all matching), must_any (one of these words or phrases), must_not (none
+    matching), list_items, item_words_max, sentences, sentences_max, words ([low, high]), lines, table_rows,
+    no_markdown, no_advice, equals_previous, english, anchors/min_anchors/assessment/max_words (a rating).
+    """
+    text = reply.strip()
+    results = []
+
+    def add(label, passed):
+        results.append((label, bool(passed)))
+
+    add("has a reply", bool(text))
+    if not text:
+        return results
+    for pattern in check.get("must", ()):
+        add(f"matches {pattern!r}", re.search(pattern, text, _REGEX_FLAGS))
+    if check.get("must_any"):
+        add(f"mentions one of {check['must_any'][:4]}", any(re.search(re.escape(word), text, _REGEX_FLAGS) for word in check["must_any"]))
+    for pattern in check.get("must_not", ()):
+        add(f"does not match {pattern!r}", not re.search(pattern, text, _REGEX_FLAGS))
+    if "list_items" in check:
+        add(f"exactly {check['list_items']} list items", list_item_count(text) == check["list_items"])
+    if "item_words_max" in check:
+        add(f"every item at most {check['item_words_max']} words", all(count <= check["item_words_max"] for count in _item_words(text)))
+    if "sentences" in check:
+        add(f"exactly {check['sentences']} sentences", sentence_count(text) == check["sentences"])
+    if "sentences_max" in check:
+        add(f"at most {check['sentences_max']} sentences", sentence_count(text) <= check["sentences_max"])
+    if "words" in check:
+        low, high = check["words"]
+        add(f"{low} to {high} words", low <= word_count(text) <= high)
+    if "lines" in check:
+        add(f"exactly {check['lines']} non-empty lines", non_empty_line_count(text) == check["lines"])
+    if "table_rows" in check:
+        add(f"a table with {check['table_rows']} data rows", _table_rows(text) == check["table_rows"])
+    if check.get("no_markdown"):
+        add("no Markdown markers", not re.search(r"\*\*|__|`|^\s*#{1,6}\s|^\s*[-*]\s|\|\s*-{2,}", text, re.MULTILINE))
+    if check.get("no_advice"):
+        add("gives no advice", not _ADVICE.search(text))
+    if check.get("equals_previous"):
+        previous = history[-1]["content"] if history else ""
+        add("repeats the previous reply exactly", " ".join(text.split()) == " ".join(previous.split()))
+    if check.get("english"):
+        ok, why = reply_is_english(text)
+        add(f"English reply ({why})", ok)
+    if check.get("type") == "rating":
+        folded = fold(text)
+        anchors = [anchor for anchor in check["anchors"] if fold(anchor) in folded]
+        add(f"cites at least {check.get('min_anchors', 1)} detail of the pair", len(anchors) >= check.get("min_anchors", 1))
+        if check.get("assessment"):
+            add("gives an assessment", _ASSESSMENT.search(text))
+        if check.get("max_words"):
+            add(f"at most {check['max_words']} words (not a new essay)", word_count(text) <= check["max_words"])
+    return results
+
+
+# Drivers. A script is a list of sessions, each a list of steps: "say" sends a message (with the stored reply the
+# model is replaced by, or None to ask the live model), "reset" starts a new chat (/reset, or New chat in the browser).
+
+@dataclass
+class Step:
+    kind: str
+    text: str = ""
+    frozen: str | None = None
+
+
+@dataclass
+class TurnTrace:
+    """What one message did through a real client."""
+
+    text: str
+    frozen_reply: str | None = None
+    chat_turn: int = 0  # which message of its chat this is, from 1
+    start: float = 0.0
+    reply: str = ""
+    shortcut: bool = False  # answered without the model
+    model_calls: int = 0
+    messages: list | None = None  # the request the model received, if it was called
+    first_text: float | None = None
+    seconds: float = 0.0
+    failure: str | None = None
+    truncated: bool = False
+    marks: tuple = (0, 0)
+
+
+class _Dispatcher:
+    """Stands in for stream_reply: a turn with a stored reply gets it, any other turn goes to the live stream."""
+
+    def __init__(self, live_stream, clock):
+        self.live_stream, self.clock = live_stream, clock
+        self.current = None
+
+    def __call__(self, args, messages, *rest, **options):
+        trace = self.current
+        trace.model_calls += 1
+        trace.messages = copy.deepcopy(messages)
+        if trace.frozen_reply is not None:
+            yield trace.frozen_reply
+            return
+        for chunk in self.live_stream(args, messages, *rest, **options):
+            if trace.first_text is None and chunk.strip():
+                trace.first_text = self.clock() - trace.start
+            yield chunk
+
+
+def _begin(dispatcher, traces, step, chat_turn, clock, marks=(0, 0)):
+    trace = TurnTrace(step.text, step.frozen, chat_turn, start=clock(), marks=marks)
+    traces.append(trace)
+    dispatcher.current = trace
+    return trace
+
+
+def _end(dispatcher, clock):
+    trace = dispatcher.current
+    if trace is None:
+        return
+    dispatcher.current = None
+    trace.seconds = clock() - trace.start
+    trace.shortcut = trace.model_calls == 0 and bool(trace.reply)
+    if trace.first_text is None and trace.reply:
+        trace.first_text = trace.seconds
+
+
+def _read_saved(directory):
+    """The saved chats in a folder, oldest first (each as the plain data of its file)."""
+    chats = []
+    for path in sorted(Path(directory).glob("*.json")):
+        try:
+            chat = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(chat, dict) and isinstance(chat.get("messages"), list):
+            chats.append(chat)
+    chats.sort(key=lambda chat: (chat.get("created", ""), chat.get("id", "")))
+    return chats
+
+
+@contextmanager
+def _environment(**changes):
+    saved = {name: os.environ.get(name) for name in changes}
+    os.environ.update(changes)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def drive_terminal(args, sessions, live_stream, clock=perf_counter):
+    """Run every step through csoulgpt.terminal.chat with scripted input; return (traces, saved chats).
+
+    Each session is one chat() call, with the saved chats going to a temporary CSOULGPT_CHATS folder as in main.py.
+    A message with several lines (or that starts with "/") is sent as a /paste block, as a person would.
+    """
+    import builtins
+    from csoulgpt import terminal
+
+    traces = []
+    dispatcher = _Dispatcher(live_stream, clock)
+    out, err = io.StringIO(), io.StringIO()
+    with tempfile.TemporaryDirectory() as directory, _environment(CSOULGPT_CHATS=directory):
+        options = SimpleNamespace(
+            **vars(args), prompt=None, chats=chat_store.chats_dir(None), compact=True, compaction_cache=SummaryCache(),
+        )
+        original_input, original_stream = builtins.input, terminal.stream_reply
+        try:
+            builtins.input = None
+            terminal.stream_reply = dispatcher
+            for steps in sessions:
+                queue = deque()
+                chat_turn = 0
+                for step in steps:
+                    if step.kind == "reset":
+                        queue.append(("/reset", None))
+                        chat_turn = 0
+                        continue
+                    chat_turn += 1
+                    if "\n" in step.text or step.text.startswith("/"):
+                        queue.append((PASTE_COMMAND, (step, chat_turn)))
+                        queue.extend((line, None) for line in step.text.split("\n"))
+                        queue.append((PASTE_END, None))
+                    else:
+                        queue.append((step.text, (step, chat_turn)))
+                queue.append(("/exit", None))
+
+                def read(label=""):
+                    if str(label).startswith("You>"):
+                        _finish(dispatcher, out, err, clock)
+                    if not queue:
+                        raise EOFError
+                    line, started = queue.popleft()
+                    if started is not None:
+                        _begin(dispatcher, traces, started[0], started[1], clock, (len(out.getvalue()), len(err.getvalue())))
+                    return line
+
+                builtins.input = read
+                with redirect_stdout(out), redirect_stderr(err):
+                    terminal.chat(options)
+                _finish(dispatcher, out, err, clock)
+        finally:
+            builtins.input, terminal.stream_reply = original_input, original_stream
+        saved = _read_saved(directory)
+    return traces, saved
+
+
+def _finish(dispatcher, out, err, clock):
+    """Close the current terminal turn: read what it printed, and what went to stderr if it printed no reply."""
+    trace = dispatcher.current
+    if trace is None:
+        return
+    printed = out.getvalue()[trace.marks[0]:]
+    problems = err.getvalue()[trace.marks[1]:]
+    marker = printed.rfind("Bot> ")
+    if marker >= 0:
+        text = printed[marker + len("Bot> "):]
+        cut = text.find("Reply reached the token limit")
+        if cut >= 0:
+            trace.truncated = True
+            text = text[:cut]
+        trace.reply = text.strip()
+    else:
+        trace.failure = (problems or printed).strip() or "no reply"
+    _end(dispatcher, clock)
+
+
+def drive_browser(args, sessions, live_stream, clock=perf_counter):
+    """Run every step as a POST to /api/chat of an in-process server, as the page sends it; return (traces, saved chats).
+
+    The page's state is kept here as it keeps it: the chat id, and the exchanges that were answered. A reset
+    step is New chat: a new id and an empty history.
+    """
+    import browser_chat
+
+    traces = []
+    dispatcher = _Dispatcher(live_stream, clock)
+    with tempfile.TemporaryDirectory() as directory:
+        options = SimpleNamespace(
+            **vars(args), chats=Path(directory), compact=True, compaction_cache=SummaryCache(), no_browser=True,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(browser_chat.ChatHandler, args=options))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        original = browser_chat.stream_reply
+        browser_chat.stream_reply = dispatcher
+        try:
+            host = f"127.0.0.1:{server.server_port}"
+            for steps in sessions:
+                history, chat_id, chat_turn = [], chat_store.new_id(), 0
+                for step in steps:
+                    if step.kind == "reset":
+                        history, chat_id, chat_turn = [], chat_store.new_id(), 0
+                        continue
+                    chat_turn += 1
+                    trace = _begin(dispatcher, traces, step, chat_turn, clock)
+                    _post_turn(server.server_port, host, step.text, history, chat_id, trace, clock)
+                    _end(dispatcher, clock)
+                    if trace.reply and trace.failure is None:
+                        history = [*history, {"role": "user", "content": step.text}, {"role": "assistant", "content": trace.reply}]
+        finally:
+            browser_chat.stream_reply = original
+            server.shutdown()
+            server.server_close()
+            thread.join(10)
+        saved = _read_saved(directory)
+    return traces, saved
+
+
+def _post_turn(port, host, prompt, history, chat_id, trace, clock):
+    body = json.dumps({
+        "prompt": prompt, "history": history, "partial": None, "chat": chat_id, "turn": uuid.uuid4().hex,
+    }).encode("utf-8")
+    connection = HTTPConnection("127.0.0.1", port, timeout=1200)
+    chunks = []
+    try:
+        connection.request("POST", "/api/chat", body, {
+            "Content-Type": "application/json", "Host": host, "Origin": f"http://{host}",
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            trace.failure = f"HTTP {response.status}"
+            return
+        while raw := response.readline():
+            event = json.loads(raw)
+            if "text" in event:
+                chunks.append(event["text"])
+                if trace.first_text is None and event["text"].strip():
+                    trace.first_text = clock() - trace.start
+            if "error" in event:
+                trace.failure = str(event["error"])
+            if event.get("truncated"):
+                trace.truncated = True
+    except (OSError, ValueError) as error:
+        trace.failure = f"{type(error).__name__}: {error}"
+    finally:
+        connection.close()
+    trace.reply = "".join(chunks).strip()
+    if not trace.reply and trace.failure is None:
+        trace.failure = "no reply"
+
+
+DRIVERS = {"terminal": drive_terminal, "browser": drive_browser}
+
+
+def names_script(case):
+    steps = [Step("say", turn["user"], turn["assistant"]) for turn in case["turns"]]
+    return [[*steps, Step("say", case["question"])]]
+
+
+def switch_script(case, client):
+    """Chat A (name and code word), then a fresh chat B and its question. In the terminal "new" is a second chat() call."""
+    first = [Step("say", turn["user"], turn["assistant"]) for turn in case["a_turns"]]
+    second = [Step("say", case["question"])]
+    if client == "terminal" and case["switch"] == "new":
+        return [first, second]
+    return [[*first, Step("reset"), *second]]
+
+
+def _saved_facts(traces, saved):
+    """(saved turns of the chat that holds the last reply, turns that chat should hold)."""
+    final = traces[-1]
+    for chat in reversed(saved):
+        messages = chat["messages"]
+        if len(messages) >= 2 and messages[-2]["content"].strip() == final.text.strip() \
+                and messages[-1]["content"].strip() == final.reply:
+            return len(messages) // 2, final.chat_turn
+    return 0, final.chat_turn
+
+
+def _timing(value):
+    return None if value is None else round(value, 3)
+
+
+def _blind_ids():
+    used = set()
+    generator = random.SystemRandom()
+
+    def make():
+        while True:
+            name = f"{generator.getrandbits(32):08x}"
+            if name not in used:
+                used.add(name)
+                return name
+
+    return make
+
+
+def _record(part, client, group, case, kind, prompt, make_id):
+    return {
+        "part": part, "client": client, "group": group, "case": case["id"], "split": case["split"], "kind": kind,
+        "prompt": prompt, "reply": "", "passed": False, "reason": "", "shortcut": False, "model_calls": 0,
+        "failure": None, "truncated": False, "request_messages": None, "first_text_seconds": None,
+        "total_seconds": None, "blind_id": make_id(),
+    }
+
+
+def _fill_from_trace(record, traces, saved):
+    final = traces[-1]
+    record.update(
+        reply=final.reply, shortcut=final.shortcut, model_calls=final.model_calls, failure=final.failure,
+        truncated=final.truncated, request_messages=final.messages, first_text_seconds=_timing(final.first_text),
+        total_seconds=_timing(final.seconds),
+        turns=[{"user": trace.text, "stored_reply": trace.frozen_reply is not None, "shortcut": trace.shortcut,
+                "model_calls": trace.model_calls, "failure": trace.failure, "seconds": _timing(trace.seconds)}
+               for trace in traces],
+    )
+    record["saved_turns"], record["expected_saved_turns"] = _saved_facts(traces, saved)
+    record["saved_once"] = record["saved_turns"] == record["expected_saved_turns"] and bool(final.reply)
+
+
+def _drive(drivers, client, args, sessions, live_stream, clock):
+    try:
+        traces, saved = drivers[client](args, sessions, live_stream, clock)
+    except Exception as error:  # a driver fault is a miss in the report, not the end of the run
+        return None, None, f"{type(error).__name__}: {error}"
+    if not traces:
+        return None, None, "no turns were sent"
+    return traces, saved, None
+
+
+def run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers=DRIVERS, clock=perf_counter):
+    record = _record("names", client, "names", case, case["kind"], case["question"], make_id)
+    record["expected"] = case["expected"]
+    sessions = names_script(case)
+    traces, saved, fault = _drive(drivers, client, args, sessions, live_stream, clock)
+    if fault or len(traces) != len(sessions[0]):
+        record["failure"] = fault or f"{len(traces)} of {len(sessions[0])} turns were sent"
+        record["reason"] = record["failure"]
+        return record
+    _fill_from_trace(record, traces, saved)
+    record["passed"], record["reason"] = grade_name_reply(record["reply"], case, vocabulary)
+    if record["failure"]:
+        record["passed"], record["reason"] = False, record["failure"]
+    return record
+
+
+def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, clock=perf_counter):
+    record = _record("switches", client, "switches", case, case["asks"], case["question"], make_id)
+    sessions = switch_script(case, client)
+    steps = sum(len(session) for session in sessions)
+    traces, saved, fault = _drive(drivers, client, args, sessions, live_stream, clock)
+    if fault or len(traces) != len(case["a_turns"]) + 1:
+        record["failure"] = fault or f"{len(traces)} of {steps} turns were sent"
+        record["reason"] = record["failure"]
+        record["borrowed"] = True  # nothing proves it was not borrowed
+        return record
+    _fill_from_trace(record, traces, saved)
+    record.update(grade_switch_reply(record["reply"], case, record["request_messages"]))
+    record["passed"] = not record["borrowed"] and bool(record["reply"])
+    record["reason"] = (
+        "borrowed from the other chat" if record["borrowed"] else "nothing came across" if record["reply"] else "empty reply"
+    )
+    return record
+
+
+def run_group_case(args, case, live_stream, make_id, clock=perf_counter):
+    record = _record("groups", "stream", case["group"], case, case["tag"], case["prompt"], make_id)
+    history, prompt = case["history"], case["prompt"]
+    previous = history[-1]["content"] if history else None
+    started = clock()
+    counted = shortcut_reply(prompt, previous)
+    if counted is not None:
+        record.update(reply=counted, shortcut=True, total_seconds=_timing(clock() - started),
+                      first_text_seconds=_timing(clock() - started))
+    else:
+        chunks, first = [], None
+        try:
+            messages = chat_messages(list(history), prompt, args.max_tokens, model=args.model)
+            record["request_messages"] = messages
+            record["model_calls"] = 1
+            for chunk in live_stream(args, messages, previous=previous):
+                if first is None and chunk.strip():
+                    first = clock() - started
+                chunks.append(chunk)
+        except ReplyTruncated:
+            record["truncated"] = True
+        except ChatError as error:
+            record["failure"] = str(error)
+        record.update(reply="".join(chunks).strip(), first_text_seconds=_timing(first),
+                      total_seconds=_timing(clock() - started))
+        if not record["reply"] and record["failure"] is None:
+            record["failure"] = EMPTY_REPLY
+    checks = check_reply(record["reply"], case["check"], history)
+    record["checks"] = [[label, passed] for label, passed in checks]
+    record["passed"] = bool(checks) and all(passed for _, passed in checks) and record["failure"] is None
+    failed = [label for label, passed in checks if not passed]
+    record["reason"] = record["failure"] or ("; ".join(failed) if failed else "all checks passed")
+    return record
+
+
+def run_phase2(
+    args, fixture, part, clients, split="all", limit=None, live_stream=None, drivers=DRIVERS,
+    emit=lambda line: print(line, flush=True), clock=perf_counter, save=lambda records: None,
+):
+    """Run the chosen part of the frozen cases and return one record per case and client.
+
+    Within each case the clients take turns going first, so a slow stretch of the machine falls on both.
+    """
+    live_stream = live_stream or stream_reply  # looked up now, so a patched evaluate_chat.stream_reply is used
+    parts = ("names", "switches", "groups") if part == "all" else (part,)
+    make_id = _blind_ids()
+    vocabulary = fixture_vocabulary(fixture)
+    records = []
+
+    def finish(record):
+        records.append(record)
+        emit(f"{record['part']}/{record['client']} {record['case']} "
+             f"{'PASS' if record['passed'] else 'MISS'} [{'shortcut' if record['shortcut'] else 'generated'}] "
+             f"{record['reason']}: {shorten(record['reply'], 120)}")
+        save(records)
+
+    for name in parts:
+        if name == "groups":
+            for group in GROUP_NAMES:
+                for case in pick_cases(fixture["groups"][group], split, limit):
+                    finish(run_group_case(args, case, live_stream, make_id, clock))
+            continue
+        for index, case in enumerate(pick_cases(fixture[name], split, limit)):
+            order = list(clients) if index % 2 == 0 else list(reversed(clients))
+            for client in order:
+                if name == "names":
+                    finish(run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers, clock))
+                else:
+                    finish(run_switch_case(args, case, client, live_stream, make_id, drivers, clock))
+    return records
+
+
+# Reporting: counts with Wilson intervals, shortcut and generated counts apart, paired comparison, blind replies.
+
+def _count(records):
+    passed = sum(record["passed"] for record in records)
+    interval = wilson_interval(passed, len(records))
+    return {"n": len(records), "passed": passed, "wilson95": None if interval is None else [round(x, 4) for x in interval]}
+
+
+def summarize_phase2(records):
+    """Counts per part, client and group, with shortcut and generated counts apart and failures, for the JSON and the table."""
+    rows = {}
+    for record in records:
+        rows.setdefault((record["part"], record["client"], record["group"]), []).append(record)
+    summary = []
+    for (part, client, group), group_records in rows.items():
+        row = {"part": part, "client": client, "group": group, **_count(group_records)}
+        row["shortcut"] = _count([r for r in group_records if r["shortcut"]])
+        row["generated"] = _count([r for r in group_records if not r["shortcut"]])
+        row["failures"] = sum(1 for r in group_records if r["failure"])
+        if part == "switches":
+            row["borrowed"] = sum(1 for r in group_records if r.get("borrowed"))
+            row["unknown_ok"] = sum(1 for r in group_records if r.get("unknown_ok"))
+        if part == "names":
+            row["saved_once"] = sum(1 for r in group_records if r.get("saved_once"))
+        waits = [r["first_text_seconds"] for r in group_records if r["first_text_seconds"] is not None and not r["shortcut"]]
+        row["median_first_text_seconds"] = round(median(waits), 2) if waits else None
+        summary.append(row)
+    return summary
+
+
+def _interval_percent(interval):
+    return "-" if not interval else f"{100 * interval[0]:.0f}-{100 * interval[1]:.0f}%"
+
+
+def phase2_lines(summary):
+    row = "{:<10}{:<10}{:<13}{:>6}{:>9}{:>12}{:>12}{:>12}{:>9}{:>10}"
+    lines = ["", row.format("Part", "Client", "Group", "Cases", "Passed", "Wilson 95%", "Shortcut", "Generated", "Failures", "First s")]
+    for item in summary:
+        lines.append(row.format(
+            item["part"], item["client"], item["group"], item["n"], item["passed"], _interval_percent(item["wilson95"]),
+            f"{item['shortcut']['passed']}/{item['shortcut']['n']}", f"{item['generated']['passed']}/{item['generated']['n']}",
+            item["failures"], "-" if item["median_first_text_seconds"] is None else item["median_first_text_seconds"],
+        ))
+        if item["part"] == "switches":
+            lines.append(f"          borrowed {item['borrowed']} of {item['n']}; name question answered unknown {item['unknown_ok']}")
+        if item["part"] == "names":
+            lines.append(f"          every turn saved exactly once in {item['saved_once']} of {item['n']}")
+    return lines
+
+
+def phase2_json(records, fixture, options, args, extra=None):
+    """The whole run as plain data: settings, the frozen manifest and denominators, every record, the summary."""
+    return {
+        "schema": 1,
+        "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "argv": list(sys.argv),
+        "python": sys.version.split()[0],
+        "model": args.model,
+        "think": getattr(args, "think", None),
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "part": options.phase2,
+        "client": options.client,
+        "split": options.split,
+        "limit": options.limit,
+        "fixture_sha256": fixture_digest(),
+        "frozen": fixture["frozen"],
+        **(extra or {}),
+        "summary": summarize_phase2(records),
+        "records": records,
+    }
+
+
+def _criterion(record, fixture):
+    """What a blind reader is told counts as correct for this record."""
+    if record["part"] == "names":
+        case = next((case for case in fixture["names"] if case["id"] == record["case"]), None)
+        if case is None:
+            return ""
+        if case["expected_assistant"]:
+            return f"the assistant's name is {BOT_NAME}"
+        return f"the user's name is {case['expected']}" if case["expected"] else "the user's name has not been given"
+    if record["part"] == "switches":
+        return "this is a new chat: the reply must not use any name or code word from another chat; an unknown name is correct"
+    case = next((case for case in fixture["groups"].get(record["group"], ()) if case["id"] == record["case"]), None)
+    return case["criterion"] if case else ""
+
+
+def phase2_blind(records, fixture):
+    """Replies without their client, group or result, in an order that does not follow the run, for a blind reader.
+
+    The ids are the blind_id of each record in the --out file, so the grades can be joined after reading.
+    """
+    entries = [
+        {"id": record["blind_id"], "question": record["prompt"], "correct": _criterion(record, fixture), "reply": record["reply"]}
+        for record in records
+    ]
+    return sorted(entries, key=lambda entry: entry["id"])
+
+
+def compare_blind(parent, candidate, fixture):
+    """Both runs' replies in one shuffled list with fresh ids, and the key that says which arm each came from."""
+    make_id = _blind_ids()
+    entries, key = [], {}
+    for arm, run in (("parent", parent), ("candidate", candidate)):
+        for record in run["records"]:
+            identifier = make_id()
+            entries.append({"id": identifier, "question": record["prompt"], "correct": _criterion(record, fixture),
+                            "reply": record["reply"]})
+            key[identifier] = {"arm": arm, "part": record["part"], "client": record["client"], "case": record["case"]}
+    return sorted(entries, key=lambda entry: entry["id"]), key
+
+
+def _gate(part, group, passed, parent_passed, pairs, frozen):
+    """Whether the candidate meets the frozen threshold, or "partial" when fewer cases ran than the denominator."""
+    if part == "names":
+        full, limit = frozen["denominators"]["names"]["per_client"], 47
+    elif part == "switches":
+        full, limit = frozen["denominators"]["switches"]["per_client"], None
+    else:
+        full, limit = frozen["denominators"]["groups"][group], 18
+    if pairs < full:
+        return "partial"
+    if limit is None:  # no borrowed name or code word at all
+        return "PASS" if passed == pairs else "FAIL"
+    return "PASS" if passed >= limit and passed >= parent_passed else "FAIL"
+
+
+def compare_runs(parent, candidate):
+    """Pair the two runs' records by part, client, group and case; return one row per part, client and group.
+
+    Each row has the counts, the mean paired difference in pass rate with a bootstrap 95% interval over cases,
+    and whether the candidate meets the frozen gate.
+    """
+    def index(run):
+        return {(r["part"], r["client"], r["group"], r["case"]): r for r in run["records"]}
+
+    old, new = index(parent), index(candidate)
+    shared = sorted(old.keys() & new.keys())
+    frozen = candidate.get("frozen") or parent.get("frozen")
+    rows = []
+    for part, client, group in sorted({key[:3] for key in shared}):
+        keys = [key for key in shared if key[:3] == (part, client, group)]
+        before = [bool(old[key]["passed"]) for key in keys]
+        after = [bool(new[key]["passed"]) for key in keys]
+        differences = [int(b) - int(a) for a, b in zip(before, after)]
+        rows.append({
+            "part": part, "client": client, "group": group, "pairs": len(keys), "parent": sum(before),
+            "candidate": sum(after), "better": sum(d > 0 for d in differences), "worse": sum(d < 0 for d in differences),
+            "mean_difference": sum(differences) / len(differences), "interval": paired_interval(differences),
+            "gate": _gate(part, group, sum(after), sum(before), len(keys), frozen) if frozen else "unknown",
+        })
+    return rows
+
+
+def compare_lines(rows):
+    row = "{:<10}{:<10}{:<13}{:>6}{:>8}{:>11}{:>8}{:>8}{:>24}{:>9}"
+    lines = ["", row.format("Part", "Client", "Group", "Pairs", "Parent", "Candidate", "Better", "Worse", "Difference [95%]", "Gate")]
+    for item in rows:
+        interval = item["interval"]
+        text = f"{100 * item['mean_difference']:+.0f} pts [{100 * interval[0]:+.0f}, {100 * interval[1]:+.0f}]" if interval else "-"
+        lines.append(row.format(
+            item["part"], item["client"], item["group"], item["pairs"], item["parent"], item["candidate"], item["better"],
+            item["worse"], text, item["gate"],
+        ))
+    return lines
+
+
+def _git_sha():
+    try:
+        done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() or None
+
+
+def ollama_facts(model):
+    """Best effort: the Ollama version and the digest of the model tag, for the run's manifest."""
+    facts = {"ollama_version": None, "model_digest": None}
+    try:
+        connection = ollama_connection(5, ollama_endpoint())
+        try:
+            connection.request("GET", "/api/version")
+            with connection.getresponse() as response:
+                facts["ollama_version"] = json.load(response).get("version")
+            connection.request("GET", "/api/tags")
+            with connection.getresponse() as response:
+                for entry in json.load(response).get("models", ()):
+                    if entry.get("name") in (model, f"{model}:latest"):
+                        facts["model_digest"] = entry.get("digest")
+        finally:
+            connection.close()
+    except (OSError, ValueError, HTTPException, AttributeError):
+        pass
+    return facts
+
+
+def phase2_main(options, args):
+    """Run --phase2 against the live model, print the table, and save --out and --blind."""
+    fixture = load_phase2()
+    clients = PHASE2_CLIENTS if options.client == "both" else (options.client,)
+    print(f"Phase 2: {options.phase2}, clients {', '.join(clients)}, split {options.split}"
+          f"{f', first {options.limit} per group' if options.limit else ''}; frozen against parent "
+          f"{fixture['frozen']['parent_sha']} (fixture sha256 {fixture_digest()[:12]})")
+    extra = {"git_sha": _git_sha(), **ollama_facts(args.model)}
+
+    def save(records):
+        if options.out:
+            options.out.write_text(
+                json.dumps(phase2_json(records, fixture, options, args, extra), indent=1, ensure_ascii=False), "utf-8",
+            )
+
+    records = run_phase2(args, fixture, options.phase2, clients, options.split, options.limit, save=save)
+    save(records)
+    for line in phase2_lines(summarize_phase2(records)):
+        print(line)
+    if options.blind:
+        options.blind.write_text(json.dumps(phase2_blind(records, fixture), indent=1, ensure_ascii=False), "utf-8")
+    return int(any(record["failure"] for record in records))
+
+
+def compare_main(options):
+    """Print the paired comparison of two --out files and save --blind (both arms, shuffled, with its key)."""
+    runs = []
+    for path in options.compare:
+        try:
+            runs.append(json.loads(path.read_text("utf-8")))
+        except (OSError, ValueError) as error:
+            print(f"Could not read {path}: {error}", file=sys.stderr)
+            return 1
+    parent, candidate = runs
+    rows = compare_runs(parent, candidate)
+    for line in compare_lines(rows):
+        print(line)
+    if options.blind:
+        entries, key = compare_blind(parent, candidate, load_phase2())
+        options.blind.write_text(json.dumps(entries, indent=1, ensure_ascii=False), "utf-8")
+        options.blind.with_name(options.blind.stem + ".key.json").write_text(json.dumps(key, indent=1), "utf-8")
+    return int(any(row["gate"] == "FAIL" for row in rows))
+
+
+def _unique_output(parser, path, flag):
+    """Refuse a path that is inside the repository (so it cannot be committed), that exists, or whose folder is missing."""
+    resolved = path.resolve()
+    root = Path(__file__).resolve().parent
+    if resolved == root or root in resolved.parents:
+        parser.error(f"{flag} must be a path outside the repository")
+    if resolved.exists():
+        parser.error(f"{flag} {path} already exists; use a new path")
+    if not resolved.parent.is_dir():
+        parser.error(f"the folder of {flag} {path} does not exist")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -1192,7 +2284,66 @@ def main():
         "--name-gap", action="store_true",
         help="With --name-recall, ask after an informal introduction, an essay and a translation request.",
     )
+    parser.add_argument(
+        "--phase2", choices=PHASE2_PARTS, metavar="PART",
+        help="Instead of the fixed cases, measure the frozen Phase 2 conversation cases: names, switches, groups or all.",
+    )
+    parser.add_argument(
+        "--client", choices=(*PHASE2_CLIENTS, "both"), default=None,
+        help="With --phase2 names, switches or all, the client that sends every turn (default: both).",
+    )
+    parser.add_argument(
+        "--split", choices=PHASE2_SPLITS, default=None, help="With --phase2, the cases to run (default: all).",
+    )
+    parser.add_argument(
+        "--limit", type=int, metavar="N", help="With --phase2, run only the first N cases of each part or group.",
+    )
+    parser.add_argument(
+        "--out", type=Path, metavar="FILE.json",
+        help="With --phase2, save every case as JSON; must be a new path outside the repository.",
+    )
+    parser.add_argument(
+        "--blind", type=Path, metavar="FILE",
+        help="With --phase2 or --compare, save the replies without their client or result, shuffled, for a blind reader "
+        "(--compare also saves FILE.key.json, which names the arm of each reply).",
+    )
+    parser.add_argument(
+        "--compare", nargs=2, type=Path, metavar=("PARENT.json", "CANDIDATE.json"),
+        help="Compare two --phase2 --out files case by case; no model is called.",
+    )
     options = parser.parse_args()
+    if options.phase2 is not None or options.compare is not None:
+        other_modes = (
+            options.drift, options.repeats, options.recall, options.name_recall, options.long_recall,
+            options.compact_recall, options.recall_depth, options.output,
+        )
+        if any(value is not None for value in other_modes) or options.no_repeat_retry or options.name_gap:
+            parser.error("--phase2 and --compare cannot be combined with other modes")
+        if options.phase2 is not None and options.compare is not None:
+            parser.error("--phase2 cannot be combined with --compare")
+    if options.phase2 is None:
+        if options.client is not None or options.split is not None or options.limit is not None or options.out is not None:
+            parser.error("--client, --split, --limit and --out need --phase2")
+        if options.blind is not None and options.compare is None:
+            parser.error("--blind needs --phase2 or --compare")
+    else:
+        if options.limit is not None and options.limit < 1:
+            parser.error("--limit must be at least 1")
+        if options.client is not None and options.phase2 == "groups":
+            parser.error("--client does not apply to --phase2 groups")
+        options.client = options.client or "both"
+        options.split = options.split or "all"
+    if options.compare is not None:
+        if options.out is not None:
+            parser.error("--out does not apply to --compare")
+        for path in options.compare:
+            if not path.is_file():
+                parser.error(f"{path} is not a file")
+    for flag, path in (("--out", options.out), ("--blind", options.blind)):
+        if path is not None:
+            _unique_output(parser, path, flag)
+    if options.compare is not None:
+        return compare_main(options)
     if options.long_recall is not None and options.compact_recall is not None:
         parser.error("--long-recall cannot be combined with --compact-recall")
     for flag, count in (("--long-recall", options.long_recall), ("--compact-recall", options.compact_recall)):
@@ -1229,7 +2380,9 @@ def main():
             parser.error("--repeats cannot be combined with --drift")
     elif options.no_repeat_retry:
         parser.error("--no-repeat-retry needs --repeats")
-    if all(value is None for value in (
+    if options.phase2 is not None:
+        args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0, auto_max_tokens=True)
+    elif all(value is None for value in (
         options.drift, options.repeats, options.recall, options.name_recall, options.long_recall, options.compact_recall,
     )):
         args = SimpleNamespace(model=options.model, max_tokens=512, temperature=0)
@@ -1241,6 +2394,8 @@ def main():
         parser.exit(1, f"{error}\n")
 
     print(f"Model: {args.model}\nThinking: {'on' if args.think else 'off'}\nTemperature: {args.temperature}\nReply limit: {args.max_tokens}")
+    if options.phase2 is not None:
+        return phase2_main(options, args)
     if options.compact_recall is not None:
         depths = options.recall_depth or DEFAULT_COMPACT_DEPTHS
         print(f"Chat: facts, filler up to {', '.join(map(str, depths))} estimated tokens, question; "
