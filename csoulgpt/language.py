@@ -277,6 +277,140 @@ def language_request(text):
     return (direct or found)[-1] if found else None
 
 
+# Requests to translate, and to rate a translation or a short text. The app replies in English, so a translation
+# request is answered with a short English note instead; a rating request is told to cite details. Both look at
+# the user's own words only: role-labelled lines, code fences, quotations, other people's actions, negations
+# ("don't translate") and critiques ("rate my Spanish translation") are not requests to translate.
+_FOREIGN_LATIN = "|".join(
+    sorted((name for code, names in _LATIN_NAMES.items() if code != "en" for name in names.split()), key=len, reverse=True)
+)
+_FOREIGN_CHINESE = "|".join(
+    sorted((name for code, names in _CHINESE_NAMES.items() if code != "en" for name in names.split()), key=len, reverse=True)
+)
+# "Spanish class" and "Spanish-speaking" name a language but do not ask for text in it.
+_NOT_TARGET = (
+    r"(?!\s+(?:speaking|speakers?|class(?:es)?|lessons?|courses?|books?|textbooks?|teachers?|tutors?|dictionar\w+"
+    r"|songs?|movies?|films?|shows?|culture|food|names?|people|countries|country|literature|poems?|novels?|history))"
+)
+_TARGET = rf"(?:(?:simplified|traditional|standard|mainland)[ \t]+)?\b(?P<target>{_FOREIGN_LATIN})(?![\w-]){_NOT_TARGET}"
+_TRANSLATE_LEAD = r"(?:^|[.!?;:\n][ \t]*|\b(?:please|pls|kindly|can you|could you|would you|will you|now|then|also|and|just|go ahead and|try to)[ \t]+)"
+_SAY_VERBS = r"(?:say|write|put|type|spell|express)"
+_MAKE_VERBS = r"(?:give|get|send|show|write|make|create|produce|provide|draft|prepare|need|want|generate|do)"
+_TRANSLATION_PATTERNS = (
+    re.compile(rf"\btranslat(?:e|ing)\b[^.!?\n]{{0,150}}?\b(?:to|into|in|for)[ \t]+(?:the[ \t]+)?{_TARGET}", re.IGNORECASE),
+    re.compile(rf"{_TRANSLATE_LEAD}(?:{_SAY_VERBS}|tell me)\b[^.!?\n]{{0,80}}?\b(?:in|into)[ \t]+{_TARGET}", re.IGNORECASE),
+    re.compile(
+        rf"\bhow[ \t]+(?:(?:do|would|can|could|should|might)[ \t]+(?:you|i|we|one)|to)[ \t]+{_SAY_VERBS}\b[^.!?\n]{{0,80}}?"
+        rf"\b(?:in|into)[ \t]+{_TARGET}",
+        re.IGNORECASE,
+    ),
+    # "what is 'good luck' in Portuguese?", "what's the word for cat in French?": a short phrase, not "what is the best way to ...".
+    re.compile(
+        r"\bwhat(?:['’]?s| is| would be)[ \t]+(?:the[ \t]+(?:word|phrase|term|name)[ \t]+for[ \t]+)?"
+        rf"(?:\"[^\"\n]{{1,60}}\"|'[^'\n]{{1,60}}'|[\w'’-]+(?:[ \t]+[\w'’-]+){{0,2}})[ \t]+in[ \t]+{_TARGET}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b{_MAKE_VERBS}\b[^.!?\n]{{0,40}}?\b(?:the|a|an|my|your|this|that)?[ \t]*{_TARGET}[ \t]+"
+        r"(?:version|translation|rendering|rendition|equivalent)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(rf"\b(?:version|translation|rendering)\b[^.!?\n]{{0,60}}?\b(?:in|into)[ \t]+{_TARGET}", re.IGNORECASE),
+    re.compile(rf"\btraduc\w*\b[^.!?\n]{{0,80}}?\b(?:al|a|en)[ \t]+{_TARGET}", re.IGNORECASE),
+    re.compile(rf"[翻譯译][^。！？\n]{{0,30}}?(?:成|为|為|到)[ \t]*(?P<target>{_FOREIGN_CHINESE})"),
+)
+# A sentence that judges a text instead of asking for one: "check my Spanish translation".
+_CRITIQUE = re.compile(
+    r"\b(?:rate|rating|rated|grade|graded|score|check|review|assess|evaluate|critique|proofread|feedback|opinion|thoughts"
+    r"|mistakes?|errors?|correctness|accuracy|accurate|wrong|natural|fluent|idiomatic)\b",
+    re.IGNORECASE,
+)
+# Words just before a request that make it not one: a negation, or someone else doing it.
+_ACTION_REFUSED = re.compile(
+    r"(?:n['’]t|\b(?:not|never|stop|without|avoid|cannot|dont|cant|wont|no need to))(?:[ \t]+(?!please\b)[\w'’-]+){0,3}[ \t]+$",
+    re.IGNORECASE,
+)
+_SOMEONE_ELSE = re.compile(
+    r"\b(?:he|she|they|someone|everyone|nobody|his|her|their|asked|told|said|says|wrote)(?:[ \t]+(?!you\b)[\w'’-]+){0,3}[ \t]+$",
+    re.IGNORECASE,
+)
+_REVIEW_WORK = (
+    r"(?:translation|translated|headline|title|sentence|paragraph|essay|summary|rewrite|wording|slogan|tagline"
+    r"|simplification|caption|rendering)"
+)
+_REVIEW_PATTERNS = (
+    re.compile(
+        rf"\b(?:rate|grade|score|assess|evaluate|critique|review|judge)\b[^.!?\n]{{0,50}}?\b{_REVIEW_WORK}\b", re.IGNORECASE
+    ),
+    re.compile(r"\bcheck\b[^.!?\n]{0,40}?\btranslat\w+", re.IGNORECASE),
+    re.compile(
+        rf"\bhow[ \t]+(?:good|accurate|natural|fluent|correct|faithful|idiomatic|well)\b[^.!?\n]{{0,50}}?\b{_REVIEW_WORK}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:any|are there(?: any)?|spot any|find any)[ \t]+(?:[\w'’-]+[ \t]+){{0,2}}?(?:mistakes?|errors?|problems?|issues?|typos?)\b"
+        rf"[^.!?\n]{{0,40}}?\b{_REVIEW_WORK}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bhow[ \t]+(?:natural|fluent|idiomatic|accurate)\b[^.!?\n]{0,50}?\b(?:sound|read|look)s?\b", re.IGNORECASE),
+    re.compile(r"\bdid[ \t]+i[ \t]+(?:[\w'’-]+[ \t]+){1,4}?(?:well|right|correctly|properly|accurately)\b", re.IGNORECASE),
+    re.compile(
+        rf"\bis[ \t]+(?:my|this|that|the)[ \t]+(?:[\w'’-]+[ \t]+){{0,2}}?{_REVIEW_WORK}[ \t]+"
+        r"(?:good|correct|right|accurate|ok|okay|fine|natural|fluent)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _own_matches(text, patterns):
+    """Yield (line, match) for each match in the user's own words, which excludes pasted, quoted, negated and reported text."""
+    fenced = False
+    for line in text.splitlines():
+        fence = line.lstrip().startswith("```")
+        pasted = fenced or fence or _ROLE_LINE.match(line) is not None
+        if fence and line.count("```") % 2:
+            fenced = not fenced
+        if pasted:
+            continue
+        quoted = None
+        for pattern in patterns:
+            for match in pattern.finditer(line):
+                before = line[max(0, match.start() - _LOOK_BACK):match.start()]
+                if _ACTION_REFUSED.search(before) or _SOMEONE_ELSE.search(before):
+                    continue
+                if quoted is None:
+                    quoted = _quoted_mask(line)
+                if not quoted[match.start()]:
+                    yield line, match
+
+
+def _sentence_around(line, match):
+    start = max(line.rfind(mark, 0, match.start()) for mark in ".!?;") + 1
+    ends = [position for position in (line.find(mark, match.end()) for mark in ".!?;") if position >= 0]
+    return line[start:min(ends, default=len(line))]
+
+
+def translation_request(text):
+    """Report whether the text asks, in the user's own words, for something to be translated or written in another language.
+
+    "Translate this into Spanish", "say thanks in Japanese" and "give me the French version" are requests.
+    Translating into English, rating or checking a translation, a word's meaning, a request to reply in another
+    language (see language_request), negations ("don't translate"), someone else's request, pasted, quoted and
+    code text are not.
+    """
+    for line, match in _own_matches(text, _TRANSLATION_PATTERNS):
+        target = match["target"].lower()
+        if _LANGUAGE_CODES.get(target) in (None, "en") or _CRITIQUE.search(_sentence_around(line, match)):
+            continue
+        return True
+    return False
+
+
+def review_request(text):
+    """Report whether the text asks, in the user's own words, for a rating or check of a translation or a short text."""
+    return any(True for _ in _own_matches(text, _REVIEW_PATTERNS))
+
+
 # The user's name, found in their own introductions and restated on the system message.
 # On December 8, 2026, after "hi im kelvin", a long essay and one more exchange, "what is my
 # name?" got the name in 1 of 20 replies while it was still in the context; with the note
@@ -566,22 +700,43 @@ def _listed(names):
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def name_note(name, earlier=()):
+_INTRODUCTION = re.compile(r"\bintroduc\w*[ \t]+(?:me|us)\b", re.IGNORECASE)
+_ABOUT_NAME = re.compile(r"\bname\b", re.IGNORECASE)
+_MORE_THAN_ONE = re.compile(r"\b(?:and|also|then|plus)\b|[.!?][ \t]+\S", re.IGNORECASE)
+
+
+def _situation(prompt):
+    """Return ("introduce" | "compound" | None) for the latest message, when the name note has more to say about it."""
+    if not prompt:
+        return None
+    if _INTRODUCTION.search(prompt):
+        return "introduce"
+    if "?" in prompt and _ABOUT_NAME.search(prompt) and _MORE_THAN_ONE.search(prompt.strip()):
+        return "compound"
+    return None
+
+
+def name_note(name, earlier=(), prompt=None):
     """Return the system-prompt sentences that tell the model the user's name, or None when there is nothing to say.
 
     earlier are names the user gave before that they have since replaced or withdrawn. A record of older messages
-    may still hold them, so the note says they no longer count.
+    may still hold them, so the note says they no longer count. prompt is the latest message: for a request to be
+    introduced, or a question about the name with more to it, the note adds one sentence; otherwise it is unchanged.
     """
+    situation = _situation(prompt)
     if name is None:
         if not earlier:
             return None
         many = len(earlier) > 1
-        return (
+        note = (
             f"The user once gave the name{'s' if many else ''} {_listed(earlier)} but withdrew {'them' if many else 'it'}, "
             "so you don't know their name. "
             f"Ignore {'them' if many else 'it'} wherever {'they appear' if many else 'it appears'} in earlier messages or notes, "
             f"and do not use {'them' if many else 'it'} for the user."
         )
+        if situation == "compound":
+            note += " If asked about their name, say you don't know it, and still answer every part of the message."
+        return note
     note = (
         f"The user you are talking to is named {name}. If the user asks what their name is, "
         f"answer in the second person: \"Your name is {name}.\""
@@ -591,6 +746,14 @@ def name_note(name, earlier=()):
             f" Earlier in this chat they also gave {_listed(earlier)}; that is out of date. "
             f"Their name is {name}, whatever earlier messages or notes say."
         )
+    if situation == "introduce":
+        # On December 15, 2026, with a looser sentence, 1 of 4 live replies presented the user; with this one, 5 of 5.
+        note += (
+            f" The user asks you to introduce them, so present {name} to the other person in the third person "
+            f"(for example \"Meet {name}, who ...\"). {name} is the user and you are CsoulGPT, so never write as {name}."
+        )
+    elif situation == "compound":
+        note += " Answer every part of the message, including the question about their name."
     return note
 
 

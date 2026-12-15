@@ -22,8 +22,8 @@ from csoulgpt.compaction import (
 from csoulgpt.errors import ChatError, ReplyCancelled
 from csoulgpt.language import language_request, name_note, needs_reminder, user_name
 from csoulgpt.prompts import (
-    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, _build_messages,
-    lookup_messages, message_cost, system_prompt,
+    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, RATING_NOTE, TRANSLATION_NOTE,
+    _build_messages, lookup_messages, message_cost, system_prompt,
 )
 
 
@@ -160,7 +160,7 @@ class LegacyEquivalenceTests(unittest.TestCase):
                 history.append({"role": "assistant", "content": unit * (size // 15 + 1)})
             for prompt, partial, excerpts in (
                 ("What is my name?", None, ""), ("Keep going", "A cut-off reply", ""),
-                ("Translate this into Spanish: good morning", None, ""), ("Reply in Chinese please", None, ""),
+                ("Say good morning to me", None, ""), ("Reply in Chinese please", None, ""),
                 ("Who wrote it?", None, "[1] Title: some text"),
             ):
                 yield history, prompt, partial, excerpts
@@ -825,13 +825,25 @@ class MemoryMessageTests(unittest.TestCase):
         view = prepare(history, 0, args=arguments())
         for prompt, partial in (
             ("Keep going", "A cut-off reply"), ("Reply in Spanish please", None), ("Hola", None),
-            ("Translate this into Spanish: good morning", None),
+            ("Say good morning to me", None),
         ):
             with self.subTest(prompt=prompt):
                 with_memory = _build_messages(history, prompt, 2048, partial, model=MODEL, memory=view)
                 legacy = legacy_build_messages(history[-2:], prompt, 2048, partial, model=MODEL)
                 self.assertEqual(with_memory[0], legacy[0])
                 self.assertEqual(with_memory[-(len(legacy) - 1):], legacy[1:])
+
+    def test_a_translation_request_keeps_its_note_just_after_the_message(self):
+        history = conversation_of(30)
+        view = prepare(history, 0, args=arguments())
+        for prompt in ("Translate this into Spanish: good morning", "Rate my Spanish translation of that."):
+            with self.subTest(prompt=prompt):
+                note = TRANSLATION_NOTE if prompt.startswith("Translate") else RATING_NOTE
+                with_memory = _build_messages(history, prompt, 2048, None, model=MODEL, memory=view)
+                legacy = legacy_build_messages(history[-2:], prompt, 2048, None, model=MODEL)
+                self.assertEqual(with_memory[0], legacy[0])
+                self.assertEqual(with_memory[-2:], [legacy[-1], note])
+                self.assertEqual(with_memory.count(note), 1)
 
     def test_the_memory_only_takes_what_is_left(self):
         history = conversation_of(30)

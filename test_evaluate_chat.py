@@ -454,7 +454,8 @@ class DriftTests(unittest.TestCase):
 
     def test_a_translated_reply_is_listed_but_does_not_fail(self):
         def stream(args, messages, **_):
-            return [SPANISH if "Translate this" in messages[-1]["content"] else ENGLISH]
+            asked = [message["content"] for message in messages if message["role"] == "user"][-1]
+            return [SPANISH if "Translate this" in asked else ENGLISH]
 
         code, output = run_main(["--drift", "1"], stream)
         self.assertEqual(code, 0)

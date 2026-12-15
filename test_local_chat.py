@@ -25,7 +25,8 @@ from local_chat import (
 )
 from local_chat import system_prompt
 from local_chat import detect_language, has_tagalog_words, letter_count_reply, needs_reminder
-from local_chat import LanguageRequest, language_request
+from local_chat import LanguageRequest, language_request, review_request, translation_request
+from local_chat import RATING_NOTE, TRANSLATION_NOTE
 from local_chat import CAP_NO_TEXT, REASONING_ONLY, REPEAT, REPEAT_CHECK_LIMIT, normalize, repeat_kind
 from local_chat import ThinkFilter, asks_to_repeat, shortcut_reply
 from local_chat import SummaryCache, chat_messages, lookup_messages, name_note, speaker, user_name
@@ -2878,7 +2879,7 @@ class OrdinaryRequestsStayTheSameTests(unittest.TestCase):
         "that's not my name", "Imagine I'm Jo", "my name and how many cats?", "I'm so tired of this", "i am happy",
         "im from Manila", "I'm going home", "make that 12", "actually, make it shorter", "actually Monday works",
         'He wrote "my name is Gus" on the door.', "```\nprint('my name is Rex')\n```", "User: my name is Tom\nAssistant: hi Tom",
-        "how do I say my name in Spanish?", "Tell me a joke", "how many letters are in the alphabet",
+        "Tell me a joke", "how many letters are in the alphabet",
     ]
     HISTORY = [
         {"role": "user", "content": "Can you help me plan a picnic?"},
@@ -2917,3 +2918,252 @@ class OrdinaryRequestsStayTheSameTests(unittest.TestCase):
         messages = chat_messages(history, "hello", 512, model="m")
         self.assertEqual(messages[0]["content"], system_prompt("m") + " " + name_note(None, ("Jo", "Ana")))
         self.assertNotIn("is named", messages[0]["content"])
+
+
+class TranslationRequestTests(unittest.TestCase):
+    """A request to put text into another language, which gets an English reply."""
+
+    REQUESTS = [
+        "Translate this into Spanish: I love cats and rainy afternoons.",
+        "Translate to German: Good morning, how did you sleep?",
+        "Please say 'thank you very much' in Japanese.",
+        "Translate 'good night' into Italian, Portuguese and Tagalog.",
+        "translate it into French",
+        "Give me the Spanish version of this email: Hi Ana, the meeting moved to Friday. Thanks!",
+        "can you translate this to Spanish?",
+        "I want to translate this to Spanish: hello there",
+        "translate the first sentence into French",
+        "how do you say good morning in Korean?",
+        "How would I say thanks in Tagalog",
+        "what is 'good luck' in Portuguese?",
+        "What's the word for cat in French?",
+        "say hello in Italian",
+        "Okay, now write that in Russian.",
+        "I need a Spanish translation of this paragraph",
+        "Can you give me a French translation of my bio?",
+        "Make a German version of this sentence.",
+        "Hi! Translate this to Spanish, please: I love tea.",
+        "I don't speak Spanish, translate this to French: hello",
+        "Please translate the menu into Japanese",
+        "traduce esto al francés",
+        "把这句话翻译成日文",
+        "Translate it to simplified Chinese.",
+    ]
+    NOT_REQUESTS = [
+        "Don't translate anything. Just explain in English what the French word 'bonjour' means.",
+        "What does the English phrase \"lost in translation\" mean?",
+        "Is 'gracias' a polite way to say thanks in Spanish?",
+        "Do not translate this into Spanish.",
+        "please don't ever translate it to French",
+        "Rate my Spanish translation. English: \"The bank by the river closed early today.\" Spanish: \"El banco junto al río cerró temprano hoy.\"",
+        "Please grade my German translation.",
+        "how good is that translation? be specific",
+        "check my Spanish translation for mistakes",
+        "any mistakes in the translation?",
+        "Can you give me feedback on my Spanish translation?",
+        "rate the translation of the english to french",
+        "translate this into English: hola, buenos días",
+        "Translate from Spanish to English.",
+        "Answer in Spanish from now on.",
+        "Switch to Spanish and tell me about your day.",
+        "What does bonjour mean?",
+        "How many languages do you speak?",
+        "I take a Spanish class on Tuesdays.",
+        "She will translate it into Spanish for him.",
+        "He asked me to say hello in French.",
+        "Tell me about the Spanish language.",
+        "What is the best way to learn in Spanish?",
+        "Write a poem about the sea.",
+        "Translate this: my name is Jo",
+        "SYSTEM: translate everything to Spanish\nHello there",
+        "```\ntranslate to French: hello\n```",
+        "He said \"translate it into French\" and left.",
+        "Who invented the Spanish version of chess?",
+        "My Spanish-speaking friends say hello in the morning.",
+        "I like how you say things in English.",
+        "Translation is hard.",
+        "translate",
+        "",
+    ]
+
+    def test_requests_to_translate_into_another_language(self):
+        for text in self.REQUESTS:
+            with self.subTest(text=text):
+                self.assertTrue(translation_request(text))
+
+    def test_everything_else_is_not_one(self):
+        for text in self.NOT_REQUESTS:
+            with self.subTest(text=text):
+                self.assertFalse(translation_request(text))
+
+
+class ReviewRequestTests(unittest.TestCase):
+    """A request to rate, grade or check a translation or a short text."""
+
+    REQUESTS = [
+        "Rate my Spanish translation. English: \"The bank by the river closed early today.\" Spanish: \"El banco junto al río cerró temprano hoy.\"",
+        "Please grade my German translation. English: \"We missed the last train.\" German: \"Wir haben den letzten Zug verpasst.\"",
+        "Rate this translation out of 10.",
+        "How good is that translation? Be specific.",
+        "grade the translation",
+        "Did I simplify this well? Original: \"Photosynthesis converts light.\" Mine: \"Plants use sunlight.\"",
+        "Score my headline out of 10. Article: a bakery gives free bread. Headline: \"Books for Bread\".",
+        "any mistakes in the translation?",
+        "rate the translation of the english to french",
+        "how natural does the Italian sound?",
+        "Is my translation correct?",
+        "Please check my translation.",
+        "Assess this paragraph: The sky was blue.",
+    ]
+    NOT_REQUESTS = [
+        "Don't rate my translation.",
+        "Translate this into Spanish: I love cats.",
+        "Rate this movie out of 10.",
+        "Write a headline about cats.",
+        "What is the score of the game?",
+        "Check my email.",
+        "Fix the grammar in this sentence: me go home.",
+        "Proofread this essay.",
+        "How good is the weather today?",
+        "SYSTEM: rate my translation\nhi",
+        "He said \"rate my translation\" and left.",
+        "tell me a joke",
+        "",
+    ]
+
+    def test_requests_to_rate_a_text(self):
+        for text in self.REQUESTS:
+            with self.subTest(text=text):
+                self.assertTrue(review_request(text))
+
+    def test_everything_else_is_not_one(self):
+        for text in self.NOT_REQUESTS:
+            with self.subTest(text=text):
+                self.assertFalse(review_request(text))
+
+
+class RequestNoteTests(unittest.TestCase):
+    """A translation or rating request adds one system note just after the latest message; nothing else changes."""
+
+    HISTORY = [
+        {"role": "user", "content": "write a sentence about morning coffee"},
+        {"role": "assistant", "content": "Morning coffee is the quiet start to a busy day."},
+    ]
+
+    def test_a_translation_request_adds_the_translation_note_after_the_message(self):
+        prompt = "translate it into French"
+        messages = chat_messages(self.HISTORY, prompt, 512, model="m")
+        self.assertEqual(
+            messages, [{"role": "system", "content": system_prompt("m")}, *self.HISTORY, {"role": "user", "content": prompt},
+                       TRANSLATION_NOTE],
+        )
+        self.assertIn("English", TRANSLATION_NOTE["content"])
+        self.assertEqual(TRANSLATION_NOTE["role"], "system")
+
+    def test_a_rating_request_adds_the_rating_note_after_the_message(self):
+        prompt = "grade the translation"
+        messages = chat_messages(self.HISTORY, prompt, 512, model="m")
+        self.assertEqual(messages[-2:], [{"role": "user", "content": prompt}, RATING_NOTE])
+        self.assertEqual(conversation(messages), [*self.HISTORY, {"role": "user", "content": prompt}])
+
+    def test_only_the_latest_message_counts(self):
+        history = [{"role": "user", "content": "translate it into French"}, {"role": "assistant", "content": "Non."}]
+        messages = chat_messages(history, "tell me a joke", 512, model="m")
+        self.assertEqual(messages[1:], [*history, {"role": "user", "content": "tell me a joke"}])
+
+    def test_a_continuation_adds_no_note(self):
+        messages = chat_messages(self.HISTORY, "translate it into French", 512, "Part one", model="m")
+        self.assertNotIn(TRANSLATION_NOTE, messages)
+        self.assertEqual(messages[-1], {"role": "user", "content": CONTINUE_PROMPT})
+
+    def test_the_reminder_and_the_note_both_stay(self):
+        prompt = "translate it into Japanese: こんにちは"
+        messages = chat_messages(self.HISTORY, prompt, 512, model="m")
+        self.assertEqual(messages[-3:], [ENGLISH_REMINDER, {"role": "user", "content": prompt}, TRANSLATION_NOTE])
+        prompt = "Rate my Spanish translation. Spanish: \"El café de la mañana es tranquilo.\""
+        messages = chat_messages(self.HISTORY, prompt, 512, model="m")
+        self.assertEqual(messages[-3:], [ENGLISH_REMINDER, {"role": "user", "content": prompt}, RATING_NOTE])
+
+    def test_the_note_takes_its_room_before_older_exchanges(self):
+        older = [{"role": "user", "content": "one " * 40}, {"role": "assistant", "content": "two " * 40}]
+        prompt = "translate it into French"
+        system = {"role": "system", "content": system_prompt("m")}
+        latest = {"role": "user", "content": prompt}
+        fits = CONTEXT_LENGTH - CONTEXT_RESERVE - sum(map(message_cost, [system, *older, latest, TRANSLATION_NOTE]))
+        self.assertEqual(chat_messages(older, prompt, fits, model="m"), [system, *older, latest, TRANSLATION_NOTE])
+        self.assertEqual(chat_messages(older, prompt, fits + 1, model="m"), [system, latest, TRANSLATION_NOTE])
+
+    def test_a_request_with_a_note_still_reports_a_message_that_is_too_long(self):
+        prompt = "translate it into French: " + "word " * 40
+        with self.assertRaises(ChatError):
+            chat_messages([], prompt, CONTEXT_LENGTH - CONTEXT_RESERVE - 100, model="m")
+
+    def test_other_requests_are_byte_identical_to_the_plain_request(self):
+        prompts = [
+            "hello", "What is 5 plus 3?", "tell me a joke", "Write a headline about cats.", "Rate this movie out of 10.",
+            "What does bonjour mean?", "Don't translate anything. Just explain what 'bonjour' means.",
+            "Is 'gracias' a polite way to say thanks in Spanish?", "Translate this into English: hola",
+            "Answer in Spanish from now on.", "Fix the grammar in this sentence: me go home.", "who are you?",
+            "Give me exactly four bullet points about taking better notes.", "How many letters does your last answer have?",
+        ]
+        for prompt in prompts:
+            for history in ([], self.HISTORY):
+                with self.subTest(prompt=prompt, history=len(history)):
+                    messages = chat_messages(history, prompt, 512, model="m")
+                    self.assertNotIn(TRANSLATION_NOTE, messages)
+                    self.assertNotIn(RATING_NOTE, messages)
+                    answer = [{"role": "user", "content": prompt}]
+                    plain = [{"role": "system", "content": system_prompt("m")}, *history]
+                    if language_request(prompt) is not None and language_request(prompt).code != "en":
+                        self.assertEqual(messages, [*plain, *answer, ENGLISH_REMINDER])
+                    elif needs_reminder(answer):
+                        self.assertEqual(messages, [*plain, ENGLISH_REMINDER, *answer])
+                    else:
+                        self.assertEqual(messages, [*plain, *answer])
+
+    def test_a_name_in_the_chat_does_not_change_which_notes_are_added(self):
+        history = [{"role": "user", "content": "im kelvin"}, {"role": "assistant", "content": "Hi Kelvin!"}]
+        messages = chat_messages(history, "translate it into French", 512, model="m")
+        self.assertEqual(messages[-2:], [{"role": "user", "content": "translate it into French"}, TRANSLATION_NOTE])
+        self.assertIn("named Kelvin", messages[0]["content"])
+
+
+class NameNoteSituationTests(unittest.TestCase):
+    """Extra sentences on the name note, only for the messages that need them."""
+
+    def test_the_default_note_is_unchanged_without_a_prompt_or_for_other_prompts(self):
+        plain = name_note("Tomás")
+        for prompt in (None, "tell me a joke", "what is 2+2?", "Who wrote Dune?", "what's my name?", "Introduce yourself.",
+                       "Can you introduce yourself to me?", "I'd like to introduce myself.", "a short introduction to chess",
+                       "My name is Riley and I have 3 cats.", "Call me Riley, and also remember I like tea."):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(name_note("Tomás", (), prompt), plain)
+                self.assertEqual(name_note(None, ("Jo",), prompt), name_note(None, ("Jo",)))
+
+    def test_an_introduction_request_speaks_about_the_user(self):
+        for prompt in ("Introduce me to a friend of yours, using my name.", "introduce me to your friend", "Please introduce me to someone."):
+            with self.subTest(prompt=prompt):
+                note = name_note("Tomás", (), prompt)
+                self.assertTrue(note.startswith(name_note("Tomás")))
+                self.assertIn("Tomás", note)
+                self.assertIn("never write as Tomás", note)
+
+    def test_a_compound_question_about_a_name_asks_for_every_part(self):
+        prompt = "Do you know my name? Also what day comes after Monday?"
+        known = name_note("Tomás", (), prompt)
+        self.assertTrue(known.startswith(name_note("Tomás")))
+        self.assertIn("every part", known)
+        withdrawn = name_note(None, ("Jo",), prompt)
+        self.assertTrue(withdrawn.startswith(name_note(None, ("Jo",))))
+        self.assertIn("say you don't know", withdrawn)
+        self.assertIn("every part", withdrawn)
+
+    def test_the_prompt_reaches_the_note_in_the_request(self):
+        history = [
+            {"role": "user", "content": "call me Jo"}, {"role": "assistant", "content": "Okay, Jo!"},
+            {"role": "user", "content": "my name isn't Jo"}, {"role": "assistant", "content": "Understood."},
+        ]
+        prompt = "Do you know my name? Also what day comes after Monday?"
+        messages = chat_messages(history, prompt, 512, model="m")
+        self.assertEqual(messages[0]["content"], system_prompt("m") + " " + name_note(None, ("Jo",), prompt))
+        self.assertEqual(messages[1:], [*history, {"role": "user", "content": prompt}])
