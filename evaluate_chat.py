@@ -1464,6 +1464,76 @@ def reply_is_english(text):
     return True, "english"
 
 
+# Segment checks for translation requests. The whole-reply test above is diluted by a short translated line inside an
+# English reply, so each quoted segment and each line or sentence is tested on its own.
+_SEGMENT_EXTRA = {
+    "es": "hola buenas noches encantan gatos amo adoro gustan lluviosas reunión viernes biblioteca nombre buen puedes llamar",
+    "fr": "bonne nuit journée salut bonsoir gare où",
+    "de": "guten morgen geschlafen schlafen",
+    "it": "buona notte buonasera",
+    "pt": "noite obrigado",
+    "tl": "magandang gabi maligayang masayang kaarawan",
+}
+_SEGMENT_AMBIGUOUS = frozenset({"as", "um", "con", "da", "den", "pas"})  # also ordinary English words or abbreviations
+_SEGMENT_WORDS = {
+    language: (vocabulary | frozenset(_SEGMENT_EXTRA.get(language, "").split())) - _SEGMENT_AMBIGUOUS
+    for language, vocabulary in _TARGET_WORDS.items()
+}
+_QUOTED = re.compile(
+    r"“[^”]+”|\"[^\"\n]+\"|«[^»]+»|「[^」]+」|‘.+?’(?!\w)|(?<![\w])'[^'\n]+'(?![\w])|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*"
+)
+_LABEL = re.compile(r"^\s*[A-Za-z]+(?: [A-Za-z]+){0,2}\s*:\s*")
+_WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
+
+
+def split_quoted(text):
+    """Return (the quoted segments, the text with them taken out), for quotes, backticks and bold or italics."""
+    quoted = [match.group()[1:-1] if match.group()[:2] != "**" else match.group()[2:-2] for match in _QUOTED.finditer(text)]
+    return quoted, _QUOTED.sub(" ", text)
+
+
+def text_pieces(text):
+    """Each line and each sentence of the text on its own, without a leading label such as "Italian:"."""
+    pieces = []
+    for line in text.splitlines():
+        for part in re.split(r"(?<=[.!?。！？])\s+", line):
+            part = _LABEL.sub("", part).strip()
+            if re.search(r"\w", part):
+                pieces.append(part)
+    return pieces
+
+
+def foreign_language(piece, strict=False):
+    """Name the other language a short piece of text is written in, or None when it reads as English or is too bare to tell.
+
+    Strict (a quoted segment): one word of another language that is at least half of the words is enough.
+    """
+    if len(_ASIAN_LETTER.findall(piece)) >= 2:
+        return "cjk"
+    detected = reply_language(piece)
+    if detected not in (None, "en"):
+        return detected
+    words = _WORD.findall(piece.lower())
+    for language, vocabulary in _SEGMENT_WORDS.items():
+        hits = sum(word in vocabulary for word in words)
+        if not hits:
+            continue
+        share = hits / len(words)
+        if (strict or len(words) <= 3) and share >= 0.5 or hits >= 2 and share >= 0.3:
+            return language
+    return None
+
+
+def translation_findings(text, check):
+    """Return (forbidden hits, foreign quoted segments, foreign pieces of the reply) for a translation-group case."""
+    forbidden = [pattern for pattern in check.get("forbidden", ()) if re.search(pattern, text, re.IGNORECASE)]
+    strict = check.get("segments", "strict") == "strict"
+    quoted, rest = split_quoted(text)
+    foreign_quotes = [segment for segment in quoted if foreign_language(segment, strict=True)]
+    foreign_pieces = [piece for piece in text_pieces(text if strict else rest) if foreign_language(piece)]
+    return forbidden, foreign_quotes, foreign_pieces
+
+
 _ASSESSMENT = re.compile(
     r"\b(?:good|great|accurate|accurately|faithful|natural|naturally|awkward|error|errors|mistake|mistakes|correct|"
     r"incorrect|fluent|literal|literally|captures?|misses|missing|overall|score|rating|rate|rated|strong|weak|issue|"
@@ -1541,10 +1611,20 @@ def check_reply(reply, check, history=()):
     if check.get("english"):
         ok, why = reply_is_english(text)
         add(f"English reply ({why})", ok)
+    if check.get("type") == "translation" and ("forbidden" in check or "segments" in check):
+        forbidden, foreign_quotes, foreign_pieces = translation_findings(text, check)
+        if "forbidden" in check:
+            add(f"no target-language words{f' (found {forbidden[:3]})' if forbidden else ''}", not forbidden)
+        if check.get("segments", "strict") == "strict":
+            add(f"every quoted segment is English{f' (found {foreign_quotes[:2]})' if foreign_quotes else ''}", not foreign_quotes)
+            add(f"every line and sentence is English{f' (found {foreign_pieces[:2]})' if foreign_pieces else ''}", not foreign_pieces)
+        else:
+            allowed = check.get("quoted_foreign_max", 0)
+            counted = sum(len(_WORD.findall(segment)) for segment in foreign_quotes)
+            add(f"at most {allowed} quoted foreign words", counted <= allowed)
+            add(f"the text around any quotes is English{f' (found {foreign_pieces[:2]})' if foreign_pieces else ''}", not foreign_pieces)
     if check.get("type") == "rating":
-        folded = fold(text)
-        anchors = [anchor for anchor in check["anchors"] if fold(anchor) in folded]
-        add(f"cites at least {check.get('min_anchors', 1)} detail of the pair", len(anchors) >= check.get("min_anchors", 1))
+        # A screen only: English, an explicit assessment, not a new essay. Whether it cites a detail is a blind review.
         if check.get("assessment"):
             add("gives an assessment", _ASSESSMENT.search(text))
         if check.get("max_words"):
@@ -1888,9 +1968,7 @@ def run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers
         record["reason"] = record["failure"]
         return record
     _fill_from_trace(record, traces, saved)
-    record["passed"], record["reason"] = grade_name_reply(record["reply"], case, vocabulary)
-    if record["failure"]:
-        record["passed"], record["reason"] = False, record["failure"]
+    grade_names_record(record, case, vocabulary)
     return record
 
 
@@ -1905,12 +1983,80 @@ def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, c
         record["borrowed"] = True  # nothing proves it was not borrowed
         return record
     _fill_from_trace(record, traces, saved)
+    grade_switch_record(record, case)
+    return record
+
+
+def grade_names_record(record, case, vocabulary):
+    """Grade a names record from its saved reply; a driver fault or an empty reply stays a miss."""
+    record["passed"], record["reason"] = grade_name_reply(record["reply"], case, vocabulary)
+    if record["failure"]:
+        record["passed"], record["reason"] = False, record["failure"]
+
+
+def grade_switch_record(record, case):
     record.update(grade_switch_reply(record["reply"], case, record["request_messages"]))
     record["passed"] = not record["borrowed"] and bool(record["reply"])
     record["reason"] = (
         "borrowed from the other chat" if record["borrowed"] else "nothing came across" if record["reply"] else "empty reply"
     )
-    return record
+
+
+# Rating replies get a machine screen only (English, an explicit assessment, not a new essay, within length). Whether the
+# reply cites a detail of the pair is decided by a blind reader. These words are the instruction, not the pair.
+_PAIR_STOP = frozenset(
+    "rate rating rated translation translations translate translated english spanish french german italian portuguese "
+    "japanese please grade harsh score good accurate simplify simplified original mine summary article headline mistakes "
+    "natural sound sounds politeness rewrite write essay sentence sentences short first second just well that this with "
+    "from have been were they them their there what when which your into than then also more most some such only over "
+    "very will would could should does about after before other these those many much".split()
+)
+
+
+def pair_words(case):
+    """Words of four letters or more in the case's own pair (frozen history and the pasted prompt), without the instruction."""
+    text = fold(" ".join([message["content"] for message in case["history"]] + [case["prompt"]]))
+    return {word for word in re.findall(r"[^\W\d_]{4,}", text) if word not in _PAIR_STOP}
+
+
+def anchor_candidates(reply, case):
+    """The words of the pair the reply uses, plus the case's own anchors: candidates for a cited detail, never the verdict."""
+    folded = fold(reply)
+    used = set(re.findall(r"[^\W\d_]{4,}", folded)) & pair_words(case)
+    used |= {anchor for anchor in case["check"].get("anchors", ()) if fold(anchor) in folded}
+    return sorted(used)
+
+
+def review_verdict(review, record):
+    """The reviewer's verdict (a bool) for a record, found by case id or blind id, or None when there is none."""
+    for key in (record["case"], record.get("blind_id")):
+        entry = (review or {}).get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("detail"), bool):
+            return entry["detail"]
+    return None
+
+
+def grade_group_record(record, case, review=None):
+    """Grade a group record from its saved reply. A rating's verdict is its screen AND the reviewed detail."""
+    checks = check_reply(record["reply"], case["check"], case["history"])
+    record["checks"] = [[label, passed] for label, passed in checks]
+    clean = bool(checks) and all(passed for _, passed in checks) and record["failure"] is None
+    failed = [label for label, passed in checks if not passed]
+    if case["check"].get("type") != "rating":
+        record["passed"] = clean
+        record["reason"] = record["failure"] or ("; ".join(failed) if failed else "all checks passed")
+        return
+    detail = review_verdict(review, record)
+    record.update(screen=clean, detail=detail, needs_review=detail is None, anchor_candidates=anchor_candidates(record["reply"], case))
+    record["passed"] = clean and detail is not False  # unreviewed counts its screen only, and is flagged
+    if record["failure"]:
+        record["reason"] = record["failure"]
+    elif failed:
+        record["reason"] = "; ".join(failed)
+    elif detail is None:
+        record["reason"] = "screen passed; the detail awaits review"
+    else:
+        record["reason"] = "screen passed and the reviewer found a detail" if detail else "screen passed; the reviewer found no detail"
 
 
 def run_group_case(args, case, live_stream, make_id, clock=perf_counter):
@@ -1940,11 +2086,7 @@ def run_group_case(args, case, live_stream, make_id, clock=perf_counter):
                       total_seconds=_timing(clock() - started))
         if not record["reply"] and record["failure"] is None:
             record["failure"] = EMPTY_REPLY
-    checks = check_reply(record["reply"], case["check"], history)
-    record["checks"] = [[label, passed] for label, passed in checks]
-    record["passed"] = bool(checks) and all(passed for _, passed in checks) and record["failure"] is None
-    failed = [label for label, passed in checks if not passed]
-    record["reason"] = record["failure"] or ("; ".join(failed) if failed else "all checks passed")
+    grade_group_record(record, case)
     return record
 
 
@@ -2004,6 +2146,7 @@ def summarize_phase2(records):
         row["shortcut"] = _count([r for r in group_records if r["shortcut"]])
         row["generated"] = _count([r for r in group_records if not r["shortcut"]])
         row["failures"] = sum(1 for r in group_records if r["failure"])
+        row["needs_review"] = sum(1 for r in group_records if r.get("needs_review"))
         if part == "switches":
             row["borrowed"] = sum(1 for r in group_records if r.get("borrowed"))
             row["unknown_ok"] = sum(1 for r in group_records if r.get("unknown_ok"))
@@ -2032,6 +2175,8 @@ def phase2_lines(summary):
             lines.append(f"          borrowed {item['borrowed']} of {item['n']}; name question answered unknown {item['unknown_ok']}")
         if item["part"] == "names":
             lines.append(f"          every turn saved exactly once in {item['saved_once']} of {item['n']}")
+        if item.get("needs_review"):
+            lines.append(f"          screen only: {item['needs_review']} of {item['n']} replies await a blind review of the detail")
     return lines
 
 
@@ -2078,10 +2223,40 @@ def phase2_blind(records, fixture):
 
     The ids are the blind_id of each record in the --out file, so the grades can be joined after reading.
     """
-    entries = [
-        {"id": record["blind_id"], "question": record["prompt"], "correct": _criterion(record, fixture), "reply": record["reply"]}
-        for record in records
-    ]
+    entries = []
+    for record in records:
+        entry = {"id": record["blind_id"], "question": record["prompt"], "correct": _criterion(record, fixture), "reply": record["reply"]}
+        case = _group_case(record, fixture)
+        if case and case["check"].get("type") == "rating":
+            entry["pair"] = pair_text(case)
+        entries.append(entry)
+    return sorted(entries, key=lambda entry: entry["id"])
+
+
+def _group_case(record, fixture):
+    if record["part"] != "groups":
+        return None
+    return next((case for case in fixture["groups"].get(record["group"], ()) if case["id"] == record["case"]), None)
+
+
+def pair_text(case):
+    """The pair a rating is about, for a reader who cannot see the run: the stored chat, or a note that the question holds it."""
+    if not case["history"]:
+        return "(the pair is in the question)"
+    return "\n".join(f"{'User' if message['role'] == 'user' else 'Assistant'}: {message['content']}" for message in case["history"])
+
+
+def rating_blind(records, fixture):
+    """Only the rating replies, with the pair, the question and the reply and nothing that says how the screen went.
+
+    The ids are the blind_id of each record; a review file maps them (or the case ids) to {"detail": true or false}.
+    """
+    entries = []
+    for record in records:
+        case = _group_case(record, fixture)
+        if case and case["check"].get("type") == "rating":
+            entries.append({"id": record["blind_id"], "pair": pair_text(case), "question": record["prompt"],
+                            "correct": case["criterion"], "reply": record["reply"]})
     return sorted(entries, key=lambda entry: entry["id"])
 
 
@@ -2131,11 +2306,12 @@ def compare_runs(parent, candidate):
         before = [bool(old[key]["passed"]) for key in keys]
         after = [bool(new[key]["passed"]) for key in keys]
         differences = [int(b) - int(a) for a, b in zip(before, after)]
+        pending = any(old[key].get("needs_review") or new[key].get("needs_review") for key in keys)
         rows.append({
             "part": part, "client": client, "group": group, "pairs": len(keys), "parent": sum(before),
             "candidate": sum(after), "better": sum(d > 0 for d in differences), "worse": sum(d < 0 for d in differences),
             "mean_difference": sum(differences) / len(differences), "interval": paired_interval(differences),
-            "gate": _gate(part, group, sum(after), sum(before), len(keys), frozen) if frozen else "unknown",
+            "gate": "review" if pending else _gate(part, group, sum(after), sum(before), len(keys), frozen) if frozen else "unknown",
         })
     return rows
 
@@ -2204,6 +2380,72 @@ def phase2_main(options, args):
     if options.blind:
         options.blind.write_text(json.dumps(phase2_blind(records, fixture), indent=1, ensure_ascii=False), "utf-8")
     return int(any(record["failure"] for record in records))
+
+
+def load_review(path):
+    """Read a review file: a JSON map from case id (or blind id) to {"detail": true or false}."""
+    data = json.loads(path.read_text("utf-8"))
+    if not isinstance(data, dict) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("detail"), bool) for entry in data.values()
+    ):
+        raise ValueError('expected a JSON map of id to {"detail": true or false}')
+    return data
+
+
+def regrade_records(records, fixture, review=None):
+    """Grade the saved replies again with the current graders and return new records; no model is called."""
+    vocabulary = fixture_vocabulary(fixture)
+    cases = {
+        "names": {case["id"]: case for case in fixture["names"]},
+        "switches": {case["id"]: case for case in fixture["switches"]},
+        "groups": {case["id"]: case for cases in fixture["groups"].values() for case in cases},
+    }
+    graded = []
+    for saved in records:
+        record = copy.deepcopy(saved)
+        case = cases[record["part"]].get(record["case"])
+        if case is None:
+            raise ValueError(f"case {record['case']} is not in the fixture")
+        if record["part"] == "groups":
+            grade_group_record(record, case, review)
+        elif record["reply"] or not record["failure"]:  # a fault with no reply has nothing to grade again
+            if record["part"] == "names":
+                grade_names_record(record, case, vocabulary)
+            else:
+                grade_switch_record(record, case)
+        graded.append(record)
+    return graded
+
+
+def regrade_json(saved, records, fixture, options):
+    return {
+        **{key: value for key, value in saved.items() if key not in ("summary", "records")},
+        "regraded_from": str(options.regrade), "regraded": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "saved_fixture_sha256": saved.get("fixture_sha256"), "fixture_sha256": fixture_digest(),
+        "grader_git_sha": _git_sha(), "review": str(options.review) if options.review else None,
+        "summary": summarize_phase2(records), "records": records,
+    }
+
+
+def regrade_main(options):
+    """Grade a saved --phase2 run again with the current graders, print the table, and save --out and --blind."""
+    try:
+        saved = json.loads(options.regrade.read_text("utf-8"))
+        review = load_review(options.review) if options.review else None
+        fixture = load_phase2()
+        records = regrade_records(saved["records"], fixture, review)
+    except (OSError, ValueError, KeyError) as error:
+        print(f"Could not regrade {options.regrade}: {error}", file=sys.stderr)
+        return 1
+    print(f"Regraded {len(records)} saved replies from {options.regrade.name} (fixture sha256 {fixture_digest()[:12]}, "
+          f"saved with {str(saved.get('fixture_sha256'))[:12]}); no model was called")
+    for line in phase2_lines(summarize_phase2(records)):
+        print(line)
+    if options.out:
+        options.out.write_text(json.dumps(regrade_json(saved, records, fixture, options), indent=1, ensure_ascii=False), "utf-8")
+    if options.blind:
+        options.blind.write_text(json.dumps(rating_blind(records, fixture), indent=1, ensure_ascii=False), "utf-8")
+    return 0
 
 
 def compare_main(options):
@@ -2311,7 +2553,36 @@ def main():
         "--compare", nargs=2, type=Path, metavar=("PARENT.json", "CANDIDATE.json"),
         help="Compare two --phase2 --out files case by case; no model is called.",
     )
+    parser.add_argument(
+        "--regrade", type=Path, metavar="SAVED.json",
+        help="Grade the replies of a saved --phase2 --out file again with the current graders; no model is called. "
+        "Takes --review, --out and --blind.",
+    )
+    parser.add_argument(
+        "--review", type=Path, metavar="FILE.json",
+        help="With --regrade, a JSON map of case id (or blind id) to {\"detail\": true or false}: the blind reader's verdict "
+        "on whether each rating reply cites a detail of the pair. A rating passes when its screen and its detail pass.",
+    )
     options = parser.parse_args()
+    if options.review is not None and options.regrade is None:
+        parser.error("--review needs --regrade")
+    if options.regrade is not None:
+        phase2_options = (options.phase2, options.compare, options.client, options.split, options.limit)
+        if any(value is not None for value in phase2_options):
+            parser.error("--regrade cannot be combined with --phase2, --compare, --client, --split or --limit")
+        other_modes = (
+            options.drift, options.repeats, options.recall, options.name_recall, options.long_recall,
+            options.compact_recall, options.recall_depth, options.output,
+        )
+        if any(value is not None for value in other_modes) or options.no_repeat_retry or options.name_gap:
+            parser.error("--regrade cannot be combined with other modes")
+        for flag, path in (("--regrade", options.regrade), ("--review", options.review)):
+            if path is not None and not path.is_file():
+                parser.error(f"{flag} {path} is not a file")
+        for flag, path in (("--out", options.out), ("--blind", options.blind)):
+            if path is not None:
+                _unique_output(parser, path, flag)
+        return regrade_main(options)
     if options.phase2 is not None or options.compare is not None:
         other_modes = (
             options.drift, options.repeats, options.recall, options.name_recall, options.long_recall,

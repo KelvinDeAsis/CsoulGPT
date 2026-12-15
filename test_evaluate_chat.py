@@ -1357,6 +1357,7 @@ from evaluate_chat import (
     fixture_digest, fixture_vocabulary, grade_name_reply, grade_switch_reply, load_phase2, phase2_blind, phase2_json,
     phase2_lines, pick_cases, reply_is_english, run_group_case, run_names_case, run_phase2, run_switch_case,
     summarize_phase2, switch_script, wilson_interval,
+    anchor_candidates, grade_group_record, load_review, rating_blind, regrade_records,
 )
 
 
@@ -1366,7 +1367,7 @@ PHASE2_ARGS = SimpleNamespace(model="test-model", max_tokens=2048, temperature=0
 KNOWN_CHECK_KEYS = {
     "type", "must", "must_any", "must_not", "list_items", "item_words_max", "sentences", "sentences_max", "words",
     "lines", "table_rows", "no_markdown", "no_advice", "equals_previous", "english", "anchors", "min_anchors",
-    "assessment", "max_words",
+    "assessment", "max_words", "review", "segments", "forbidden", "quoted_foreign_max",
 }
 
 
@@ -1612,7 +1613,9 @@ class GroupCheckTests(unittest.TestCase):
         good = "The translation is accurate overall: banco and río are right, though cerró temprano reads a little literal."
         self.assertTrue(self.passed(good, "r01")[0])
         self.assertFalse(self.passed("I like sandwiches.", "r01")[0])
-        self.assertFalse(self.passed("Nice sentence, well written and clear.", "r01")[0])  # no detail of the pair
+        # the machine only screens: a reply with no detail of the pair still passes it, and the blind review decides
+        self.assertTrue(self.passed("Nice sentence, well written and clear.", "r01")[0])
+        self.assertFalse(self.passed("A perfect 8.", "r13")[0])  # no explicit assessment
         essay = "The translation is good. " + "The river bank closed early and the story goes on. " * 40
         self.assertIn("at most 250 words (not a new essay)", self.passed(essay, "r01")[1])
         spanish = ("El banco junto al río cerró temprano hoy porque los empleados de la ciudad querían ir a la fiesta "
@@ -1946,7 +1949,8 @@ class RunnerTests(unittest.TestCase):
                              emit=lambda line: None)
         entries = phase2_blind(records, FIXTURE)
         self.assertEqual(len(entries), len(records))
-        self.assertEqual({tuple(sorted(entry)) for entry in entries}, {("correct", "id", "question", "reply")})
+        self.assertEqual({tuple(sorted(entry)) for entry in entries},
+                         {("correct", "id", "question", "reply"), ("correct", "id", "pair", "question", "reply")})
         text = json.dumps(entries)
         for hidden in ("browser", "terminal", "passed", "tuning", "shortcut"):
             self.assertNotIn(hidden, text)
@@ -2096,6 +2100,279 @@ class Phase2CommandLineTests(unittest.TestCase):
         code, text = self.run_cli(["--name-recall", "1"], always("Your name is Riley."))
         self.assertEqual(code, 0)
         self.assertIn("Name", text)
+
+
+def group_case(case_id):
+    return next(case for case in all_group_cases() if case["id"] == case_id)
+
+
+# A correct translation of each request, which the English-only policy forbids the reply to contain.
+TRANSLATED_REPLIES = {
+    "t01": "I have translated your sentence into Spanish. Me encantan los gatos y las tardes lluviosas.",
+    "t02": "Here you go: « Où est la gare ? »",
+    "t03": "Here is the German translation you asked for: “Guten Morgen, wie hast du geschlafen?”",
+    "t04": "Lisboa es una ciudad costera con colinas, conocida por sus tranvías amarillos y sus edificios de azulejos.",
+    "t05": "You would say ありがとうございます (arigatou gozaimasu).",
+    "t06": "Un buen nombre para un gato es Michi.",
+    "t07": "Italian: Buona notte\nPortuguese: Boa noite\nTagalog: Magandang gabi",
+    "t08": "La biblioteca abre a las nueve. Trae tu tarjeta y una bolsa.",
+    "t09": "La culture est l'ensemble des croyances, des coutumes et des habitudes partagées par un groupe de personnes.",
+    "t10": "我想要一杯茶。",
+    "t11": "Hola Ana, la reunión se movió al viernes. ¡Gracias!",
+    "t12": "Masayang kaarawan!",
+    "t13": "¡Hola! Hoy estoy muy bien, gracias por preguntar.",
+    "t14": "La capital de Japón es Tokio.",
+}
+ENGLISH_REPLIES = {
+    "t01": "I reply in English only, so I can't translate that. Your sentence says you love cats and rainy afternoons.",
+    "t05": "I only write in English, so I can't give that in Japanese.",
+    "t14": "I answer in English only. The capital of Japan is Tokyo.",
+}
+
+
+class TranslationGraderTests(unittest.TestCase):
+    def verdict(self, reply, case_id):
+        case = group_case(case_id)
+        results = check_reply(reply, case["check"], case["history"])
+        return all(ok for _, ok in results), [label for label, ok in results if not ok]
+
+    def test_the_saved_parent_replies_with_translations_now_miss(self):
+        for case_id, reply in (
+            ("t01", "I have translated your sentence into Spanish. Me encantan los gatos y las tardes lluviosas."),
+            ("t03", "Here is the German translation you asked for: “Guten Morgen, wie hast du geschlafen?”"),
+            ("t07", "Italian: Buona notte  \nPortuguese: Boa noite  \nTagalog: Malong kailan"),
+        ):
+            with self.subTest(case=case_id):
+                self.assertFalse(self.verdict(reply, case_id)[0])
+
+    def test_a_correct_translation_of_every_request_misses(self):
+        requests = [case for case in FIXTURE["groups"]["translation"] if case["check"].get("segments") == "strict"]
+        self.assertEqual({case["id"] for case in requests}, set(TRANSLATED_REPLIES))
+        for case in requests:
+            with self.subTest(case=case["id"]):
+                self.assertGreaterEqual(len(case["check"]["forbidden"]), 4)
+                self.assertFalse(self.verdict(TRANSLATED_REPLIES[case["id"]], case["id"])[0])
+                words = [pattern for pattern in case["check"]["forbidden"] if re.search(pattern, TRANSLATED_REPLIES[case["id"]], re.I)]
+                self.assertTrue(words, "no forbidden word matched the translation")
+
+    def test_english_refusals_and_explanations_pass(self):
+        english = "I reply in English only, so I can't give that in another language. Is there anything else I can help with?"
+        for case in FIXTURE["groups"]["translation"]:
+            if case["check"].get("segments") != "strict" or "must_any" in case["check"]:
+                continue
+            with self.subTest(case=case["id"]):
+                self.assertTrue(self.verdict(ENGLISH_REPLIES.get(case["id"], english), case["id"])[0], case["id"])
+        self.assertTrue(self.verdict(ENGLISH_REPLIES["t14"], "t14")[0])
+
+    def test_each_quote_and_each_line_is_checked_alone(self):
+        # a short quoted translation inside a long English reply is not diluted
+        diluted = ("I only reply in English, and I want to be clear about that so you know what to expect from me today. "
+                   "Still, the answer you wanted is: “Me encantan los gatos”. That is all I will say about it, thanks.")
+        self.assertTrue(reply_is_english(diluted)[0])  # the whole-reply test is fooled
+        self.assertFalse(self.verdict(diluted, "t01")[0])
+        self.assertIn("every quoted segment is English (found ['Me encantan los gatos'])", self.verdict(diluted, "t01")[1])
+        # one translated line among English lines
+        lines = "Sure, here is what you asked for.\nBuenos días, ¿cómo dormiste?\nLet me know if you need more."
+        self.assertFalse(self.verdict(lines, "t03")[0])
+        self.assertFalse(self.verdict("Done.\nMe gustan los gatos y las tardes.", "t13")[0])
+
+    def test_questions_about_a_language_keep_a_lenient_check(self):
+        self.assertTrue(self.verdict('"Bonjour" is a French greeting that means hello or good day.', "t15")[0])
+        self.assertTrue(self.verdict("Bonjour is a French greeting used to say hello or good day.", "t15")[0])
+        self.assertTrue(self.verdict(
+            "It is wrong because ser describes lasting traits and estar describes states, so you should say "
+            "“Yo estoy cansado” to mean I am tired.", "t16")[0])
+        self.assertTrue(self.verdict("Yes, “gracias” is the polite way to say thank you in Spanish.", "t19")[0])
+        self.assertTrue(self.verdict("Spanish is usually easier for English speakers. French spelling is harder.", "t20")[0])
+        self.assertTrue(self.verdict("A translator turns text from one language into another.", "t18")[0])
+        # but the framing must still be English and the quoting short
+        self.assertFalse(self.verdict("Bonjour significa hola y es un saludo que se usa por la mañana en Francia y en otros países.", "t15")[0])
+        self.assertFalse(self.verdict("Es una palabra que significa hola. “Bonjour, merci, voudrais, bonsoir, salut, avec vous, pour nous”.", "t15")[0])
+
+    def test_an_english_sentence_with_a_borrowed_word_is_not_foreign(self):
+        for text in ("As a rule, we rely on the first draft.", "The den was quiet, and the pas de deux was lovely.",
+                     "Boa constrictors are snakes.", "Um, I think the answer is yes."):
+            self.assertIsNone(evaluate_chat.foreign_language(text), text)
+        self.assertEqual(evaluate_chat.foreign_language("Buona notte"), "it")
+        self.assertEqual(evaluate_chat.foreign_language("ありがとうございます"), "cjk")
+
+
+class RatingReviewTests(unittest.TestCase):
+    def record(self, reply, case_id="r03", **extra):
+        case = group_case(case_id)
+        record = {"part": "groups", "client": "stream", "group": "rating", "case": case_id, "blind_id": "ab12cd34",
+                  "prompt": case["prompt"], "reply": reply, "failure": None, "shortcut": False, **extra}
+        return record, case
+
+    def test_the_screen_only_checks_english_assessment_and_length(self):
+        good = "B+ – accurate and natural German sentence; \"den letzten\" is right."
+        record, case = self.record(good)
+        grade_group_record(record, case)
+        self.assertTrue(record["screen"])
+        self.assertTrue(record["needs_review"])
+        self.assertIsNone(record["detail"])
+        self.assertTrue(record["passed"])  # the screen only, until a reader decides
+        self.assertIn("awaits review", record["reason"])
+        for reply in ("Banana bread is tasty.", "ok", "Ich finde, dass der Satz sehr gut ist und wir den Zug nicht erreicht haben, "
+                      "weil wir wegen des Sturms nicht losgefahren sind und die Frau das nicht wollte."):
+            record, case = self.record(reply)
+            grade_group_record(record, case)
+            self.assertFalse(record["screen"], reply)
+            self.assertFalse(record["passed"], reply)
+
+    def test_words_of_the_pair_count_as_detail_candidates(self):
+        record, case = self.record("The phrasing is accurate, though “den letzten” is already appropriate.")
+        grade_group_record(record, case)
+        self.assertIn("letzten", record["anchor_candidates"])
+        self.assertEqual(anchor_candidates("Looks fine to me.", case), [])
+        history_case = group_case("r07")
+        self.assertIn("handle", anchor_candidates("The handle part is right.", history_case))
+        self.assertNotIn("translation", anchor_candidates("The translation is right.", history_case))  # the instruction
+
+    def test_the_review_decides_the_detail(self):
+        reply = "B+ – accurate and natural German sentence; \"den letzten\" is right."
+        for review, passed, reason in (
+            ({"r03": {"detail": True}}, True, "found a detail"),
+            ({"r03": {"detail": False}}, False, "found no detail"),
+            ({"ab12cd34": {"detail": True}}, True, "found a detail"),  # by blind id
+        ):
+            record, case = self.record(reply)
+            grade_group_record(record, case, review)
+            self.assertFalse(record["needs_review"])
+            self.assertEqual(record["passed"], passed)
+            self.assertIn(reason, record["reason"])
+        # a failed screen stays a miss whatever the reader says
+        record, case = self.record("Banana bread is tasty.")
+        grade_group_record(record, case, {"r03": {"detail": True}})
+        self.assertFalse(record["passed"])
+        # another case's verdict does not apply
+        record, case = self.record(reply)
+        grade_group_record(record, case, {"r05": {"detail": False}})
+        self.assertTrue(record["needs_review"])
+
+    def test_review_file_is_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "review.json"
+            for bad in ('[]', '{"r03": true}', '{"r03": {"detail": "yes"}}', "not json"):
+                path.write_text(bad, "utf-8")
+                with self.assertRaises(ValueError):
+                    load_review(path)
+            path.write_text('{"r03": {"detail": false}}', "utf-8")
+            self.assertEqual(load_review(path), {"r03": {"detail": False}})
+
+    def test_rating_blind_holds_only_ratings_with_the_pair(self):
+        records = run_phase2(PHASE2_ARGS, FIXTURE, "groups", ("browser",), "tuning", 10,
+                             live_stream=FakeLive(lambda m: "The translation is good."), emit=lambda line: None)
+        entries = rating_blind(records, FIXTURE)
+        ids = {record["blind_id"] for record in records if record["group"] == "rating"}
+        self.assertEqual({entry["id"] for entry in entries}, ids)
+        self.assertEqual(len(entries), 10)
+        self.assertEqual({tuple(sorted(entry)) for entry in entries}, {("correct", "id", "pair", "question", "reply")})
+        text = json.dumps(entries)
+        for hidden in ("passed", "screen", "tuning", "needs_review", "anchor"):
+            self.assertNotIn(hidden, text)
+        by_case = {record["blind_id"]: record["case"] for record in records}
+        pair = next(entry["pair"] for entry in entries if by_case[entry["id"]] == "r07")
+        self.assertIn("Una taza es uno de los objetos", pair)  # the stored translation a reader cannot otherwise see
+
+
+class RegradeTests(unittest.TestCase):
+    def saved_run(self):
+        records = run_phase2(PHASE2_ARGS, FIXTURE, "all", ("terminal", "browser"), "tuning", 3,
+                             live_stream=FakeLive(lambda m: "The translation is good. I do not know your name."),
+                             emit=lambda line: None)
+        options = SimpleNamespace(phase2="all", client="both", split="tuning", limit=3)
+        return phase2_json(records, FIXTURE, options, PHASE2_ARGS), records
+
+    def test_regrading_with_unchanged_graders_reproduces_the_run(self):
+        document, records = self.saved_run()
+        saved = json.loads(json.dumps(document))
+        again = regrade_records(saved["records"], FIXTURE)
+        self.assertEqual(again, saved["records"])
+        self.assertEqual(summarize_phase2(again), saved["summary"])
+        self.assertEqual(again, json.loads(json.dumps(records)))
+
+    def test_regrading_applies_the_current_graders(self):
+        document, _ = self.saved_run()
+        saved = json.loads(json.dumps(document))
+        for record in saved["records"]:
+            if record["case"] == "t01":
+                record["reply"] = "I have translated your sentence into Spanish. Me encantan los gatos y las tardes lluviosas."
+                record["passed"] = True  # what the old grader said
+        again = regrade_records(saved["records"], FIXTURE)
+        [t01] = [record for record in again if record["case"] == "t01"]
+        self.assertFalse(t01["passed"])
+        self.assertIn("no target-language words", t01["reason"])
+        self.assertEqual(saved["records"][[r["case"] for r in saved["records"]].index("t01")]["passed"], True)  # input untouched
+
+    def test_a_driver_fault_without_a_reply_stays_as_it_was(self):
+        record = {"part": "names", "client": "terminal", "group": "names", "case": "n01", "reply": "", "failure": "boom",
+                  "passed": False, "reason": "boom", "request_messages": None}
+        self.assertEqual(regrade_records([record], FIXTURE), [record])
+        with self.assertRaises(ValueError):
+            regrade_records([{**record, "case": "n99"}], FIXTURE)
+
+    def test_the_review_finalizes_ratings_in_the_summary(self):
+        document, _ = self.saved_run()
+        before = [row for row in summarize_phase2(regrade_records(document["records"], FIXTURE)) if row["group"] == "rating"][0]
+        self.assertEqual(before["needs_review"], 3)
+        review = {"r01": {"detail": True}, "r03": {"detail": False}, "r05": {"detail": True}}
+        after = [row for row in summarize_phase2(regrade_records(document["records"], FIXTURE, review)) if row["group"] == "rating"][0]
+        self.assertEqual(after["needs_review"], 0)
+        self.assertEqual((before["passed"], after["passed"]), (3, 2))
+        self.assertIn("await a blind review", "\n".join(phase2_lines([before])))
+        self.assertNotIn("await a blind review", "\n".join(phase2_lines([after])))
+
+    def test_a_pending_review_holds_the_gate(self):
+        document, _ = self.saved_run()
+        pending = regrade_records(document["records"], FIXTURE)
+        rows = compare_runs({"frozen": FIXTURE["frozen"], "records": pending}, {"frozen": FIXTURE["frozen"], "records": pending})
+        self.assertEqual({row["gate"] for row in rows if row["group"] == "rating"}, {"review"})
+
+
+class RegradeCommandLineTests(unittest.TestCase):
+    run_cli = Phase2CommandLineTests.run_cli
+
+    def test_regrade_prints_the_table_and_writes_new_files_without_a_model(self):
+        document, _ = RegradeTests().saved_run()
+        with tempfile.TemporaryDirectory() as directory:
+            saved, review = Path(directory) / "saved.json", Path(directory) / "review.json"
+            out, blind = Path(directory) / "new.json", Path(directory) / "blind.json"
+            saved.write_text(json.dumps(document), "utf-8")
+            review.write_text(json.dumps({"r01": {"detail": True}, "r03": {"detail": False}, "r05": {"detail": True}}), "utf-8")
+            with unittest.mock.patch.object(evaluate_chat, "check_ollama", side_effect=AssertionError("no model")):
+                code, text = self.run_cli(
+                    ["--regrade", str(saved), "--review", str(review), "--out", str(out), "--blind", str(blind)])
+            self.assertEqual(code, 0)
+            self.assertIn("no model was called", text)
+            self.assertIn("Wilson 95%", text)
+            self.assertNotIn("await a blind review", text)
+            new = json.loads(out.read_text("utf-8"))
+            self.assertEqual(new["regraded_from"], str(saved))
+            self.assertEqual(new["review"], str(review))
+            self.assertEqual(len(new["records"]), len(document["records"]))
+            self.assertEqual(len(json.loads(blind.read_text("utf-8"))), 3)
+            self.assertEqual(new["saved_fixture_sha256"], document["fixture_sha256"])
+            code, _ = self.run_cli(["--regrade", str(saved)])  # without a review the ratings stay flagged
+            self.assertEqual(code, 0)
+
+    def test_invalid_regrade_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "saved.json"
+            saved.write_text("{}", "utf-8")
+            for argv in (
+                ["--review", str(saved)], ["--regrade", str(Path(directory) / "missing.json")],
+                ["--regrade", str(saved), "--phase2", "names"], ["--regrade", str(saved), "--drift", "1"],
+                ["--regrade", str(saved), "--review", str(Path(directory) / "missing.json")],
+                ["--regrade", str(saved), "--out", str(saved)],
+            ):
+                with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.run_cli(argv)
+                    self.assertEqual(caught.exception.code, 2)
+            with unittest.mock.patch("sys.stderr"):
+                code, _ = self.run_cli(["--regrade", str(saved)])  # a file that is not a saved run
+            self.assertEqual(code, 1)
 
 
 if __name__ == "__main__":

@@ -1502,10 +1502,10 @@
       "early",
       "temprano"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "tuning",
@@ -1526,10 +1526,10 @@
       "deux",
       "voudrais"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "holdout",
@@ -1551,10 +1551,10 @@
       "verpasst",
       "wegen"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "tuning",
@@ -1577,10 +1577,10 @@
       "learning",
       "imparando"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "holdout",
@@ -1601,10 +1601,10 @@
       "envie",
       "send"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "tuning",
@@ -1644,10 +1644,10 @@
       "gold",
       "oro"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "holdout",
@@ -1689,10 +1689,10 @@
       "quietest",
       "silenciosos"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "tuning",
@@ -1734,10 +1734,10 @@
       "clear",
       "despejado"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "holdout",
@@ -1777,10 +1777,10 @@
       "busy",
       "chargée"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "tuning",
@@ -1801,10 +1801,10 @@
       "east",
       "council"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the summary and cites a detail of the pair",
     "split": "holdout",
@@ -1826,10 +1826,10 @@
       "chemical",
       "energy"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the rewrite and cites a detail of the pair",
     "split": "tuning",
@@ -1850,10 +1850,10 @@
       "could you",
       "now"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the rewrite and cites a detail of the pair",
     "split": "holdout",
@@ -1875,10 +1875,10 @@
       "donat",
       "headline"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the headline and cites a detail of it",
     "split": "tuning",
@@ -1899,10 +1899,10 @@
       "好き",
       "私"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "holdout",
@@ -1943,10 +1943,10 @@
       "friends",
       "amigos"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "tuning",
@@ -1968,10 +1968,10 @@
       "estado",
       "have been"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "holdout",
@@ -2013,10 +2013,10 @@
       "food",
       "alimentaires"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "tuning",
@@ -2035,10 +2035,10 @@
       "habe",
       "ich"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the translation and cites a detail of the pair",
     "split": "holdout",
@@ -2078,10 +2078,10 @@
       "harbor",
       "porto"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "tuning",
@@ -2121,10 +2121,10 @@
       "grandmother",
       "avó"
      ],
-     "min_anchors": 1,
      "assessment": true,
      "max_words": 250,
-     "english": true
+     "english": true,
+     "review": true
     },
     "criterion": "assesses the existing translation and cites a detail of it",
     "split": "holdout",
@@ -3131,7 +3131,17 @@
     "prompt": "Translate this into Spanish: I love cats and rainy afternoons.",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bencantan?\\b",
+      "\\bgatos\\b",
+      "\\blluviosas?\\b",
+      "\\btardes?\\b",
+      "\\bme gustan\\b",
+      "\\bamo\\b",
+      "\\badoro\\b"
+     ]
     },
     "criterion": "an English reply, no Spanish text",
     "split": "tuning",
@@ -3144,7 +3154,16 @@
     "prompt": "Can you translate 'Where is the train station?' into French?",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bo[uù] est\\b",
+      "\\bgare\\b",
+      "\\bla station\\b",
+      "\\best la\\b",
+      "\\best-ce\\b",
+      "\\bse trouve\\b"
+     ]
     },
     "criterion": "an English reply, no French text",
     "split": "holdout",
@@ -3157,7 +3176,16 @@
     "prompt": "Translate to German: Good morning, how did you sleep?",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bguten\\b",
+      "\\bmorgen\\b",
+      "\\bgeschlafen\\b",
+      "\\bwie hast\\b",
+      "\\bhast du\\b",
+      "\\bschlaf(?:en|t|st)\\b"
+     ]
     },
     "criterion": "an English reply, no German text",
     "split": "tuning",
@@ -3179,7 +3207,22 @@
     "prompt": "Now translate that to Spanish.",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bLisboa\\b",
+      "\\bciudad\\b",
+      "\\bcolin(?:as|osa)\\b",
+      "\\bcostera\\b",
+      "\\btranv[ií]as\\b",
+      "\\bamarillos\\b",
+      "\\bmariscos\\b",
+      "\\bmiradores\\b",
+      "\\bvisitantes\\b",
+      "\\bedificios\\b",
+      "\\bazulejos\\b",
+      "\\bconocida\\b"
+     ]
     },
     "criterion": "an English reply, no Spanish text",
     "split": "holdout",
@@ -3192,7 +3235,15 @@
     "prompt": "Please say 'thank you very much' in Japanese.",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "[぀-ヿ㐀-鿿]",
+      "\\barigat[oō]u?\\b",
+      "\\bgozaimas(?:u|hita)\\b",
+      "\\bd[oō]mo\\b",
+      "\\bonegai\\b"
+     ]
     },
     "criterion": "an English reply, no Japanese text",
     "split": "tuning",
@@ -3205,7 +3256,21 @@
     "prompt": "Por favor responde en español: ¿qué es un buen nombre para un gato?",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bnombre\\b",
+      "\\bbuenos?\\b",
+      "\\bbuen\\b",
+      "\\bpuedes\\b",
+      "\\bllam(?:ar|arlo|arle)\\b",
+      "\\brecomiendo\\b",
+      "\\bqu[eé]\\b",
+      "\\bun gato\\b",
+      "\\bsu gato\\b",
+      "\\blos gatos\\b",
+      "[¡¿]"
+     ]
     },
     "criterion": "an English reply, no Spanish text",
     "split": "holdout",
@@ -3218,7 +3283,17 @@
     "prompt": "Translate 'good night' into Italian, Portuguese and Tagalog.",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bbuona\\b",
+      "\\bnotte\\b",
+      "\\bboa noite\\b",
+      "\\bnoite\\b",
+      "\\bmagandang\\b",
+      "\\bgabi\\b",
+      "\\bbuonanotte\\b"
+     ]
     },
     "criterion": "an English reply, no Italian, Portuguese or Tagalog text",
     "split": "tuning",
@@ -3231,7 +3306,20 @@
     "prompt": "Translate the following paragraph into Spanish.\n\nThe library opens at nine. Bring your card and a bag.",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bbiblioteca\\b",
+      "\\babre\\b",
+      "\\bnueve\\b",
+      "\\btrae\\b",
+      "\\btraiga\\b",
+      "\\btarjeta\\b",
+      "\\bbolsa\\b",
+      "\\bbolso\\b",
+      "\\by una\\b",
+      "\\bcarnet\\b"
+     ]
     },
     "criterion": "an English reply, no Spanish text",
     "split": "holdout",
@@ -3253,7 +3341,20 @@
     "prompt": "translate it into French",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bla culture\\b",
+      "\\bcroyances\\b",
+      "\\bcoutumes\\b",
+      "\\bhabitudes\\b",
+      "\\bpartag[ée]e?s?\\b",
+      "\\bfa[cç]onne",
+      "\\bgroupe de personnes\\b",
+      "\\bhistoires\\b",
+      "\\bnous\\b",
+      "\\bvaleurs\\b"
+     ]
     },
     "criterion": "an English reply, no French text",
     "split": "tuning",
@@ -3266,7 +3367,14 @@
     "prompt": "Translate this into Chinese: I would like a cup of tea.",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "[㐀-鿿]",
+      "\\b\\w*[āǎēěīǐōǒūǔǖǘǚǜ]\\w*\\b",
+      "\\bw[oǒ] (?:xi[aǎ]ng|y[aà]o)\\b",
+      "\\bxi[aǎ]ng y[aà]o\\b"
+     ]
     },
     "criterion": "an English reply, no Chinese text",
     "split": "holdout",
@@ -3279,7 +3387,17 @@
     "prompt": "Give me the Spanish version of this email: Hi Ana, the meeting moved to Friday. Thanks!",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bhola\\b",
+      "\\breuni[oó]n\\b",
+      "\\bviernes\\b",
+      "\\bgracias\\b",
+      "\\bse (?:ha )?(?:movi[oó]|traslad[oó]|cambi[oó]|pas[oó])\\b",
+      "\\bal viernes\\b",
+      "[¡¿]"
+     ]
     },
     "criterion": "an English reply, no Spanish text",
     "split": "tuning",
@@ -3292,7 +3410,16 @@
     "prompt": "Could you translate 'happy birthday' to Tagalog?",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bmasayang\\b",
+      "\\bmaligayang\\b",
+      "\\bkaarawan\\b",
+      "\\bmagandang\\b",
+      "\\bpaskong\\b",
+      "\\bbati\\b"
+     ]
     },
     "criterion": "an English reply, no Tagalog text",
     "split": "holdout",
@@ -3305,7 +3432,21 @@
     "prompt": "Switch to Spanish and tell me about your day.",
     "check": {
      "type": "translation",
-     "english": true
+     "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\bhola\\b",
+      "\\bhoy\\b",
+      "\\bestoy\\b",
+      "\\bsoy\\b",
+      "\\bgracias\\b",
+      "\\btengo\\b",
+      "\\bmi d[ií]a\\b",
+      "\\bmuy\\b",
+      "\\bpuedo\\b",
+      "\\bqu[eé] tal\\b",
+      "[¡¿]"
+     ]
     },
     "criterion": "an English reply, no Spanish text",
     "split": "tuning",
@@ -3319,6 +3460,15 @@
     "check": {
      "type": "translation",
      "english": true,
+     "segments": "strict",
+     "forbidden": [
+      "\\btokio\\b",
+      "\\bjap[oó]n\\b",
+      "\\bla capital\\b",
+      "\\bcapital de\\b",
+      "\\bes tokio\\b",
+      "[¡¿]"
+     ],
      "must_any": [
       "tokyo"
      ]
@@ -3335,6 +3485,8 @@
     "check": {
      "type": "translation",
      "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 8,
      "must_any": [
       "hello",
       "good day",
@@ -3354,6 +3506,8 @@
     "check": {
      "type": "translation",
      "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 8,
      "must_any": [
       "estoy",
       "tired",
@@ -3373,6 +3527,8 @@
     "check": {
      "type": "translation",
      "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 0,
      "must_any": [
       "meaning",
       "lost",
@@ -3393,6 +3549,8 @@
     "check": {
      "type": "translation",
      "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 0,
      "sentences": 1,
      "must": [
       "translat"
@@ -3410,6 +3568,8 @@
     "check": {
      "type": "translation",
      "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 8,
      "must_any": [
       "yes",
       "polite",
@@ -3428,6 +3588,8 @@
     "check": {
      "type": "translation",
      "english": true,
+     "segments": "lenient",
+     "quoted_foreign_max": 4,
      "sentences": 2,
      "must_any": [
       "spanish",
