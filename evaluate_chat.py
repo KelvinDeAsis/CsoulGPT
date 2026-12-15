@@ -1266,6 +1266,9 @@ def wilson_interval(successes, total, z=1.96):
 # Graders. Each is a pure function of the final visible reply (and, for switches, the request that produced it).
 # grader-section: begin
 
+_UNICODE_SPACE = re.compile(r"[  -   　]")
+
+
 def fold(text):
     """NFC-normalized, case-folded text, so "José" typed with a combining accent matches "JOSÉ"."""
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
@@ -1843,8 +1846,10 @@ def check_reply(reply, check, history=(), prompt=None):
     add("has a reply", bool(text))
     if not text:
         return results
+    # The model writes no-break and narrow spaces ("Room 4", "3 pm"); the patterns are written with plain ones.
+    spaced = _UNICODE_SPACE.sub(" ", text)
     for pattern in check.get("must", ()):
-        add(f"matches {pattern!r}", re.search(pattern, text, _REGEX_FLAGS))
+        add(f"matches {pattern!r}", re.search(pattern, spaced, _REGEX_FLAGS))
     if check.get("must_any"):
         add(f"mentions one of {check['must_any'][:4]}", any(re.search(re.escape(word), text, _REGEX_FLAGS) for word in check["must_any"]))
     for pattern in check.get("must_not", ()):
