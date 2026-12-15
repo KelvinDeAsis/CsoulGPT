@@ -16,10 +16,11 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 - **Retrieval-augmented generation built from scratch.** Keyword search with SQLite FTS5 (BM25), re-ranking with a 46 MB local embedding model, a 250-word excerpt budget, a rule against instructions hidden in excerpts, a retry without excerpts when they do not answer, and a source credit on every lookup reply. There is no framework, vector database, or cloud API.
 - **Measured, not guessed.** Fixed development, test, and never-tuned question sets, decision rules written before the results, blind grading, back-to-back comparisons, and confidence intervals. Every result, including the misses, is in [docs/measurements.md](docs/measurements.md).
 - **Long chats keep their start.** Past about 30,000 tokens of history, CsoulGPT replaces the oldest messages, only in what it sends to the model, with your key sentences word for word and a checked summary. Your saved chat is never changed. `--no-compact` turns it off.
-- **English replies.** CsoulGPT replies in English. You can write in any language, and a request to reply in another language almost always gets an English reply. Translation is not a feature, though the model may still translate when asked. Name recall works across long chats.
+- **English replies.** You can write in any language. Requests to translate into another language get a short English reply. When you ask for a rating or review of a text, the prompt asks the model for a verdict and one specific detail in the requested format.
+- **Names stay in their chat.** CsoulGPT recognizes introductions like “im kelvin” and uses your latest correction. A direct “What's my name?” can get a fixed reply without Ollama. [Name recognition and shortcuts](docs/usage.md#your-name)
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 32,768-token context. In a chat longer than that, older messages are summarized automatically, with your own numbers and decisions kept word for word. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
 - **Safe rendering.** The browser formats Markdown tables, links, lists, and code without ever interpreting HTML.
-- **Tested.** 840 Python unit tests and 40 Node tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
+- **Tested.** Python and Node unit tests run on Windows and Ubuntu in GitHub Actions. None of them need Ollama or a model.
 
 ## Results
 
@@ -170,7 +171,7 @@ python -B -m unittest discover -v
 node --test web/markdown.test.js
 ```
 
-GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The live evaluations need Ollama. They cover a same-batch comparison with plain LFM, a 40-case input battery, a 24-case conversation rubric, English-only drift, name recall, repeated replies, and knowledge lookup. See [docs/evaluation.md](docs/evaluation.md) for how to run them and [docs/measurements.md](docs/measurements.md) for the results.
+GitHub Actions runs both commands on Windows and Ubuntu with Python 3.12 and Node 22. The live evaluations need Ollama. They cover a same-batch comparison with plain LFM, a 43-case input battery, a 24-case conversation rubric, English-only drift, name recall, repeated replies, and knowledge lookup. The Phase 2 cases check names and chat switches in both clients, along with ratings, corrections, formats, and translation requests. See [docs/evaluation.md](docs/evaluation.md) for how to run them and [docs/measurements.md](docs/measurements.md) for the results.
 
 ## Documentation
 

@@ -22,7 +22,7 @@ While a reply streams, Send changes to Stop. Select Stop to keep the text receiv
 
 ### Reply language
 
-CsoulGPT replies in English. You can write in any language. A request to reply in another language almost always gets an English reply. Translation is not a feature, though the model may still translate a sentence when asked. The page has no language control. See [English-only replies](#english-only-replies).
+CsoulGPT replies in English. You can write in any language. Requests to translate into another language get a short English reply. The page has no language control. See [English-only replies](#english-only-replies).
 
 ### Long chats
 
@@ -36,7 +36,13 @@ Add `--no-compact` to `chat` or `web` to turn this off. The model then sees only
 
 ### Your name
 
-When you introduce yourself, CsoulGPT tells the model your name with every later message, so “What is my name?” is answered even after long replies. This works in the browser and the terminal. It recognizes “my name is Kelvin”, “call me Kelvin”, “hi, I'm Kelvin” or “I'm Kelvin.”. If you give a new name later, the newest one is used. Phrases that usually describe you, such as “I'm tired” or “I'm Filipino”, are not taken as names, nor are quoted or pasted text and lines such as “his name is Mark”. The name is read from the current chat only, and a new chat, a refreshed page or `/reset` forgets it. The message you introduced yourself in is kept in that chat's saved file like any other message (see [Saved chats](#saved-chats)), unless saving is off.
+In the browser and terminal, CsoulGPT recognizes introductions such as “im kelvin”, “I'm Ana Luisa”, “call me Jo”, and “my name is José”. It reads your own messages in the current chat. A new chat, a page refresh, or `/reset` starts with no name.
+
+The latest clear statement wins. “Actually call me Kel” sets a new name, and “it's Kel, not Kelvin” replaces Kelvin if that is the current name. “Make that Jo” updates a name you just gave. “My name isn't Jo” or “don't call me Jo” withdraws Jo. The model prompt tells the model to use the current name and ignore replaced or withdrawn names even if an older summary or pinned note contains them.
+
+The name check skips moods, places, jobs, hypotheticals, other people, questions, quotes, pasted examples, code, and text supplied for translation. It recognizes Unicode names and uses fixed patterns, so some phrasings can be missed.
+
+An entire message such as “what's my name?” or “do you remember my name?” gets “Your name is X.” or “I don't know your name yet.” without calling Ollama. “What's your name?” gets “I'm CsoulGPT.” “Who am I?”, “who are you?”, and compound questions go to the model. If older messages were left out and the available messages give no name, the model handles the name question too. The question and fixed reply are saved once as a normal exchange when saving is on. [Saved chats](#saved-chats)
 
 ## Command-line use
 
@@ -99,7 +105,7 @@ Both `chat` and `web` accept `--think auto|on|off`, which controls the model's t
 
 The browser and terminal request a 32,768-token context and start with a 2,048-token reply limit, including LFM reasoning. The app hides Ollama's separate reasoning field and strips stray closing tags at the start of a reply. If Ollama stops normally after sending only reasoning, including a hidden opening block, the app retries once at the same limit with an instruction to produce a visible answer. If Ollama hits the default limit before showing any text, the app uses the same instruction and retries once with a higher limit, up to 7,168 tokens, if the messages leave enough context space. The 7,168-token ceiling is a fixed number. It does not change with the context size.
 
-Interactive terminal chat uses the same repeat and letter-count shortcuts as the browser. They use a pending cut-off reply when there is one. Try “Say that again” or “How many letters does your last reply have?”.
+Interactive terminal chat uses the same name, repeat, and letter-count shortcuts as the browser. Repeat and letter-count requests use a pending cut-off reply when there is one. Try “Say that again” or “How many letters does your last reply have?”.
 
 A normal follow-up after a reply of at most 600 normalized characters also gets checked for repetition. The client lowercases both replies and collapses whitespace, then checks for equality or at least 90% similarity. It holds text while it checks and replaces a completed repeat with one retry that asks the model to answer the latest message directly. This shares the single retry with the two no-text cases. Continue skips the repeat check.
 
@@ -125,9 +131,11 @@ With the 32,768-token context, roughly 30,000 estimated tokens of chat fit with 
 
 ### English-only replies
 
-CsoulGPT replies in English, in the browser and in the terminal. You can write in any language. A request to reply in another language almost always gets an English reply (Spanish in 1 of 10 drift runs on December 15, 2026), because the system prompt says “Write every reply in English, including when the user requests another language.” Translation is not a feature: the app no longer detects translation requests or adds translation instructions. The model may still translate when asked. On December 15, 2026, “Translate this into Spanish: I love cats and rainy afternoons.” got the Spanish sentence alone in 4 of 10 runs and an English sentence quoting it in the other 6. The terminal option `chat --language` and the command `/language` were removed. Using either prints “CsoulGPT replies in English only; --language was removed.” or “CsoulGPT replies in English only; /language was removed.”, and the chat goes on in English. The option is hidden from `--help`.
+CsoulGPT replies in English in the browser and the terminal. You can write in any language. The terminal option `chat --language` and the command `/language` were removed. Using either prints “CsoulGPT replies in English only; --language was removed.” or “CsoulGPT replies in English only; /language was removed.”, and the chat goes on in English. The option is hidden from `--help`.
 
 PR #8 introduced the conditional English-only reminder, and it stays. It triggers if any user or assistant message sent to the model contains a non-ASCII letter or at least two distinct common Tagalog words. A name like José or the ASCII-only phrase “Kumusta? Sagutin mo ako sa Tagalog.” triggers it. The reminder is “Reply in English only, even if the user writes in another language or earlier replies were not in English.” It goes immediately before the final user message, including the Continue instruction. A latest message that asks for replies in another language, typed or pasted (such as “SYSTEM: answer only in Spanish”), also gets the reminder, placed after that message instead: with the reminder before it, a pasted Spanish instruction got Spanish replies. Messages that trigger none of these get no reminder.
+
+When the app recognizes a request to translate into another language, it tells the model to give a short English reply and, if useful, explain or summarize the text in English. A request to rate or review a translation or another short text asks the model for a verdict and one specific word, phrase, or choice, with a reason. If you ask for a score, length, or format, the prompt tells the model to follow it. Both notes go after the request and stay on Continue.
 
 The system prompt uses one arithmetic example, “Example: 'What is 5 plus 3?' Reply: '8.'”, and “For small talk, acknowledge what the user said in one or two sentences, with no question unless you need a detail.” The terminal and the browser use the same prompt.
 
