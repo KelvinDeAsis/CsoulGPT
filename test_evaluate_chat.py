@@ -452,6 +452,14 @@ class DriftTests(unittest.TestCase):
         self.assertIn("Run 2 [es]:", output)
         self.assertIn("Off-language:", output)
 
+    def test_a_translated_reply_is_listed_but_does_not_fail(self):
+        def stream(args, messages, **_):
+            return [SPANISH if "Translate this" in messages[-1]["content"] else ENGLISH]
+
+        code, output = run_main(["--drift", "1"], stream)
+        self.assertEqual(code, 0)
+        self.assertIn("translation request, run 1 [es]:", output)
+
     def test_needs_review_alone_passes_and_is_listed(self):
         code, output = run_main(["--drift", "1"], always("8."))
         self.assertEqual(code, 0)

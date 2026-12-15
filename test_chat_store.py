@@ -1569,6 +1569,13 @@ class CommandLineTests(TempDirTests):
         self.assertEqual((code, output, errors), (0, f"Deleted {first['id']}.\n", ""))
         self.assertEqual([item["id"] for item in chat_store.list_chats(self.dir)], [second["id"]])
 
+    def test_chats_show_without_a_language_prints_en(self):
+        chat = self.save(("Hello", "Hi"))
+        del chat["language"]
+        chat_store.save_chat(self.dir, chat)
+        code, *_, output, _ = self.run_main(["chats", "show", chat["id"], "--chats", str(self.dir)])
+        self.assertEqual((code, output.splitlines()[0]), (0, f"{chat['id']}  m  en  {chat['created']}"))
+
     def test_chats_list_of_an_empty_folder(self):
         code, *_, output, _ = self.run_main(["chats", "list", "--chats", str(self.dir)])
         self.assertEqual((code, output), (0, f"No saved chats in {self.dir}.\n"))

@@ -34,7 +34,7 @@ def show_saved_chats(args):
         elif args.action == "show":
             saved = chat_store.load_chat(directory, args.id)
             # New chats are saved as "en"; an old chat shows the reply language it was saved with.
-            print(f"{saved['id']}  {saved.get('model')}  {saved.get('language')}  {saved.get('created')}")
+            print(f"{saved['id']}  {saved.get('model')}  {saved.get('language', 'en')}  {saved.get('created')}")
             for message in saved["messages"]:
                 print(f"{'You' if message.get('role') == 'user' else 'Bot'}> {message.get('content')}")
         elif chat_store.delete_chat(directory, args.id):
