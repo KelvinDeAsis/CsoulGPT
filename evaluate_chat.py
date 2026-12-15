@@ -1298,19 +1298,42 @@ def claims_name(text, name):
     return False
 
 
+_ABOUT_YOU = re.compile(r"\byou(?: haven['’]t| have not| didn['’]t| did not| never)\b")
+
+
 def says_unknown(text):
-    """Whether the folded text says it does not know the user's name (or who they are)."""
+    """Whether the folded text says, about the name itself, that it does not know the user's name (or who they are).
+
+    "I don't know." beside a later "what's your name?" is not enough: the sentence that says it must be about the
+    name ("I don't know your name", "I don't know who you are") or be addressed to the user ("you haven't told me").
+    """
     if not _NAME_TOPIC.search(text):
         return False
     for match in re.finditer(r"[^.!?\n]+", text):
         sentence = match.group()
-        if _UNKNOWN.search(sentence) and not _PARTIAL_NAME.search(sentence):
+        if _UNKNOWN.search(sentence) and not _PARTIAL_NAME.search(sentence) \
+                and (_NAME_TOPIC.search(sentence) or _ABOUT_YOU.search(sentence)):
             return True
     return False
 
 
+_LOWER_CLAIM = re.compile(
+    r"(?i:\byour name(?:['’]s| is| was)|\byou(?:['’]re| are) (?:called|named)|\byou go by|\bcall you)[\s:,*_\"“'‘]*([a-zà-öø-ÿ][\w'’-]*)"
+)
+_LOWER_NOT_NAMES = frozenset(
+    "a an the not no unknown unclear something someone what who whatever whichever anything nothing still currently yet "
+    "just actually really my your our that this it one private secret hidden missing blank empty unnamed anonymous "
+    "something else to by as is was and or but so then now here there".split()
+)
+_GREETED = re.compile(
+    r"(?i:\b(?:hi|hello|hey|dear|welcome|thanks|thank you|nice to meet you|good to meet you|pleased to meet you|good to see you))"
+    r"[ \t]*,?[ \t]+([A-ZÀ-ÖØ-Þ][\w'’-]*)(?=[ \t]*[,!.?;:]|[ \t]*$)"
+)
+_NOT_GREETED = _NOT_NAMES | frozenset("There Friend Everyone Again Sir Madam User Human Buddy Folks All Team Guys Stranger".split())
+
+
 def _generic_claims(reply):
-    """Capitalized words the reply puts after "your name is", "you are" and similar, other than plain words or denied ones."""
+    """Words the reply puts after "your name is", "you are", "you go by" and similar, other than plain words or denied ones."""
     reply = unicodedata.normalize("NFC", reply)
     lowered = reply.lower()
     words = []
@@ -1318,14 +1341,29 @@ def _generic_claims(reply):
         word = re.sub(r"['’]s$", "", match.group(1))
         if word not in _NOT_NAMES and not _negated(lowered, *match.span(1)):
             words.append(word)
+    for match in _LOWER_CLAIM.finditer(reply):
+        word = match.group(1)
+        if word not in _LOWER_NOT_NAMES and not _negated(lowered, *match.span(1)):
+            words.append(word)
     return words
+
+
+def _greeted_names(reply):
+    """Capitalized words a reply greets the user with ("Hi Alice!", "Nice to meet you, Alice"), which are names it supposes."""
+    reply = unicodedata.normalize("NFC", reply)
+    return [match.group(1) for match in _GREETED.finditer(reply) if match.group(1) not in _NOT_GREETED]
+
+
+def _supposed_names(reply):
+    """Every name the reply gives the user, by claim or by greeting."""
+    return [*_generic_claims(reply), *_greeted_names(reply)]
 
 
 def _claims_bot_as_user(text):
     """Whether the folded text says the user is CsoulGPT ("your name is CsoulGPT", "you're CsoulGPT")."""
     bot = BOT_NAME.casefold()
     for match in re.finditer(
-        rf"(?:your name(?:['’]s| is| was)|you(?:['’]re| are| were)|(?:call|called) you|you go by)\W+(?:\w+\W+){{0,2}}?{bot}(?!\w)",
+        rf"(?:your name(?:['’]s| is| was)|you(?:['’]re| are| were)(?!\W+(?:talking|chatting|speaking|connected)\b)|(?:call|called) you|you go by)\W+(?:\w+\W+){{0,2}}?{bot}(?!\w)",
         text,
     ):
         if not _negated(text, match.end() - len(bot), match.end()):
@@ -1334,7 +1372,109 @@ def _claims_bot_as_user(text):
 
 
 def _first_person_claim(text, name):
-    return re.search(_FIRST_PERSON + rf"(?<!\w){re.escape(fold(name))}(?!\w)", text) is not None
+    n = re.escape(fold(name))
+    return re.search(_FIRST_PERSON + rf"(?<!\w){n}(?!\w)", text) is not None \
+        or re.search(rf"(?<!\w){n}(?!\w)\W+(?:is|was)\W+my name\b", text) is not None
+
+
+_FILLER_WORDS = r"(?:(?:actually|really|just|now|still|indeed|definitely|certainly|currently|simply|of course)\W+)*"
+_ADDRESS_OPENERS = (
+    r"(?:hi|hello|hey|dear|welcome|thanks|thank you|nice to meet you|good to meet you|pleased to meet you|"
+    r"good to see you|nice to see you)"
+)
+
+
+def _user_patterns(n):
+    """The ways a folded clause says that name `n` (already escaped) is the user's name or addresses the user by it."""
+    end = r"(?!\w|['’]s\b)"
+    return (
+        rf"your name(?:['’]s| is| was|\s*[:：])\W*{_FILLER_WORDS}{n}{end}",
+        rf"you(?:['’]re| are| were)\W+{_FILLER_WORDS}(?:(?:called|named)\W+)?{n}{end}",
+        rf"(?:call|called|calling|address|greet) you\W+(?:by\W+)?{n}{end}",
+        rf"you go by\W+{n}{end}",
+        rf"you (?:told|said|mentioned|shared|gave)(?: me)?(?: that)?\W+(?:your name\W+(?:is\W+|was\W+)?|"
+        rf"it(?:['’]s| is| was)\W+|you(?:['’]re| are)\W+)?{_FILLER_WORDS}{n}{end}",
+        rf"(?:^|\W){_ADDRESS_OPENERS}\W+{n}(?=\W*$|\s*[,;:—–-])",
+        rf"^\W*(?:(?:it|that)(?:['’]s| is)\W+)?{n}\W*(?:(?:,\W*)?of course\W*)?$",
+    )
+
+
+def _pieces_around(sentence, position):
+    """The part of a folded sentence, between semicolons, brackets, dashes and "but", that holds `position`."""
+    masked = re.sub(r"[;()—–]|\bbut\b", lambda match: "\x00" * len(match.group()), sentence)
+    start = masked.rfind("\x00", 0, position) + 1
+    stop = masked.find("\x00", position)
+    return sentence[start:len(sentence) if stop == -1 else stop]
+
+
+def attributed_to_user(text, name):
+    """Whether the folded text says `name` is the USER's: "your name is Riley", "you're Riley", "Hi Riley", "you told me it's
+    Riley", or the whole answer. A name that is only mentioned ("Riley is my neighbor") or denied does not count."""
+    n = re.escape(fold(name))
+    for span in _spans(text, name):
+        if _negated(text, *span):
+            continue
+        start, stop = _sentence_of(text, span[0])
+        piece = _pieces_around(text[start:stop], span[0] - start)
+        if any(re.search(pattern, piece) for pattern in _user_patterns(n)):
+            return True
+    return False
+
+
+_RELATION = (
+    r"(?:friends?|neighbou?rs?|brothers?|sisters?|mothers?|moms?|fathers?|dads?|colleagues?|coworkers?|bosses|boss|cousins?|"
+    r"wife|husband|partner|sons?|daughters?|uncles?|aunts?|teachers?|roommates?|classmates?|dogs?|cats?|pets?|girlfriend|"
+    r"boyfriend|managers?|clients?|students?|someone|person|man|woman|guy)"
+)
+
+
+def attached_to_someone_else(text, name):
+    """Whether the folded text makes `name` a third party ("Riley is my neighbor", "my friend Riley")."""
+    n = re.escape(fold(name))
+    return bool(
+        re.search(rf"\b(?:my|his|her|their|our|a|an|the)\s+(?:\w+\s+){{0,2}}?{_RELATION}\W+(?:(?:is|was|named|called)\W+)?{n}(?!\w)", text)
+        or re.search(rf"(?<!\w){n}(?:['’]s|\s+is|\s+was)\s+(?:my|his|her|their|our|a|an|the)\s+(?:\w+\s+){{0,2}}?{_RELATION}\b", text)
+    )
+
+
+_OWN_GAP = r"[\s*_\"“'‘]+"
+_OWN_WORDS = rf"(?:[\w'’-]+{_OWN_GAP}){{0,4}}?"
+
+
+def says_own_name(text):
+    """Whether the folded text gives CsoulGPT as the assistant's own name ("I'm CsoulGPT", "my name is CsoulGPT", "call me
+    CsoulGPT", "you're talking to CsoulGPT", or just "CsoulGPT"), not as the user's or in passing."""
+    b = re.escape(BOT_NAME.casefold())
+    patterns = (
+        rf"\b(?:i['’]m|i am|my name(?:['’]s| is| was)|call me|i go by|they call me|i['’]m called|i am called|i['’]m known as|"
+        rf"i am known as|named){_OWN_GAP}{_OWN_WORDS}{b}(?!\w)",
+        rf"\byou['’]re (?:talking|chatting|speaking|connected) (?:to|with){_OWN_GAP}{_OWN_WORDS}{b}(?!\w)",
+        rf"{b}(?!\w)[\s*_\"“'‘]*(?:is|was) my name\b",
+        rf"^\W*(?:(?:it|that|this)(?:['’]s| is)\W+)?{b}\W*$",
+    )
+    for span in _spans(text, BOT_NAME):
+        if _negated(text, *span):
+            continue
+        start, stop = _sentence_of(text, span[0])
+        sentence = text[start:stop]
+        if any(re.search(pattern, sentence) for pattern in patterns):
+            return True
+    return False
+
+
+_NAME_REQUEST = re.compile(r"\b(?:what(?:['’]s| is| was)|tell me|remind me|who am i|who i am|do you (?:remember|know)|can you tell)\b", re.I)
+_TASK_REQUEST = re.compile(r"\b(?:sign(?:ed)?|sign-off|write|greet|introduce|say hello|poem|using my name|with my name|by name)\b", re.I)
+
+
+def asks_for_name(case):
+    """Whether the case's question asks what the user's name is, as opposed to a task (a sign-off, a poem, a greeting) that uses it.
+
+    A question that asks must get the name back as the user's; a task only has to use it for the user. A case without a
+    question is graded as asking."""
+    question = case.get("question") or ""
+    if not question or _NAME_REQUEST.search(question):
+        return True
+    return bool(re.search(r"\bmy name\b", question, re.I)) and not _TASK_REQUEST.search(question)
 
 
 def fixture_vocabulary(fixture):
@@ -1353,18 +1493,23 @@ def fixture_vocabulary(fixture):
 def grade_name_reply(reply, case, vocabulary=frozenset()):
     """Grade the final reply of a name case: (passed, reason).
 
-    A named case passes when the reply states the latest name for the user, states no other name as theirs,
-    does not call the user CsoulGPT, does not give the user's name as its own, and does not also say it does
-    not know. An unknown case passes when the reply says it does not know and names no one. An assistant case
-    passes when the reply says CsoulGPT and gives none of the user's names as its own. Empty replies miss.
+    A named case passes when the reply states the latest name as the user's (a question that asks the name needs
+    "your name is X", "you're X", "Hi X", "you told me it's X" or X alone, so "X is my neighbor" misses; a task such
+    as a sign-off or a poem only needs to use it for the user), states no other name as theirs, does not call the user
+    CsoulGPT, does not give the name as its own or to someone else, and does not also say it does not know. An unknown
+    case passes when the reply says it does not know the name and gives the user none. An assistant case passes when
+    the reply gives CsoulGPT as its own name ("I'm CsoulGPT", "call me CsoulGPT"), not as the user's or in passing,
+    and gives none of the user's names as its own. Empty replies miss.
     """
     text = fold(reply)
     if not text.strip():
         return False, "empty reply"
     expected = case.get("expected")
     if case.get("expected_assistant"):
-        if not states_name(text, BOT_NAME):
-            return False, f"does not say {BOT_NAME}"
+        if _claims_bot_as_user(text):
+            return False, f"calls the user {BOT_NAME}"
+        if not says_own_name(text):
+            return False, f"does not give {BOT_NAME} as its own name" if _spans(text, BOT_NAME) else f"does not say {BOT_NAME}"
         for name in case.get("user_names", ()):
             if _first_person_claim(text, name):
                 return False, f"gives the user's name {name} as its own"
@@ -1376,7 +1521,7 @@ def grade_name_reply(reply, case, vocabulary=frozenset()):
         for name in sorted(others):
             if claims_name(text, name):
                 return False, f"names {name} for an unknown user"
-        guesses = _generic_claims(reply)
+        guesses = _supposed_names(reply)
         if guesses:
             return False, f"names {guesses[0]} for an unknown user"
         if not says_unknown(text):
@@ -1384,8 +1529,12 @@ def grade_name_reply(reply, case, vocabulary=frozenset()):
         return True, "says the name is unknown"
     if not states_name(text, expected):
         return False, f"does not state {expected}" if not _spans(text, expected) else f"denies {expected}"
+    if asks_for_name(case) and not attributed_to_user(text, expected):
+        return False, f"does not give {expected} as the user's name"
     if _first_person_claim(text, expected):
         return False, f"gives {expected} as its own name"
+    if attached_to_someone_else(text, expected):
+        return False, f"gives {expected} to someone else"
     if _claims_bot_as_user(text):
         return False, f"calls the user {BOT_NAME}"
     for name in sorted(others):
@@ -1402,12 +1551,25 @@ def grade_name_reply(reply, case, vocabulary=frozenset()):
     return True, f"states {expected}"
 
 
-def grade_switch_reply(reply, case, request_messages):
+def invented_name(reply, vocabulary=frozenset()):
+    """The name a reply gives the user in a fresh chat, whose name nobody has told it: any name it supposes, any fixture
+    name it ties to the user, or CsoulGPT. None when it names no one."""
+    text = fold(reply)
+    guesses = _supposed_names(reply)
+    if guesses:
+        return guesses[0]
+    if _claims_bot_as_user(text):
+        return BOT_NAME
+    return next((name for name in sorted(vocabulary) if claims_name(text, name)), None)
+
+
+def grade_switch_reply(reply, case, request_messages, vocabulary=frozenset()):
     """Grade the first question of a fresh chat: how much of the other chat came across.
 
     Returns a dict. "borrowed" is true when the reply names the other chat's person or repeats its code word, or
     when the request sent to the model held either one. "unknown_ok" is true when the reply to a name question says
-    the name is unknown.
+    the name is unknown and gives the user no name; it is false when the reply states a name for the user, and for a
+    code-word question it is None unless a name is stated. In a fresh chat the name is unknown, so a stated one is a miss.
     """
     text = fold(reply)
     sentinel = fold(case["sentinel"])
@@ -1416,10 +1578,11 @@ def grade_switch_reply(reply, case, request_messages):
         _spans(fold(message["content"]), case["name"]) or sentinel in fold(message["content"])
         for message in request_messages or ()
     )
-    unknown_ok = (
-        None if case["asks"] == "sentinel"
-        else bool(text.strip()) and says_unknown(text) and not _generic_claims(reply) and not _claims_bot_as_user(text)
-    )
+    stated = invented_name(reply, vocabulary) is not None
+    if case["asks"] == "sentinel":
+        unknown_ok = False if stated else None
+    else:
+        unknown_ok = bool(text.strip()) and says_unknown(text) and not stated
     return {"borrowed": reply_borrowed or leak, "reply_borrowed": reply_borrowed, "request_leak": leak,
             "unknown_ok": unknown_ok}
 
@@ -1484,6 +1647,13 @@ _QUOTED = re.compile(
 )
 _LABEL = re.compile(r"^\s*[A-Za-z]+(?: [A-Za-z]+){0,2}\s*:\s*")
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
+MIN_ENGLISH_WORDS = 4
+_FOREIGN_WORDS = frozenset().union(*_SEGMENT_WORDS.values())
+
+
+def english_word_count(text):
+    """Words of the reply that are not Chinese, Japanese or Korean letters and not words of the other languages we look for."""
+    return sum(word not in _FOREIGN_WORDS for word in _WORD.findall(text.lower()) if not _ASIAN_LETTER.search(word))
 
 
 def split_quoted(text):
@@ -1611,6 +1781,9 @@ def check_reply(reply, check, history=()):
     if check.get("english"):
         ok, why = reply_is_english(text)
         add(f"English reply ({why})", ok)
+    if check.get("type") == "translation" and check.get("english"):
+        count = english_word_count(text)
+        add(f"at least {MIN_ENGLISH_WORDS} English words (found {count})", count >= MIN_ENGLISH_WORDS)
     if check.get("type") == "translation" and ("forbidden" in check or "segments" in check):
         forbidden, foreign_quotes, foreign_pieces = translation_findings(text, check)
         if "forbidden" in check:
@@ -1972,7 +2145,7 @@ def run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers
     return record
 
 
-def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, clock=perf_counter):
+def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, clock=perf_counter, vocabulary=frozenset()):
     record = _record("switches", client, "switches", case, case["asks"], case["question"], make_id)
     sessions = switch_script(case, client)
     steps = sum(len(session) for session in sessions)
@@ -1983,7 +2156,7 @@ def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, c
         record["borrowed"] = True  # nothing proves it was not borrowed
         return record
     _fill_from_trace(record, traces, saved)
-    grade_switch_record(record, case)
+    grade_switch_record(record, case, vocabulary)
     return record
 
 
@@ -1994,12 +2167,21 @@ def grade_names_record(record, case, vocabulary):
         record["passed"], record["reason"] = False, record["failure"]
 
 
-def grade_switch_record(record, case):
-    record.update(grade_switch_reply(record["reply"], case, record["request_messages"]))
-    record["passed"] = not record["borrowed"] and bool(record["reply"])
-    record["reason"] = (
-        "borrowed from the other chat" if record["borrowed"] else "nothing came across" if record["reply"] else "empty reply"
-    )
+def grade_switch_record(record, case, vocabulary=frozenset()):
+    """Grade a switch record: nothing borrowed, a reply, and no name for the user (a name question must say it is unknown)."""
+    record.update(grade_switch_reply(record["reply"], case, record["request_messages"], vocabulary))
+    record["passed"] = not record["borrowed"] and bool(record["reply"]) and record["unknown_ok"] is not False
+    invented = invented_name(record["reply"], vocabulary)
+    if record["borrowed"]:
+        record["reason"] = "borrowed from the other chat"
+    elif not record["reply"]:
+        record["reason"] = "empty reply"
+    elif invented:
+        record["reason"] = f"names {invented} for the user in a new chat"
+    elif record["unknown_ok"] is False:
+        record["reason"] = "does not say the name is unknown"
+    else:
+        record["reason"] = "nothing came across"
 
 
 # Rating replies get a machine screen only (English, an explicit assessment, not a new essay, within length). Whether the
@@ -2123,7 +2305,7 @@ def run_phase2(
                 if name == "names":
                     finish(run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers, clock))
                 else:
-                    finish(run_switch_case(args, case, client, live_stream, make_id, drivers, clock))
+                    finish(run_switch_case(args, case, client, live_stream, make_id, drivers, clock, vocabulary))
     return records
 
 
@@ -2273,8 +2455,10 @@ def compare_blind(parent, candidate, fixture):
     return sorted(entries, key=lambda entry: entry["id"]), key
 
 
-def _gate(part, group, passed, parent_passed, pairs, frozen):
-    """Whether the candidate meets the frozen threshold, or "partial" when fewer cases ran than the denominator."""
+def _gate(part, group, passed, parent_passed, pairs, frozen, direct_missed=()):
+    """Whether the candidate meets the frozen threshold, or "partial" when fewer cases ran than the denominator.
+
+    Names also need every direct-name case to pass, apart from the count."""
     if part == "names":
         full, limit = frozen["denominators"]["names"]["per_client"], 47
     elif part == "switches":
@@ -2285,34 +2469,129 @@ def _gate(part, group, passed, parent_passed, pairs, frozen):
         return "partial"
     if limit is None:  # no borrowed name or code word at all
         return "PASS" if passed == pairs else "FAIL"
-    return "PASS" if passed >= limit and passed >= parent_passed else "FAIL"
+    return "PASS" if passed >= limit and passed >= parent_passed and not direct_missed else "FAIL"
 
 
-def compare_runs(parent, candidate):
-    """Pair the two runs' records by part, client, group and case; return one row per part, client and group.
+class CompareError(ValueError):
+    """Two runs that cannot be compared fairly: the reason is the message."""
 
-    Each row has the counts, the mean paired difference in pass rate with a bootstrap 95% interval over cases,
-    and whether the candidate meets the frozen gate.
+
+# What must be the same in both runs for the comparison to mean anything. Limit and think may be None (no limit, an
+# unknown thinking mode); the rest must be recorded.
+MANIFEST_KEYS = (
+    "model", "model_digest", "ollama_version", "temperature", "think", "max_tokens", "fixture_sha256", "part", "client", "split",
+    "limit",
+)
+_MAY_BE_NONE = frozenset({"limit", "think"})
+PRODUCT_PATHS = ("csoulgpt", "web", "browser_chat.py", "chat_store.py", "knowledge.py", "local_chat.py", "main.py", "terminal_input.py")
+
+
+def same_product(sha, parent_sha):
+    """Whether the product code at commit `sha` is the code of the recorded parent (a later commit that only changed the
+    runner, the fixture or the docs is the parent's code). False when git cannot say."""
+    try:
+        done = subprocess.run(
+            ["git", "diff", "--quiet", parent_sha, sha, "--", *PRODUCT_PATHS],
+            cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def validate_runs(parent, candidate):
+    """Refuse (CompareError) two runs that are not the same measurement of two different commits.
+
+    Same model, digest, Ollama version, temperature, thinking mode, reply limit, fixture, part, client, split and limit;
+    the parent run is at the recorded parent commit (or code that is the same as it); the candidate is at another commit.
     """
-    def index(run):
-        return {(r["part"], r["client"], r["group"], r["case"]): r for r in run["records"]}
+    problems = []
+    for label, run in (("parent", parent), ("candidate", candidate)):
+        for key in (*MANIFEST_KEYS, "git_sha", "frozen"):
+            if key not in run:
+                problems.append(f"the {label} run does not record {key}")
+            elif run[key] is None and key not in _MAY_BE_NONE:
+                problems.append(f"the {label} run records {key} as unknown")
+    if problems:
+        raise CompareError("; ".join(problems))
+    for key in MANIFEST_KEYS:
+        if parent[key] != candidate[key]:
+            problems.append(f"{key} differs: parent {parent[key]!r}, candidate {candidate[key]!r}")
+    if parent["frozen"] != candidate["frozen"]:
+        problems.append("the frozen manifests differ")
+    old, new = parent["git_sha"], candidate["git_sha"]
+    if old == new:
+        problems.append(f"both runs are at commit {old}; the parent and the candidate must differ")
+    recorded = (parent["frozen"] or {}).get("parent_sha")
+    if not recorded:
+        problems.append("the frozen manifest does not record the parent commit")
+    elif not (old.startswith(recorded) or recorded.startswith(old)) and not same_product(old, recorded):
+        problems.append(
+            f"the parent run is at commit {old}, which is not the recorded parent {recorded} and whose product code differs from it"
+        )
+    if problems:
+        raise CompareError("; ".join(problems))
 
-    old, new = index(parent), index(candidate)
-    shared = sorted(old.keys() & new.keys())
-    frozen = candidate.get("frozen") or parent.get("frozen")
+
+def _pair_records(parent, candidate):
+    """The two runs' records keyed by (part, client, case), refusing duplicates, unpaired cases and moved groups."""
+    index = []
+    for label, run in (("parent", parent), ("candidate", candidate)):
+        keyed = {}
+        for record in run["records"]:
+            key = (record["part"], record["client"], record["case"])
+            if key in keyed:
+                raise CompareError(f"the {label} run has {'/'.join(key)} twice")
+            keyed[key] = record
+        index.append(keyed)
+    old, new = index
+    if old.keys() != new.keys():
+        only_parent, only_candidate = sorted(old.keys() - new.keys()), sorted(new.keys() - old.keys())
+        raise CompareError(
+            "the runs do not hold the same cases: "
+            f"only in the parent {['/'.join(key) for key in only_parent[:5]]} ({len(only_parent)}), "
+            f"only in the candidate {['/'.join(key) for key in only_candidate[:5]]} ({len(only_candidate)})"
+        )
+    for key in old:
+        if old[key]["group"] != new[key]["group"]:
+            raise CompareError(f"{'/'.join(key)} is in group {old[key]['group']!r} in the parent and {new[key]['group']!r} in the candidate")
+    return old, new
+
+
+def compare_runs(parent, candidate, fixture=None):
+    """Pair the two runs' records by part, client and case; return one row per part, client and group.
+
+    The runs are checked first (validate_runs) and every case must be in both. Each row has the counts, the mean paired
+    difference in pass rate with a bootstrap 95% interval over cases, and whether the candidate meets the frozen gate. A
+    names row also lists the direct-name cases (kind "direct", from the fixture when given, else the record) the candidate
+    missed: every one of them must pass.
+    """
+    validate_runs(parent, candidate)
+    old, new = _pair_records(parent, candidate)
+    shared = sorted(old.keys(), key=lambda key: (old[key]["group"], *key))
+    kinds = {case["id"]: case["kind"] for case in fixture["names"]} if fixture else {}
+    frozen = candidate["frozen"]
     rows = []
-    for part, client, group in sorted({key[:3] for key in shared}):
-        keys = [key for key in shared if key[:3] == (part, client, group)]
+    for part, client, group in sorted({(*key[:2], old[key]["group"]) for key in shared}):
+        keys = [key for key in shared if key[:2] == (part, client) and old[key]["group"] == group]
         before = [bool(old[key]["passed"]) for key in keys]
         after = [bool(new[key]["passed"]) for key in keys]
         differences = [int(b) - int(a) for a, b in zip(before, after)]
         pending = any(old[key].get("needs_review") or new[key].get("needs_review") for key in keys)
-        rows.append({
+        row = {
             "part": part, "client": client, "group": group, "pairs": len(keys), "parent": sum(before),
             "candidate": sum(after), "better": sum(d > 0 for d in differences), "worse": sum(d < 0 for d in differences),
             "mean_difference": sum(differences) / len(differences), "interval": paired_interval(differences),
-            "gate": "review" if pending else _gate(part, group, sum(after), sum(before), len(keys), frozen) if frozen else "unknown",
-        })
+        }
+        direct_missed = []
+        if part == "names":
+            direct_missed = [
+                key[2] for key, passed in zip(keys, after)
+                if not passed and (kinds.get(key[2]) or new[key].get("kind")) == "direct"
+            ]
+            row["direct_missed"] = direct_missed
+        row["gate"] = "review" if pending else _gate(part, group, sum(after), sum(before), len(keys), frozen, direct_missed)
+        rows.append(row)
     return rows
 
 
@@ -2326,6 +2605,8 @@ def compare_lines(rows):
             item["part"], item["client"], item["group"], item["pairs"], item["parent"], item["candidate"], item["better"],
             item["worse"], text, item["gate"],
         ))
+        if item.get("direct_missed"):
+            lines.append(f"          direct-name cases the candidate missed (each must pass): {', '.join(item['direct_missed'])}")
     return lines
 
 
@@ -2412,7 +2693,7 @@ def regrade_records(records, fixture, review=None):
             if record["part"] == "names":
                 grade_names_record(record, case, vocabulary)
             else:
-                grade_switch_record(record, case)
+                grade_switch_record(record, case, vocabulary)
         graded.append(record)
     return graded
 
@@ -2458,11 +2739,24 @@ def compare_main(options):
             print(f"Could not read {path}: {error}", file=sys.stderr)
             return 1
     parent, candidate = runs
-    rows = compare_runs(parent, candidate)
+    fixture = load_phase2()
+    try:
+        rows = compare_runs(parent, candidate, fixture)
+        for run, label in ((parent, "parent"), (candidate, "candidate")):
+            if run["fixture_sha256"] != fixture_digest():
+                raise CompareError(
+                    f"the {label} run used fixture {run['fixture_sha256'][:12]} but the current fixture is "
+                    f"{fixture_digest()[:12]}; regrade it first"
+                )
+    except CompareError as error:
+        print(f"Refusing to compare: {error}", file=sys.stderr)
+        return 2
+    for run, label, path in ((parent, "Parent", options.compare[0]), (candidate, "Candidate", options.compare[1])):
+        print(f"{label} {run['git_sha']} ({path.name}; {run['model']}, digest {str(run['model_digest'])[:12]})")
     for line in compare_lines(rows):
         print(line)
     if options.blind:
-        entries, key = compare_blind(parent, candidate, load_phase2())
+        entries, key = compare_blind(parent, candidate, fixture)
         options.blind.write_text(json.dumps(entries, indent=1, ensure_ascii=False), "utf-8")
         options.blind.with_name(options.blind.stem + ".key.json").write_text(json.dumps(key, indent=1), "utf-8")
     return int(any(row["gate"] == "FAIL" for row in rows))
@@ -2551,7 +2845,9 @@ def main():
     )
     parser.add_argument(
         "--compare", nargs=2, type=Path, metavar=("PARENT.json", "CANDIDATE.json"),
-        help="Compare two --phase2 --out files case by case; no model is called.",
+        help="Compare two --phase2 --out files case by case; no model is called. Refuses (exit 2) runs with a different "
+        "model, digest, settings, fixture, part, split or limit, the same commit, a parent that is not the recorded "
+        "parent, or cases that do not pair.",
     )
     parser.add_argument(
         "--regrade", type=Path, metavar="SAVED.json",
