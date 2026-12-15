@@ -18,8 +18,8 @@ const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter
 // Server MAX_REQUEST_BYTES is 1 MiB; the rest of the body (prompt, partial) fits in the slack.
 const HISTORY_CAP_BYTES = 900 * 1024;
 
-function buildRequestBody({prompt, history, partial, language, lookup, chat, turnId, wasLookup}) {
-  const request = {prompt, history: [], partial, language};
+function buildRequestBody({prompt, history, partial, lookup, chat, turnId, wasLookup}) {
+  const request = {prompt, history: [], partial};
   if (lookup === true) request.lookup = true;
   else if (wasLookup === true) request.was_lookup = true;  // saved as a lookup, though sent without excerpts
   if (typeof chat === 'string') request.chat = chat;  // the saved chat this turn belongs to
@@ -61,18 +61,12 @@ if (typeof module !== 'undefined') module.exports = {buildRequestBody, busyStatu
 else startChat();
 
 function startChat() {
-  const LANGUAGES = {en: ['English', 'English'], es: ['Spanish', 'Español'], zh: ['Chinese', '中文']};
-
   const chatList = document.querySelector('#chat-list');
   const thread = document.querySelector('#thread');
   const welcome = document.querySelector('#welcome');
   const scroll = document.querySelector('#scroll');
   const composer = document.querySelector('#composer');
   const input = document.querySelector('#message');
-  const languageControl = document.querySelector('.reply-language');
-  const languageButton = document.querySelector('#reply-language');
-  const languageCode = document.querySelector('#reply-language-code');
-  const languageMenu = document.querySelector('#reply-language-menu');
   const lookupButton = document.querySelector('#lookup');
   const send = document.querySelector('.send');
   const status = document.querySelector('#status');
@@ -83,113 +77,8 @@ function startChat() {
   let lookupAvailable = false;
 
   function newChat() {
-    return {turns: [], draft: '', busy: false, controller: null, language: 'en', savedId: newChatId()};
+    return {turns: [], draft: '', busy: false, controller: null, savedId: newChatId()};
   }
-
-  function languageTag(code) {
-    return code === 'zh' ? 'zh-Hans' : code;
-  }
-
-  const languageItems = Object.entries(LANGUAGES).map(([code, [name, nativeName]]) => {
-    const item = document.createElement('button');
-    item.type = 'button';
-    item.value = code;
-    item.tabIndex = -1;
-    item.setAttribute('role', 'menuitemradio');
-    const label = document.createElement('span');
-    label.textContent = name;
-    if (nativeName !== name) {
-      const native = document.createElement('span');
-      native.className = 'reply-language-native';
-      native.lang = languageTag(code);
-      native.textContent = nativeName;
-      label.append(' — ', native);
-    }
-    const check = document.createElement('span');
-    check.className = 'reply-language-check';
-    check.setAttribute('aria-hidden', 'true');
-    check.textContent = '✓';
-    item.append(label, check);
-    item.addEventListener('click', () => {
-      if (active.language !== code) {
-        active.language = code;
-        const last = active.turns.at(-1);
-        if (last?.suggest) delete last.suggest;
-        renderThread();
-      }
-      syncReplyLanguage();
-      closeLanguageMenu();
-      input.focus();
-    });
-    languageMenu.append(item);
-    return item;
-  });
-
-  function syncReplyLanguage() {
-    const code = active.language;
-    const label = 'Reply language: ' + (LANGUAGES[code]?.[0] ?? 'English');
-    languageButton.setAttribute('aria-label', label);
-    languageButton.title = label;
-    languageCode.textContent = code.toUpperCase();
-    for (const item of languageItems) {
-      item.setAttribute('aria-checked', String(item.value === code));
-    }
-  }
-
-  function openLanguageMenu() {
-    languageMenu.hidden = false;
-    languageButton.setAttribute('aria-expanded', 'true');
-    const selected = languageItems.find(item => item.value === active.language) ?? languageItems[0];
-    selected?.focus();
-  }
-
-  function closeLanguageMenu() {
-    languageMenu.hidden = true;
-    languageButton.setAttribute('aria-expanded', 'false');
-  }
-
-  languageButton.addEventListener('click', () => {
-    if (languageMenu.hidden) openLanguageMenu();
-    else {
-      closeLanguageMenu();
-      languageButton.focus();
-    }
-  });
-
-  languageButton.addEventListener('keydown', event => {
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-      event.preventDefault();
-      openLanguageMenu();
-    }
-  });
-
-  languageMenu.addEventListener('keydown', event => {
-    const index = languageItems.indexOf(event.target);
-    const length = languageItems.length;
-    let next;
-    switch (event.key) {
-      case 'ArrowUp': next = (index + length - 1) % length; break;
-      case 'ArrowDown': next = (index + 1) % length; break;
-      case 'Home': next = 0; break;
-      case 'End': next = length - 1; break;
-      case 'Escape':
-        event.preventDefault();
-        closeLanguageMenu();
-        languageButton.focus();
-        return;
-      case 'Tab':
-        closeLanguageMenu();
-        languageButton.focus();
-        return;
-      default: return;
-    }
-    event.preventDefault();
-    languageItems[next].focus();
-  });
-
-  document.addEventListener('click', event => {
-    if (!languageMenu.hidden && !languageControl.contains(event.target)) closeLanguageMenu();
-  });
 
   function hideSidebar() {
     document.body.classList.remove('sidebar-open');
@@ -203,7 +92,6 @@ function startChat() {
   function selectChat(chat) {
     active = chat;
     input.value = chat.draft;
-    closeLanguageMenu();
     hideSidebar();
     render();
     scroll.scrollTop = scroll.scrollHeight;
@@ -333,7 +221,7 @@ function startChat() {
       user.textContent = turn.prompt;
       const reply = document.createElement('article');
       reply.className = 'assistant';
-      reply.lang = languageTag(turn.language);
+      reply.lang = 'en';
       reply.setAttribute('aria-label', 'CsoulGPT reply');
       const text = turn.answer + (turn.stream ? (turn.answer ? '\n' : '') + turn.stream : '');
       if (chat.busy && turn === last) {
@@ -355,41 +243,14 @@ function startChat() {
           note.textContent = turn.note;
           reply.append(note);
         }
-        let restartLanguage;
         if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
           const retry = turn.error || !turn.answer;
-          if (!retry && chat.language !== turn.language) {
-            const code = restartLanguage = chat.language;
-            reply.append(messageAction(`Reply in ${LANGUAGES[code][0]}`, () => restartReply(chat, turn, code)));
-          } else {
-            reply.append(messageAction(retry ? 'Retry' : 'Continue', () => {
-              if (retry) turn.language = chat.language;
-              requestReply(chat, turn);
-            }));
-          }
-        }
-        if (turn === last && turn.answer && !turn.error && turn.suggest && turn.suggest !== restartLanguage) {
-          const code = turn.suggest;
-          reply.append(messageAction(`Reply in ${LANGUAGES[code][0]} instead?`, () => restartReply(chat, turn, code)));
+          reply.append(messageAction(retry ? 'Retry' : 'Continue', () => requestReply(chat, turn)));
         }
       }
       thread.append(user, reply);
     }
     if (nearBottom) scroll.scrollTop = scroll.scrollHeight;
-  }
-
-  async function restartReply(chat, turn, code) {
-    if (chat.busy) return;
-    const {answer, language, truncated, stopped, suggest, note, sources, withoutExcerpts} = turn;
-    chat.language = turn.language = code;
-    turn.answer = '';
-    await requestReply(chat, turn);
-    if (turn.answer) return;
-    // Keep the original reply when the new one fails or is stopped before any text.
-    Object.assign(turn, {answer, language, truncated, stopped, note, sources, notice: turn.error || 'Reply stopped.', error: ''});
-    if (withoutExcerpts) turn.withoutExcerpts = true;
-    if (suggest) turn.suggest = suggest;
-    if (active === chat) render();
   }
 
   function syncComposer() {
@@ -402,7 +263,7 @@ function startChat() {
     send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
     const last = active.turns.at(-1);
     if (active.busy) status.textContent = busyStatus(last?.compacting);
-    else status.textContent = last?.error || last?.notice ||
+    else status.textContent = last?.error ||
       (last?.stopped ? 'Reply stopped.' : last?.truncated ? 'Reply reached the token limit.' : '');
   }
 
@@ -410,20 +271,17 @@ function startChat() {
     renderSidebar();
     renderThread();
     syncComposer();
-    syncReplyLanguage();
   }
 
   function appendSegment(turn, segment) {
     if (segment) turn.answer = turn.answer ? turn.answer + '\n' + segment : segment;
   }
 
-  async function requestReply(chat, turn, {allowSuggestion = false} = {}) {
+  async function requestReply(chat, turn) {
     if (chat.busy) return;
     chat.busy = true;
     const controller = new AbortController();
     chat.controller = controller;
-    delete turn.suggest;
-    delete turn.notice;
     turn.stopped = false;
     turn.truncated = false;
     turn.error = '';
@@ -447,7 +305,7 @@ function startChat() {
       // A reply that was retried without excerpts continues without them too.
       const lookup = turn.lookup && !(turn.answer && turn.withoutExcerpts);
       const body = buildRequestBody({
-        prompt: turn.prompt, history, partial: turn.answer || null, language: turn.language, lookup, chat: chat.savedId, turnId: turn.id, wasLookup: Boolean(turn.lookup),
+        prompt: turn.prompt, history, partial: turn.answer || null, lookup, chat: chat.savedId, turnId: turn.id, wasLookup: Boolean(turn.lookup),
       });
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -482,11 +340,6 @@ function startChat() {
               appendSegment(turn, segment);
               turn.truncated = Boolean(event.truncated);
               if (typeof event.chat === 'string') chat.savedId = event.chat;
-              const {suggest} = event;
-              if (allowSuggestion && chat.language === turn.language && typeof suggest === 'string' &&
-                  Object.hasOwn(LANGUAGES, suggest) && suggest !== turn.language) {
-                turn.suggest = suggest;
-              }
               finished = true;
               break;
             }
@@ -525,7 +378,7 @@ function startChat() {
       chat.busy = false;
       if (active === chat) {
         render();
-        if (!languageControl.contains(document.activeElement)) input.focus();
+        input.focus();
       }
     }
   }
@@ -552,11 +405,11 @@ function startChat() {
     if (!prompt || active.busy) return;
     if (!active.turns.length) chats.unshift(active);
     const turn = {
-      id: newTurnId(), prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', language: active.language, lookup,
+      id: newTurnId(), prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', lookup,
     };
     active.turns.push(turn);
     active.draft = input.value = '';
-    requestReply(active, turn, {allowSuggestion: true});
+    requestReply(active, turn);
   }
 
   composer.addEventListener('submit', event => {

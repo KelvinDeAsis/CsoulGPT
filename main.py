@@ -1,4 +1,4 @@
-"""Local conversation through Ollama, in English unless another reply language is chosen."""
+"""Local conversation through Ollama, always in English."""
 
 import argparse
 import math
@@ -7,7 +7,7 @@ import sys
 import chat_store
 from knowledge import find_pack, pack_status
 from local_chat import (
-    APPROVED_LANGUAGES, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, RERANK_ENV, chat, check_ollama,
+    ENGLISH_ONLY, ChatError, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, MAX_REPLY_TOKENS, RERANK_ENV, chat, check_ollama,
     SummaryCache, ollama_endpoint, rerank_model, rerank_setup, supports_thinking,
 )
 from terminal_input import MAX_STDIN_BYTES, read_stdin
@@ -33,6 +33,7 @@ def show_saved_chats(args):
             return 2
         elif args.action == "show":
             saved = chat_store.load_chat(directory, args.id)
+            # New chats are saved as "en"; an old chat shows the reply language it was saved with.
             print(f"{saved['id']}  {saved.get('model')}  {saved.get('language')}  {saved.get('created')}")
             for message in saved["messages"]:
                 print(f"{'You' if message.get('role') == 'user' else 'Bot'}> {message.get('content')}")
@@ -61,11 +62,10 @@ def main():
     )
     source.add_argument(
         "--replay", metavar="ID",
-        help="Send the messages of a saved chat again, in order, with its model and language (see the chats command).",
+        help="Send the messages of a saved chat again, in order, with its model (see the chats command).",
     )
-    conversation.add_argument(
-        "--language", choices=APPROVED_LANGUAGES, help="Reply language (default: en, or the replayed chat's).",
-    )
+    # Removed: CsoulGPT replies in English only. Still accepted, so an old command line prints a note instead of failing.
+    conversation.add_argument("--language", nargs="?", const="", help=argparse.SUPPRESS)
     conversation.add_argument(
         "--lookup", action="store_true",
         help="Look the --prompt or --stdin message up in the offline knowledge pack before replying.",
@@ -76,8 +76,8 @@ def main():
     saved_chats.add_argument("--chats", metavar="PATH", help=CHATS_HELP)
     browser = subcommands.add_parser("web", help="Open CsoulGPT in a local browser.")
     browser.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser.")
-    # The browser sends its own language with each request, and takes no piped message.
-    browser.set_defaults(language="en", stdin=False, lookup=False)
+    # The browser takes no piped message.
+    browser.set_defaults(stdin=False, lookup=False)
     for command in (conversation, browser):
         command.add_argument("--model", help=f"Ollama model (default: {DEFAULT_MODEL}, or the replayed chat's).")
         command.add_argument("--chats", metavar="PATH", help=CHATS_HELP)
@@ -107,6 +107,8 @@ def main():
             help="Use the model's thinking mode: auto follows Ollama's reported capabilities (default: %(default)s).",
         )
     args = parser.parse_args()
+    if getattr(args, "language", None) is not None:
+        print(ENGLISH_ONLY.format("--language"), file=sys.stderr)
     if args.command == "chats":
         return show_saved_chats(args)
     # A one-shot message leaves no file, so scripts and evaluations are not logged.
@@ -121,15 +123,10 @@ def main():
             return 1
         if args.model is None:
             args.model = replayed.get("model")
-        if args.language is None and replayed.get("language") in APPROVED_LANGUAGES:
-            args.language = replayed["language"]
-        args.language = args.language or "en"
-        args.replay_lines = chat_store.replay_inputs(replayed, args.language)
+        args.replay_lines = chat_store.replay_inputs(replayed)
         args.replay_of = replayed["id"]
     if args.model is None:
         args.model = DEFAULT_MODEL
-    if args.language is None:
-        args.language = "en"
     if args.lookup and args.prompt is None and not args.stdin:
         parser.error("--lookup needs --prompt or --stdin")
     args.pack = find_pack(args.pack)

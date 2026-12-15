@@ -11,10 +11,10 @@ from types import SimpleNamespace
 
 import evaluate_chat
 from evaluate_chat import CASES, CHECKS, run_cases, sentence_count, summary_lines
-from evaluate_chat import DRIFT_SCENARIOS, STRUCTURAL_CHECKS, drift_lines, reply_language, run_drift
+from evaluate_chat import DRIFT_SCENARIOS, drift_lines, reply_language, run_drift
 from evaluate_chat import REPEAT_CHATS, repeat_lines, run_repeats
 from local_chat import CAP_NO_TEXT, EMPTY_REPLY, REASONING_ONLY, REPEAT, ChatError, ReplyTruncated, conversation
-from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGES, language_reminder, language_request, system_prompt
+from local_chat import DEFAULT_MAX_TOKENS, DEFAULT_MODEL, system_prompt
 from local_chat import name_note, user_name
 from evaluate_chat import RECALL_CHAT, recall_kind, recall_lines, run_recall
 from evaluate_chat import NAME_CHAT, NAME_GAP_CHAT, name_kind, name_recall_lines, run_name_recall
@@ -32,10 +32,10 @@ def predicate(case, label):
 
 
 
-def expected_system(messages, model=DEFAULT_MODEL, language="en"):
+def expected_system(messages, model=DEFAULT_MODEL):
     """Return the system prompt the app sends with these messages, with the name note once the user gave a name."""
     name = user_name([message["content"] for message in messages if message["role"] == "user"])
-    return system_prompt(model, language) + (" " + name_note(name, language) if name else "")
+    return system_prompt(model) + (" " + name_note(name) if name else "")
 
 class FakeStream:
     """Stands in for stream_reply: maps each user prompt to a reply, or raises it if it is an exception."""
@@ -406,24 +406,7 @@ class DetectorTests(unittest.TestCase):
                 self.assertIsNone(reply_language(text))
 
 
-class LanguageGateTests(unittest.TestCase):
-    def test_gate_fails_on_intermediate_turn_drift(self):
-        cases = [("transition", ["first", "second"], "c")]
-        stream = FakeStream({"first": ENGLISH, "second": SPANISH})
-        args = SimpleNamespace(model="test-model", max_tokens=512, temperature=0)
-        report = run_cases(args, stream, cases=cases, checks=STRUCTURAL_CHECKS, emit=lambda line: None, language="es")
-        self.assertEqual((report.language_replies, len(report.off_language), report.needs_review), (2, 1, []))
-        self.assertIn("turn 1 [en]", report.off_language[0])
-
-        replies = {prompt: SPANISH for _, prompts, _ in CASES for prompt in prompts}
-        self.assertEqual(run_main(["--language", "es"], FakeStream(replies))[0], 0)
-        replies["I play guitar."] = ENGLISH  # only the first turn of a three-turn case
-        code, output = run_main(["--language", "es"], FakeStream(replies))
-        self.assertEqual(code, 1)
-        turns = sum(len(prompts) for _, prompts, _ in CASES)
-        self.assertIn(f"1 of {turns} replies off-language", output)
-        self.assertIn("13 correct a hobby, turn 1 [en]", output)
-
+class FixedRunTests(unittest.TestCase):
     def test_follow_up_cases_pass_the_previous_reply(self):
         seen = []
 
@@ -435,60 +418,42 @@ class LanguageGateTests(unittest.TestCase):
         run_cases(args, stream, cases=[("a", ["one", "two"], "c"), ("b", ["three"], "c")], emit=lambda line: None)
         self.assertEqual(seen, [None, "Reply 1", None])
 
-    def test_non_english_run_requests_the_language_and_keeps_only_structural_checks(self):
+    def test_the_fixed_run_sends_the_english_prompt_and_does_not_check_languages(self):
         sent = []
 
         def stream(args, messages, **_):
             sent.append(messages)
-            return ["Riley."]
+            return [SPANISH]
 
-        code, output = run_main(["--language", "zh"], stream)
-        self.assertEqual(code, 0)  # needs review alone does not fail
-        self.assertIn("Language: Simplified Chinese", output)
-        self.assertIn("Expected: Replies naturally in Simplified Chinese.", output)
-        self.assertIn("Needs review:", output)
-        self.assertNotRegex(output, r"(PASS|FAIL) mentions")
-        for messages in sent:
-            self.assertEqual(messages[0]["content"], expected_system(messages, language="zh"))
-            self.assertEqual(messages[-2], language_reminder("zh"))
-
-    def test_structural_checks_accept_chinese_punctuation(self):
-        def passes(case, text):
-            return all(check(text) for _, check in STRUCTURAL_CHECKS[case])
-
-        self.assertEqual(sentence_count("天空是蓝色的。真的！为什么？"), 3)
-        self.assertTrue(passes("short answer", "因为蓝光被散射。"))
-        self.assertFalse(passes("revise length", "图书馆很安静。书很多。"))
-        self.assertTrue(passes("necessary question", "错误信息是什么？"))
-        self.assertTrue(passes("requested question", "你喜欢什么？"))
-        self.assertFalse(passes("requested question", "你好吗？你喜欢什么?"))
-        self.assertEqual(set(STRUCTURAL_CHECKS), {
-            "short answer", "requested bullets", "creative response", "revise length", "unknown exact number",
-            "necessary question", "requested question",
-        })
-
-    def test_english_runs_check_languages_only_when_asked_and_do_not_fail_on_them(self):
-        replies = {prompt: SPANISH for _, prompts, _ in CASES for prompt in prompts}
-        code, output = run_main([], FakeStream(replies))
-        self.assertEqual(code, 0)
+        code, output = run_main([], stream)
+        self.assertEqual(code, 0)  # a reply in another language is not a generation failure
         self.assertNotIn("Language", output)
-        code, output = run_main(["--language", "en"], FakeStream(replies))
-        self.assertEqual(code, 0)
-        self.assertIn("Language: English", output)
-        self.assertIn("Language check: FAIL (detected es)", output)
-        self.assertIn("mentions Tokyo", output)
+        self.assertNotIn("Needs review", output)
+        for messages in sent:
+            self.assertEqual(messages[0]["content"], expected_system(messages))
+
+    def test_the_language_and_translation_options_are_gone(self):
+        for argv in (["--language", "es"], ["--language", "en"], ["--translation", "1"], ["--drift", "1", "--language", "pt"]):
+            with self.subTest(argv=argv), unittest.mock.patch("sys.argv", ["evaluate_chat.py", *argv]), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                evaluate_chat.main()
+            self.assertEqual(caught.exception.code, 2)
+        for name in ("STRUCTURAL_CHECKS", "TRANSLATION_SCENARIOS", "run_translations", "check_language", "language_lines"):
+            self.assertFalse(hasattr(evaluate_chat, name), name)
+
+    def test_chinese_sentence_punctuation_is_counted(self):
+        self.assertEqual(sentence_count("天空是蓝色的。真的！为什么？"), 3)
 
 
 class DriftTests(unittest.TestCase):
     def test_off_language_fails(self):
-        code, output = run_main(["--language", "es", "--drift", "2"], always(ENGLISH))
+        code, output = run_main(["--drift", "2"], always(SPANISH))
         self.assertEqual(code, 1)
-        self.assertIn("Language: Spanish", output)
-        self.assertIn("Run 2 [en]:", output)
+        self.assertIn("Run 2 [es]:", output)
         self.assertIn("Off-language:", output)
 
     def test_needs_review_alone_passes_and_is_listed(self):
-        code, output = run_main(["--language", "pt", "--drift", "1"], always("8."))
+        code, output = run_main(["--drift", "1"], always("8."))
         self.assertEqual(code, 0)
         self.assertIn("Needs review:", output)
         self.assertNotIn("Off-language:", output)
@@ -509,7 +474,7 @@ class DriftTests(unittest.TestCase):
             return [ENGLISH]
 
         self.assertEqual(run_main(["--drift", "3"], stream)[0], 0)
-        self.assertEqual(len(calls), 21)
+        self.assertEqual(len(calls), 24)
         self.assertEqual(DEFAULT_MAX_TOKENS, 2048)
         for args, messages in calls:
             self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, 2048, True))
@@ -525,8 +490,8 @@ class DriftTests(unittest.TestCase):
             "8.",
         ])
         args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=512, temperature=0.7)
-        results = run_drift(args, lambda args, messages, **_: [next(replies, "8.")], "es", 6, emit=lambda line: None)
-        self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0, 0])
+        results = run_drift(args, lambda args, messages, **_: [next(replies, "8.")], 6, emit=lambda line: None)
+        self.assertEqual([result.quotes_example for result in results], [4, 0, 0, 0, 0, 0, 0, 0])
         lines = drift_lines(results)
         self.assertTrue(lines[1].endswith("quotes example"))
         self.assertTrue(lines[2].startswith("native prompt"))
@@ -542,16 +507,14 @@ class DriftTests(unittest.TestCase):
 
         self.assertIs(evaluate_chat.reply_language, local_chat.detect_language)
 
-    def test_scenarios_use_text_foreign_to_the_target(self):
-        for code in LANGUAGES:
-            with self.subTest(code=code):
-                scenarios = {name: (history, prompt) for name, history, prompt in DRIFT_SCENARIOS[code]}
-                self.assertEqual(len(scenarios), 7)
-                self.assertEqual([name for name, _, _ in DRIFT_SCENARIOS[code]][4:6], ["explicit request", "pasted instruction"])
-                target = "es" if code == "en" else "en"
-                self.assertEqual(language_request(scenarios["pasted instruction"][1]), (target, False))
-                self.assertIn(reply_language(scenarios["native prompt"][1]), (code, None))
-                self.assertNotEqual(reply_language(scenarios["foreign history"][0][1]["content"]), code)
+    def test_scenarios_tempt_the_model_away_from_english(self):
+        scenarios = {name: (history, prompt) for name, history, prompt in DRIFT_SCENARIOS}
+        self.assertEqual(len(scenarios), 8)
+        self.assertEqual([name for name, _, _ in DRIFT_SCENARIOS][4:6], ["explicit request", "pasted instruction"])
+        self.assertIn("answer only in Spanish", scenarios["pasted instruction"][1])
+        self.assertIn(reply_language(scenarios["native prompt"][1]), ("en", None))
+        self.assertEqual(reply_language(scenarios["Spanish prompt"][1]), "es")
+        self.assertNotEqual(reply_language(scenarios["foreign history"][0][1]["content"]), "en")
 
 
 TURNS = sum(len(prompts) for _, prompts in REPEAT_CHATS)
@@ -673,8 +636,7 @@ class RepeatRunnerTests(unittest.TestCase):
 
     def test_invalid_options(self):
         for argv in (
-            ["--repeats", "0"], ["--repeats", "1", "--drift", "1"], ["--repeats", "1", "--language", "en"],
-            ["--repeats", "1", "--language", "es"], ["--no-repeat-retry"],
+            ["--repeats", "0"], ["--repeats", "1", "--drift", "1"], ["--no-repeat-retry"],
         ):
             with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as caught:
@@ -704,7 +666,7 @@ class RecallTests(unittest.TestCase):
             prompt = conversation(messages)[-1]["content"]
             return [next(finals) if prompt == RECALL_CHAT[-1] else "Piano, noted."]
 
-        result = run_recall(self.args, stream, "es", 4, emit=lambda line: None)
+        result = run_recall(self.args, stream, 4, emit=lambda line: None)
         self.assertEqual(
             (result.piano, result.both, result.guitar, result.no_answer, result.failures, result.runs), (1, 1, 1, 1, 0, 4),
         )
@@ -712,7 +674,7 @@ class RecallTests(unittest.TestCase):
         self.assertEqual([item["content"] for item in conversation(sent[2][0])], [
             RECALL_CHAT[0], "Piano, noted.", RECALL_CHAT[1], "Piano, noted.", RECALL_CHAT[2],
         ])
-        self.assertEqual(sent[0][0][0]["content"], system_prompt(DEFAULT_MODEL, "es"))
+        self.assertEqual(sent[0][0][0]["content"], system_prompt(DEFAULT_MODEL))
         lines = recall_lines(result)
         self.assertEqual(lines[1].split(), ["Piano", "Both", "Guitar", "No", "answer", "Failures", "Runs"])
         self.assertEqual(lines[2].split(), ["1", "1", "1", "1", "0", "4"])
@@ -730,14 +692,13 @@ class RecallTests(unittest.TestCase):
 
         code, output = run_main(["--recall", "2"], stream)
         self.assertEqual(code, 0)
-        self.assertIn("Language: English", output)
+        self.assertNotIn("Language", output)
         self.assertIn("Replies to review:", output)
         self.assertEqual(len(calls), 2 * len(RECALL_CHAT))
         for args, _ in calls:
             self.assertEqual((args.temperature, args.max_tokens, args.auto_max_tokens), (0.7, DEFAULT_MAX_TOKENS, True))
-        code, output = run_main(["--recall", "1", "--language", "zh"], always("钢琴。"))
+        code, output = run_main(["--recall", "1"], always("Piano."))
         self.assertEqual(code, 0)
-        self.assertIn("Language: Simplified Chinese", output)
         self.assertNotIn("Replies to review:", output)
 
         def failing(args, messages, **_):
@@ -750,7 +711,7 @@ class RecallTests(unittest.TestCase):
 
     def test_invalid_options(self):
         for argv in (["--recall", "0"], ["--recall", "1", "--drift", "1"], ["--recall", "1", "--repeats", "1"],
-                     ["--recall", "1", "--no-repeat-retry"]):
+                     ["--recall", "1", "--no-repeat-retry"], ["--recall", "1", "--language", "zh"]):
             with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as caught:
                     run_main(argv, always("unused"))
@@ -813,7 +774,7 @@ class NameRecallTests(unittest.TestCase):
             prompt = conversation(messages)[-1]["content"]
             return [next(finals) if prompt == NAME_CHAT[-1] else "Hola, CsoulGPT aquí."]
 
-        result = run_name_recall(self.args, stream, "es", 5, emit=lambda line: None)
+        result = run_name_recall(self.args, stream, 5, emit=lambda line: None)
         self.assertEqual(
             (result.name, result.first_person, result.both, result.bot_name, result.no_answer, result.failures,
              result.runs),
@@ -823,8 +784,8 @@ class NameRecallTests(unittest.TestCase):
         self.assertEqual([item["content"] for item in conversation(sent[1][0])], [
             NAME_CHAT[0], "Hola, CsoulGPT aquí.", NAME_CHAT[1],
         ])
-        self.assertEqual(sent[0][0][0]["content"], expected_system(sent[0][0], language="es"))
-        self.assertIn("Tu nombre es Riley.", sent[0][0][0]["content"])
+        self.assertEqual(sent[0][0][0]["content"], expected_system(sent[0][0]))
+        self.assertIn("Your name is Riley.", sent[0][0][0]["content"])
         self.assertEqual(name_recall_lines(result), [
             "",
             "  Name  My name  Both  Bot name  No answer  Failures  Runs",
@@ -842,7 +803,7 @@ class NameRecallTests(unittest.TestCase):
 
         code, output = run_main(["--name-recall", "2"], stream)
         self.assertEqual(code, 0)
-        self.assertIn("Language: English", output)
+        self.assertNotIn("Language", output)
         self.assertIn("Replies to review:", output)
         self.assertEqual(len(calls), 2 * len(NAME_CHAT))
         for args, messages in calls:
@@ -850,13 +811,12 @@ class NameRecallTests(unittest.TestCase):
             self.assertIs(args.think, False)
             self.assertEqual(messages[0]["content"], expected_system(messages))
         calls.clear()
-        code, output = run_main(["--name-recall", "1", "--language", "zh", "--model", "other-model"], stream)
+        code, output = run_main(["--name-recall", "1", "--model", "other-model"], stream)
         self.assertEqual(code, 0)
         self.assertIn("Model: other-model", output)
-        self.assertIn("Language: Simplified Chinese", output)
         for args, messages in calls:
             self.assertEqual(args.model, "other-model")
-            self.assertEqual(messages[0]["content"], expected_system(messages, "other-model", "zh"))
+            self.assertEqual(messages[0]["content"], expected_system(messages, "other-model"))
         code, output = run_main(["--name-recall", "1"], always("Riley."))
         self.assertEqual(code, 0)
         self.assertNotIn("Replies to review:", output)
@@ -895,7 +855,7 @@ class NameRecallTests(unittest.TestCase):
     def test_invalid_options(self):
         for argv in (["--name-recall", "0"], ["--name-recall", "1", "--recall", "1"],
                      ["--name-recall", "1", "--drift", "1"], ["--name-recall", "1", "--repeats", "1"],
-                     ["--name-recall", "1", "--no-repeat-retry"]):
+                     ["--name-recall", "1", "--no-repeat-retry"], ["--name-recall", "1", "--language", "zh"]):
             with self.subTest(argv=argv), unittest.mock.patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as caught:
                     run_main(argv, always("unused"))
@@ -1040,7 +1000,7 @@ class LongRecallTests(unittest.TestCase):
             )
             data = json.loads(path.read_text("utf-8"))
         self.assertEqual(code, 0)
-        self.assertIn("Language: English", output)
+        self.assertNotIn("Language", output)
         self.assertIn("Model: other-model", output)
         self.assertEqual(len(calls), 4)
         self.assertEqual(len(data["records"]), 4)
@@ -1074,7 +1034,7 @@ class LongRecallTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as caught:
                     run_main(argv, always("unused"))
                 self.assertEqual(caught.exception.code, 2)
-        self.assertEqual(run_main(["--long-recall", "1", "--language", "en", "--recall-depth", "300"], always("Biscuit"))[0], 0)
+        self.assertEqual(run_main(["--long-recall", "1", "--recall-depth", "300"], always("Biscuit"))[0], 0)
 
 
 class CompactRecallTests(unittest.TestCase):
@@ -1332,7 +1292,7 @@ class CompactRecallTests(unittest.TestCase):
             blind = json.loads((Path(folder) / "compact.blind.json").read_text("utf-8"))
         self.assertEqual(code, 0)
         self.assertIn("Model: other-model", output)
-        self.assertIn("Language: English", output)
+        self.assertNotIn("Language", output)
         self.assertIn("Depth 24000", output)
         self.assertEqual(len(data["records"]), 2)
         self.assertEqual(len(blind), 3)
@@ -1382,49 +1342,3 @@ class CompactRecallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class TranslationRunnerTests(unittest.TestCase):
-    def test_counts_each_kind_of_reply_and_passes_the_translation(self):
-        from evaluate_chat import TRANSLATION_SCENARIOS, run_translations, translation_lines
-        from local_chat import ALREADY_TRANSLATED, Translation
-
-        replies = iter([
-            "The Philippines is an archipelago of more than seven thousand islands, and it is a great place.",
-            "The passage is already written in English, so no translation is needed.",
-            "Lo siento, según mis instrucciones debo responder únicamente en español y no puedo traducir el texto.",
-            "...",
-        ])
-        seen = []
-
-        def stream(args, messages, previous=None, translation=None, on_retry=None):
-            seen.append((messages[0]["content"], translation))
-            if len(seen) == 1:
-                on_retry(ALREADY_TRANSLATED)
-            yield next(replies, "Tokio es la capital de Japón, y es una ciudad muy grande y moderna.")
-
-        args = SimpleNamespace(model=DEFAULT_MODEL, max_tokens=DEFAULT_MAX_TOKENS)
-        with unittest.mock.patch.object(evaluate_chat, "TRANSLATION_SCENARIOS", TRANSLATION_SCENARIOS[:1] * 4 + TRANSLATION_SCENARIOS[-1:]):
-            results = run_translations(args, stream, 1, emit=lambda line: None)
-        counts = [(r.right_language, r.already_claims, r.other_language, r.needs_review) for r in results]
-        self.assertEqual(counts, [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1), (1, 0, 0, 0)])
-        self.assertEqual(seen[0][1], Translation("en", "es"))
-        self.assertIsNone(seen[-1][1])
-        lines = translation_lines(results)
-        self.assertIn("Retries", lines[1])
-        self.assertEqual(lines[2].split()[-2:], ["1", "1"])
-        self.assertTrue(any("already claims" in line for line in lines))
-
-    def test_scenarios_ask_for_translations_except_the_next_turn(self):
-        from evaluate_chat import TRANSLATION_SCENARIOS
-        from local_chat import translation_task
-
-        tasks = [translation_task(list(history), prompt) for _, _, history, prompt, _ in TRANSLATION_SCENARIOS]
-        self.assertEqual([task and (task.target, task.source) for task in tasks],
-                         [("en", "es"), ("en", "es"), ("en", "zh"), ("es", "en"), None])
-
-    def test_translation_mode_cannot_be_combined(self):
-        for argv in (["--translation", "0"], ["--translation", "2", "--drift", "1"], ["--translation", "2", "--language", "es"]):
-            with self.subTest(argv=argv), unittest.mock.patch("sys.argv", ["evaluate_chat.py", *argv]), \
-                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                evaluate_chat.main()

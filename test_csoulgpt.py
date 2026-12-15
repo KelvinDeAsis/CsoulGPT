@@ -32,11 +32,10 @@ class CompatibilityModuleTests(unittest.TestCase):
         self.assertIs(local_chat.stream_reply, original)
 
     def test_patching_a_shared_constant_changes_the_terminal_and_the_core(self):
-        with patch("local_chat.APPROVED_LANGUAGES", ("en", "es", "zh", "pt")):
-            self.assertEqual(csoulgpt.language.suggested_language("Olá, você está bem? Eu estou muito bem.", "en"), "pt")
-            self.assertIn("pt", csoulgpt.terminal.APPROVED_LANGUAGES)
-        self.assertEqual(csoulgpt.language.APPROVED_LANGUAGES, ("en", "es", "zh"))
-        self.assertIsNone(csoulgpt.language.suggested_language("Olá, você está bem? Eu estou muito bem.", "en"))
+        with patch("local_chat.TAGALOG_WORDS", frozenset({"hello", "there"})):
+            self.assertTrue(csoulgpt.language.has_tagalog_words("hello there"))
+            self.assertIs(csoulgpt.language.TAGALOG_WORDS, local_chat.TAGALOG_WORDS)
+        self.assertFalse(csoulgpt.language.has_tagalog_words("hello there"))
 
     def test_deleting_a_name_from_local_chat_leaves_the_package_intact(self):
         original = local_chat.stream_reply

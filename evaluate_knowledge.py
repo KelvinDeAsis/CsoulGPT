@@ -441,7 +441,7 @@ def _answer(args, stream, db, item, condition):
     if condition == "lookup":
         start = perf_counter()  # the app searches while the user waits
         messages, passages = lookup_messages(
-            [], question, args.max_tokens, search(db, question, 3), model=args.model, language="en",
+            [], question, args.max_tokens, search(db, question, 3), model=args.model,
         )
     elif condition in RERANK_CONDITIONS:
         embed = getattr(args, "embed", None)
@@ -456,9 +456,9 @@ def _answer(args, stream, db, item, condition):
             db, question, embed, 3, method=getattr(args, "method", RERANK_METHOD), rrf_k=getattr(args, "rrf_k", RRF_K),
             min_similarity=cutoff, **options,
         )
-        messages, passages = lookup_messages([], question, args.max_tokens, found, model=args.model, language="en")
+        messages, passages = lookup_messages([], question, args.max_tokens, found, model=args.model)
     else:
-        messages = chat_messages([], question, args.max_tokens, model=args.model, language="en")
+        messages = chat_messages([], question, args.max_tokens, model=args.model)
     if condition in ("retrieval", "retrieval-open"):
         passages = search(db, question, args.k)
     elif condition == "oracle":
@@ -475,7 +475,7 @@ def _answer(args, stream, db, item, condition):
     if condition in RETRY_CONDITIONS and passages:
         # As in the app: a reply that only says the excerpts do not answer is retried once without them.
         retry = {
-            "without_excerpts": chat_messages([], question, args.max_tokens, model=args.model, language="en"),
+            "without_excerpts": chat_messages([], question, args.max_tokens, model=args.model),
             "on_retry": retries.append,
         }
     if start is None:

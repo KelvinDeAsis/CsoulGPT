@@ -1,0 +1,71 @@
+{
+ "format": "csoulgpt-chat",
+ "version": 1,
+ "id": "20261201-101500-5ba15f",
+ "title": "Hola, ¿cómo estás?",
+ "created": "2026-12-01T10:15:00Z",
+ "updated": "2026-12-01T10:19:42Z",
+ "source": "terminal",
+ "model": "lfm2.5:8b",
+ "language": "es",
+ "settings": {
+  "temperature": 0.7,
+  "max_tokens": 2048,
+  "think": false
+ },
+ "replay_of": null,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hola, ¿cómo estás?",
+   "time": "2026-12-01T10:15:00Z",
+   "language": "es",
+   "lookup": false
+  },
+  {
+   "role": "assistant",
+   "content": "¡Muy bien, gracias! ¿Y tú?",
+   "time": "2026-12-01T10:15:00Z",
+   "truncated": false
+  },
+  {
+   "role": "user",
+   "content": "Tell me one fact about the moon.",
+   "time": "2026-12-01T10:16:30Z",
+   "language": "en",
+   "lookup": false
+  },
+  {
+   "role": "assistant",
+   "content": "The moon is slowly drifting away from Earth, about 3.8 centimeters each year.",
+   "time": "2026-12-01T10:16:30Z",
+   "truncated": false
+  },
+  {
+   "role": "user",
+   "content": "¿Cuántas letras tiene tu última respuesta?",
+   "time": "2026-12-01T10:17:10Z",
+   "language": "es",
+   "lookup": false
+  },
+  {
+   "role": "assistant",
+   "content": "62 letras.",
+   "time": "2026-12-01T10:17:10Z",
+   "truncated": false
+  },
+  {
+   "role": "user",
+   "content": "bicycles",
+   "time": "2026-12-01T10:19:42Z",
+   "language": "es",
+   "lookup": true
+  },
+  {
+   "role": "assistant",
+   "content": "Una bicicleta es un vehículo de dos ruedas.",
+   "time": "2026-12-01T10:19:42Z",
+   "truncated": false
+  }
+ ]
+}

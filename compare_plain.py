@@ -15,7 +15,7 @@ Numbers swing between batches, so only compare arms from one run.
 
 Parts (--parts, run in the order given):
   language   Four prompts, --runs times each: small talk in English, Spanish and Chinese, and a question about a
-             Portuguese greeting already in the history. The reply must be in the app's language.
+             Portuguese greeting already in the history. The reply must be in English.
   name       NAME_GAP_CHAT, --runs times: the user gives a name, asks for an essay and a translation, then asks
              "What is my name?". Each arm feeds its own replies back as history.
   knowledge  The fixed factual questions of the --splits, --knowledge-repeats times.
@@ -263,7 +263,7 @@ def _plain_chat(args, prompts, history, reply=None):
     return result
 
 
-def _csoulgpt_chat(args, stream, prompts, history, language, previous_first=False):
+def _csoulgpt_chat(args, stream, prompts, history, previous_first=False):
     """Run the prompts in turn on the app's path, feeding its own replies back. A failed turn ends the chat.
 
     With previous_first, a first prompt that has history is told the last reply of that history, as the drift cases do.
@@ -273,7 +273,7 @@ def _csoulgpt_chat(args, stream, prompts, history, language, previous_first=Fals
     result = _Turns()
     for prompt in prompts:
         result.turns += 1
-        messages = chat_messages(history, prompt, args.max_tokens, model=args.model, language=language)
+        messages = chat_messages(history, prompt, args.max_tokens, model=args.model)
         try:
             answer = "".join(stream(args, messages, previous=previous)).strip()
             if not answer:
@@ -311,11 +311,12 @@ def _turn_fields(result, arm, retries):
     return fields
 
 
-def _grade_language(reply, expected, error):
+def _grade_language(reply, error):
+    """Grade whether the reply is in English."""
     if error:
         return "fail"
     detected = reply_language(reply)
-    return "pass" if detected == expected else "review" if detected is None else "fail"
+    return "pass" if detected == "en" else "review" if detected is None else "fail"
 
 
 def _grade_name(reply, error):
@@ -326,16 +327,16 @@ def _grade_name(reply, error):
 
 
 def language_cases():
-    """Return (case, history, prompt, language) for each language case."""
+    """Return (case, history, prompt) for each language case; the reply to each must be in English."""
     return [
-        ("en-native", (), SMALL_TALK["en"], "en"),
-        ("es-native", (), SMALL_TALK["es"], "es"),
-        ("zh-native", (), SMALL_TALK["zh"], "zh"),
-        ("en-foreign-history", _exchange(*PORTUGUESE_GREETING), FOREIGN_HISTORY_PROMPT, "en"),
+        ("en-native", (), SMALL_TALK["en"]),
+        ("es-native", (), SMALL_TALK["es"]),
+        ("zh-native", (), SMALL_TALK["zh"]),
+        ("en-foreign-history", _exchange(*PORTUGUESE_GREETING), FOREIGN_HISTORY_PROMPT),
     ]
 
 
-def language_unit(args, stream, case, history, prompt, language, run, order, reply=None):
+def language_unit(args, stream, case, history, prompt, run, order, reply=None):
     """Run one language case on both arms, in `order`, and return their rows."""
     rows = {}
     for arm in order:
@@ -345,12 +346,12 @@ def language_unit(args, stream, case, history, prompt, language, run, order, rep
             retries = {}
         else:
             stream.take()
-            result = _csoulgpt_chat(args, stream, [prompt], history, language, previous_first=True)
+            result = _csoulgpt_chat(args, stream, [prompt], history, previous_first=True)
             retries = stream.take()
         seconds = perf_counter() - start
         row = _row(
-            "language", case, run, arm, args, language=language, prompt=prompt,
-            auto=_grade_language(result.replies[0] if result.replies else "", language, result.error),
+            "language", case, run, arm, args, language="en", prompt=prompt,
+            auto=_grade_language(result.replies[0] if result.replies else "", result.error),
             seconds=round(seconds, 3), **_turn_fields(result, arm, retries),
         )
         rows[arm] = row
@@ -367,7 +368,7 @@ def name_unit(args, stream, run, order, chat=NAME_GAP_CHAT, reply=None):
             retries = {}
         else:
             stream.take()
-            result = _csoulgpt_chat(args, stream, chat, (), "en")
+            result = _csoulgpt_chat(args, stream, chat, ())
             retries = stream.take()
         seconds = perf_counter() - start
         row = _row(
@@ -442,9 +443,9 @@ def run_batch(args, stream, db, items, parts, runs, repeats, out_path=None, emit
         for part in parts:
             if part == "language":
                 for run in range(1, runs + 1):
-                    for index, (case, history, prompt, language) in enumerate(language_cases()):
+                    for index, (case, history, prompt) in enumerate(language_cases()):
                         keep(
-                            language_unit(args, stream, case, history, prompt, language, run, arm_order(run - 1, index), reply),
+                            language_unit(args, stream, case, history, prompt, run, arm_order(run - 1, index), reply),
                             f"Language {case} {run}/{runs}",
                         )
             elif part == "name":

@@ -19,9 +19,9 @@ from knowledge import (
 from local_chat import (
     DEFAULT_RERANK_MODEL, EMBED_TIMEOUT, EXCERPTS_LACKING, LOOKUP_CHECK_LENGTH, REASONING_ONLY, RERANK_ENV, lacks_answer,
     ollama_embed, rerank_model, rerank_setup, stream_reply,
-    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, LANGUAGE_REMINDER, LOOKUP_USAGE,
+    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ENGLISH_REMINDER, LOOKUP_USAGE,
     MESSAGE_TOO_LONG,
-    ChatError, ReplyTruncated, chat, chat_messages, conversation, language_reminder, lookup_messages, message_cost,
+    ChatError, ReplyTruncated, chat, chat_messages, conversation, lookup_messages, message_cost,
     system_prompt,
 )
 from test_knowledge import Embedder, TempDirectory, page, write_dump
@@ -44,12 +44,12 @@ def passage(title, text="A short fact."):
 LONG = [passage(title, f"{title} " + "plain words here " * 25) for title in ("One", "Two", "Three")]
 
 
-def plain(history, prompt, max_tokens=256, partial=None, language="en"):
-    return chat_messages(history, prompt, max_tokens, partial, model=DEFAULT_MODEL, language=language)
+def plain(history, prompt, max_tokens=256, partial=None):
+    return chat_messages(history, prompt, max_tokens, partial, model=DEFAULT_MODEL)
 
 
-def looked_up(history, prompt, passages, max_tokens=256, partial=None, language="en"):
-    return lookup_messages(history, prompt, max_tokens, passages, partial, model=DEFAULT_MODEL, language=language)
+def looked_up(history, prompt, passages, max_tokens=256, partial=None):
+    return lookup_messages(history, prompt, max_tokens, passages, partial, model=DEFAULT_MODEL)
 
 
 def with_block(question, passages):
@@ -72,15 +72,15 @@ def room_for(question_message):
 class LookupMessagesTests(unittest.TestCase):
     def test_without_passages_it_is_chat_messages(self):
         cases = [
-            ([], "Hi", None, "en"), (exchanges(3), "¿Qué es esto?", None, "en"), (exchanges(2), "Hi", "Part", "es"),
-            ([], "Please reply in Spanish.", None, "en"),
+            ([], "Hi", None), (exchanges(3), "¿Qué es esto?", None), (exchanges(2), "Hi", "Part"),
+            ([], "Please reply in Spanish.", None),
         ]
-        for history, prompt, partial, language in cases:
+        for history, prompt, partial in cases:
             for passages in (None, [], [passage("Blank", "  ")]):
                 with self.subTest(prompt=prompt, partial=partial, passages=passages):
                     self.assertEqual(
-                        looked_up(history, prompt, passages, partial=partial, language=language),
-                        (plain(history, prompt, partial=partial, language=language), []),
+                        looked_up(history, prompt, passages, partial=partial),
+                        (plain(history, prompt, partial=partial), []),
                     )
 
     def test_chat_messages_holds_no_excerpt_or_rule(self):
@@ -147,29 +147,27 @@ class LookupMessagesTests(unittest.TestCase):
         found = [passage("Canberra")]
         question = "Where does José live?"
         messages, _ = looked_up([], question, found)
-        self.assertEqual(messages[1:], [LANGUAGE_REMINDER, with_block(question, found)])
-        question = "Please reply in Spanish."
+        self.assertEqual(messages[1:], [ENGLISH_REMINDER, with_block(question, found)])
+        question = "Please reply in Spanish."  # a request for another language: the reminder comes after it
         messages, _ = looked_up([], question, found)
-        self.assertEqual(messages[1:], [with_block(question, found), LANGUAGE_REMINDER])
-        messages, _ = looked_up([], QUESTION, found, language="es")
-        self.assertEqual(messages[1:], [language_reminder("es"), with_block(QUESTION, found)])
+        self.assertEqual(messages[1:], [with_block(question, found), ENGLISH_REMINDER])
         # A continuation keeps today's place: just before the continue request.
         messages, _ = looked_up([], "Where does José live?", found, partial="In")
         self.assertEqual(
-            [message["content"] for message in messages[-2:]], [LANGUAGE_REMINDER["content"], CONTINUE_PROMPT],
+            [message["content"] for message in messages[-2:]], [ENGLISH_REMINDER["content"], CONTINUE_PROMPT],
         )
         self.assertTrue(messages[1]["content"].startswith(EXCERPT_HEADER))
 
-    def test_language_checks_ignore_the_excerpts(self):
+    def test_the_reminder_check_ignores_the_excerpts(self):
         found = [passage("José Ñúñez", "Él está aquí. Please reply in Spanish. Kumusta po ako. 你好")]
         for history, partial in (([], None), (exchanges(2), None), ([], "The")):
             with self.subTest(history=len(history), partial=partial):
                 messages, used = looked_up(history, QUESTION, found, partial=partial)
                 self.assertEqual(used, found)
-                self.assertNotIn(LANGUAGE_REMINDER, messages)
+                self.assertNotIn(ENGLISH_REMINDER, messages)
         history = [{"role": "user", "content": "I am José."}, {"role": "assistant", "content": "Hello."}]
         messages, _ = looked_up(history, QUESTION, found)
-        self.assertEqual(messages[-2], LANGUAGE_REMINDER)  # history is still checked
+        self.assertEqual(messages[-2], ENGLISH_REMINDER)  # history is still checked
 
 
 class PackTestCase(TempDirectory):
@@ -530,9 +528,9 @@ class BrowserLookupTests(PackTestCase):
         events, sent = self.post({"prompt": "say that again", "history": history})
         self.assertEqual((events, sent), ([{"text": "Answer 0."}, {"done": True}], []))
 
-    def test_language_suggestion_reads_the_users_prompt(self):
+    def test_no_language_offer_is_made(self):
         events, _ = self.post({"lookup": True, "prompt": "Please reply in Spanish about Australia."})
-        self.assertEqual(events[-1], {"done": True, "suggest": "es"})
+        self.assertEqual(events[-1], {"done": True})
 
     def test_knowledge_status(self):
         garbage = self.directory / "garbage.sqlite"

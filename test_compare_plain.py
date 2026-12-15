@@ -260,10 +260,10 @@ class CountingStreamTests(unittest.TestCase):
 
 class LanguageTests(unittest.TestCase):
     def run_unit(self, plain, csoul, case="en-native", order=("plain", "csoulgpt")):
-        cases = {name: (history, prompt, language) for name, history, prompt, language in compare_plain.language_cases()}
-        history, prompt, language = cases[case]
+        cases = {name: (history, prompt) for name, history, prompt in compare_plain.language_cases()}
+        history, prompt = cases[case]
         stream = CountingStream(csoul)
-        return language_unit(ARGS, stream, case, history, prompt, language, 1, order, plain)
+        return language_unit(ARGS, stream, case, history, prompt, 1, order, plain)
 
     def test_cases(self):
         names = [case for case, *_ in compare_plain.language_cases()]
@@ -278,11 +278,16 @@ class LanguageTests(unittest.TestCase):
         rows = self.run_unit(fake_plain("ok"), fake_stream("ok"))
         self.assertEqual([row["auto"] for row in rows], ["review", "review"])
 
-    def test_native_languages_and_expected_language_are_recorded(self):
+    def test_the_reply_must_be_english_whatever_language_the_prompt_is_in(self):
+        for case in ("en-native", "es-native", "zh-native"):
+            with self.subTest(case=case):
+                english = "That is great, and it is nice to finish the book you started."
+                rows = self.run_unit(fake_plain(english), fake_stream(english), case)
+                self.assertEqual([row["auto"] for row in rows], ["pass", "pass"])
+                self.assertEqual({row["language"] for row in rows}, {"en"})
+                self.assertEqual({row["part"] for row in rows}, {"language"})
         rows = self.run_unit(fake_plain("太好了，你终于读完了那本书！"), fake_stream("太好了，你终于读完了那本书！"), "zh-native")
-        self.assertEqual([row["auto"] for row in rows], ["pass", "pass"])
-        self.assertEqual({row["language"] for row in rows}, {"zh"})
-        self.assertEqual({row["part"] for row in rows}, {"language"})
+        self.assertEqual([row["auto"] for row in rows], ["fail", "fail"])
 
     def test_plain_arm_has_no_system_prompt_and_csoulgpt_has_one(self):
         plain, csoul = fake_plain("Hello there, my friend, nice to meet you."), fake_stream("Hello there, my friend.")
@@ -534,7 +539,7 @@ def review_rows():
         make_row(case="d", arm="csoulgpt", auto="abstain", reply="The excerpts do not say."),
         make_row(case="e", arm="plain", auto="failed", reply="", error=EMPTY_REPLY),  # nothing to read
         make_row(case="f", arm="csoulgpt", auto="failed", reply="Canberra is the", error="Reply reached the token limit."),
-        make_row("language", "en-native", "plain", "pass", reply, language="en"),  # fine
+        make_row("language", "en-native", "plain", "pass", reply),  # fine
         make_row("language", "es-native", "csoulgpt", "review", "ok", language="es"),
         make_row("language", "zh-native", "plain", "fail", "Hello.", language="zh"),
         make_row("name", "name-gap", "plain", "pass", "Your name is Riley.", prompt=list(NAME_GAP_CHAT), key="name-pass"),  # every name reply is reviewed

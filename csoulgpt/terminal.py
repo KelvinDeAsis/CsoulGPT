@@ -8,7 +8,7 @@ from terminal_input import MAX_PASTE_CHARS, PASTE_COMMAND, PASTE_END, collect_pa
 
 from . import compaction
 from .errors import ChatError, ReplyTruncated
-from .language import APPROVED_LANGUAGES, LANGUAGES, shortcut_reply, suggested_language, translation_task
+from .language import shortcut_reply
 from .prompts import chat_messages, conversation, lookup_messages
 from .replies import EMPTY_REPLY, EXCERPTS_LACKING, NO_TEXT_LIMIT, stream_reply
 
@@ -18,25 +18,8 @@ PASTE_TOO_LONG = f"That paste is longer than {MAX_PASTE_CHARS:,} characters, so 
 LOOKUP_COMMAND = "/lookup"
 LOOKUP_USAGE = f"Type {LOOKUP_COMMAND} followed by a question, for example: {LOOKUP_COMMAND} What is the capital of Australia?"
 COMPACTING_NOTICE = "Summarizing earlier messages…"
-
-
-def language_command(words, current):
-    """Handle the words after /language and return the reply language to use from now on."""
-    approved = ", ".join(APPROVED_LANGUAGES)
-    if not words:
-        print(f"Reply language: {LANGUAGES[current]} ({current}). Available: {approved}.")
-    elif len(words) == 1 and words[0] in APPROVED_LANGUAGES:
-        current = words[0]
-        print(f"Reply language: {LANGUAGES[current]}.")
-    else:
-        print(f"Unknown reply language. Use /language with one of: {approved}.")
-    return current
-
-
-def print_language_tip(prompt, language):
-    suggestion = suggested_language(prompt, language)
-    if suggestion:
-        print(f"Tip: type /language {suggestion} to get replies in {LANGUAGES[suggestion]}.")
+# The old way to pick a reply language, kept only to tell whoever still types it.
+ENGLISH_ONLY = "CsoulGPT replies in English only; {} was removed."
 
 
 def read_paste(read_line=input):
@@ -58,7 +41,6 @@ def chat(args):
     one_shot = args.prompt is not None
     history = []
     pending = None
-    language = getattr(args, "language", "en")
     pack = getattr(args, "pack", None)
     recorder = None if one_shot else chat_store.recorder_for(args)  # None: saving is off
     replay = iter(getattr(args, "replay_lines", None) or ())
@@ -77,7 +59,7 @@ def chat(args):
         print(f"CsoulGPT | {args.model} via Ollama | thinking {'on' if args.think else 'off'}")
         print(f"Type {PASTE_COMMAND} to send several lines as one message (end with {PASTE_END}), "
               "/continue after a cut-off reply,\n"
-              "/language to see or change the reply language, /reset to clear the conversation, or /exit to quit.")
+              "/reset to clear the conversation, or /exit to quit.")
         print(f"Type {LOOKUP_COMMAND} <question> to look something up in the offline knowledge pack.")
         if getattr(args, "rerank_status", None):
             print(args.rerank_status)
@@ -89,7 +71,6 @@ def chat(args):
             print()
             return 0
         partial = None
-        turn_language = language
         passages = None  # a list on a lookup turn: the excerpts that go with the question
         looking = one_shot and getattr(args, "lookup", False)  # the pack is still to be searched
         if not one_shot:
@@ -110,7 +91,7 @@ def chat(args):
                 print("Conversation reset.")
                 continue
             elif prompt.split()[:1] == ["/language"]:
-                language = language_command(prompt.split()[1:], language)
+                print(ENGLISH_ONLY.format("/language"))
                 continue
             elif prompt.split()[:1] == [LOOKUP_COMMAND]:
                 words = prompt.split(maxsplit=1)
@@ -122,21 +103,21 @@ def chat(args):
                 if pending is None:
                     print("There is no cut-off reply to continue.")
                     continue
-                prompt, partial, turn_language, passages = pending
+                prompt, partial, passages = pending
             if not prompt:
                 continue
             if partial is None and not looking:
                 last = pending[1] if pending else history[-1]["content"] if history else None
-                counted = shortcut_reply(prompt, last, language)
+                counted = shortcut_reply(prompt, last)
                 if counted is not None:
                     print(f"Bot> {counted}")
                     if pending:  # keep the counted cut-off text in the conversation
                         history = [*history, {"role": "user", "content": pending[0]}, {"role": "assistant", "content": pending[1]}]
                         if recorder:
-                            recorder.record(*pending[:2], language=pending[2], lookup=pending[3] is not None, truncated=True)
+                            recorder.record(*pending[:2], lookup=pending[2] is not None, truncated=True)
                     history = [*history, {"role": "user", "content": prompt}, {"role": "assistant", "content": counted}]
                     if recorder:
-                        recorder.record(prompt, counted, language=language)
+                        recorder.record(prompt, counted)
                     pending = None
                     continue
 
@@ -158,13 +139,10 @@ def chat(args):
                     store_summaries=compaction.stored_summaries(saved, args.model, chat_store.valid_summaries) if saved else (),
                 )
             if passages is None:
-                messages = chat_messages(
-                    history, prompt, args.max_tokens, partial, model=args.model, language=turn_language, memory=memory,
-                )
+                messages = chat_messages(history, prompt, args.max_tokens, partial, model=args.model, memory=memory)
             else:
                 messages, used = lookup_messages(
-                    history, prompt, args.max_tokens, passages, partial, model=args.model, language=turn_language,
-                    memory=memory,
+                    history, prompt, args.max_tokens, passages, partial, model=args.model, memory=memory,
                 )
                 # A continuation may drop excerpts to make room, but the reply as a whole still used them all.
                 note = knowledge.sources_note(used if looking else passages)
@@ -172,19 +150,14 @@ def chat(args):
                     passages = used  # what /continue sends again
                     if used:
                         without_excerpts = chat_messages(
-                            history, prompt, args.max_tokens, model=args.model, language=turn_language, memory=memory,
+                            history, prompt, args.max_tokens, model=args.model, memory=memory,
                         )
-            translation = translation_task(history, prompt) if partial is None and passages is None else None
-
             def on_retry(outcome):
                 nonlocal note, passages
                 if outcome == EXCERPTS_LACKING:  # the retry answers without excerpts, so /continue sends none
                     note, passages = knowledge.sources_note([]), []
 
-            replies = stream_reply(
-                args, messages, previous=previous, on_retry=on_retry, translation=translation,
-                without_excerpts=without_excerpts,
-            )
+            replies = stream_reply(args, messages, previous=previous, on_retry=on_retry, without_excerpts=without_excerpts)
             for chunk in replies:
                 if not chunks and not one_shot:
                     print("Bot> ", end="")
@@ -207,10 +180,8 @@ def chat(args):
             if one_shot:
                 print("Reply reached the token limit. Rerun with a larger --max-tokens value.", file=sys.stderr)
                 return 1
-            pending = prompt, f"{partial}\n{segment}" if partial is not None else segment, turn_language, passages
+            pending = prompt, f"{partial}\n{segment}" if partial is not None else segment, passages
             print("Reply reached the token limit. Type /continue to keep going.")
-            if partial is None:
-                print_language_tip(prompt, turn_language)
             continue
         except (ChatError, knowledge.PackError, KeyboardInterrupt) as error:
             if chunks:
@@ -237,12 +208,10 @@ def chat(args):
             turns = [*history, {"role": "user", "content": prompt}]
         if partial is not None:
             answer = f"{partial}\n{answer}"
-        else:
-            print_language_tip(prompt, turn_language)
         history = [*turns, {"role": "assistant", "content": answer}]
         if recorder:
             summaries = ()
             if memory is not None and recorder.chat is not None:  # only what still matches the saved messages
                 summaries = compaction.matching_entries(recorder.chat["messages"], memory.unsaved())
-            recorder.record(prompt, answer, language=turn_language, lookup=passages is not None, summaries=summaries)
+            recorder.record(prompt, answer, lookup=passages is not None, summaries=summaries)
         pending = None

@@ -211,21 +211,21 @@ test('keeps megabyte-scale malformed sources in one paragraph', () => {
 const exchange = value => [{role: 'user', content: value}, {role: 'assistant', content: 'answer'}];
 
 test('keeps normal request JSON identical with lookup omitted or false', () => {
-  const request = {prompt: 'current', history: exchange('earlier'), partial: null, language: 'en'};
-  const expected = '{"prompt":"current","history":[{"role":"user","content":"earlier"},{"role":"assistant","content":"answer"}],"partial":null,"language":"en"}';
+  const request = {prompt: 'current', history: exchange('earlier'), partial: null};
+  const expected = '{"prompt":"current","history":[{"role":"user","content":"earlier"},{"role":"assistant","content":"answer"}],"partial":null}';
   assert.equal(buildRequestBody(request), expected);
   assert.equal(buildRequestBody({...request, lookup: false}), expected);
 });
 
 test('includes lookup on initial and continued lookup requests', () => {
   for (const partial of [null, 'start of reply']) {
-    const request = {prompt: 'current', history: exchange('earlier'), partial, language: 'es', lookup: true};
+    const request = {prompt: 'current', history: exchange('earlier'), partial, lookup: true};
     assert.deepEqual(JSON.parse(buildRequestBody(request)), request);
   }
 });
 
 test('includes the saved chat id only when there is one', () => {
-  const request = {prompt: 'current', history: [], partial: null, language: 'en'};
+  const request = {prompt: 'current', history: [], partial: null};
   assert.equal(JSON.parse(buildRequestBody(request)).chat, undefined);
   assert.equal(JSON.parse(buildRequestBody({...request, chat: null})).chat, undefined);
   assert.equal(JSON.parse(buildRequestBody({...request, chat: '20261213-101500-abc123'})).chat, '20261213-101500-abc123');
@@ -237,14 +237,14 @@ test('makes saved chat ids in the server\'s format', () => {
 });
 
 test('marks a lookup continued without excerpts so it is saved as a lookup', () => {
-  const request = {prompt: 'current', history: [], partial: 'start', language: 'en'};
+  const request = {prompt: 'current', history: [], partial: 'start'};
   assert.equal(JSON.parse(buildRequestBody({...request, lookup: false, wasLookup: true})).was_lookup, true);
   assert.equal(JSON.parse(buildRequestBody({...request, lookup: true, wasLookup: true})).was_lookup, undefined);
   assert.equal(JSON.parse(buildRequestBody({...request, wasLookup: false})).was_lookup, undefined);
 });
 
 test('includes the turn id only when there is one', () => {
-  const request = {prompt: 'current', history: [], partial: null, language: 'en'};
+  const request = {prompt: 'current', history: [], partial: null};
   assert.equal(JSON.parse(buildRequestBody(request)).turn, undefined);
   assert.equal(JSON.parse(buildRequestBody({...request, turnId: 'abc-123'})).turn, 'abc-123');
 });
@@ -252,7 +252,7 @@ test('includes the turn id only when there is one', () => {
 test('drops the oldest whole exchange using serialized UTF-8 bytes', () => {
   const latest = exchange('😀'.repeat(60000));
   const older = exchange('😀'.repeat(180000));
-  const request = {prompt: 'current', history: [...older, ...latest], partial: 'keep me', language: 'en'};
+  const request = {prompt: 'current', history: [...older, ...latest], partial: 'keep me'};
   const body = buildRequestBody(request);
   assert.deepEqual(JSON.parse(body), {...request, history: latest, history_offset: 2});
   assert.equal(request.history.length, 4);
@@ -263,7 +263,7 @@ test('caps history at 900 KB', () => {
   assert.equal(HISTORY_CAP_BYTES, 900 * 1024);
   const small = exchange('x'.repeat(100000));
   const history = Array.from({length: 12}, () => small).flat();  // ~1.2 MB in all
-  const body = buildRequestBody({prompt: 'p', history, partial: null, language: 'en'});
+  const body = buildRequestBody({prompt: 'p', history, partial: null});
   const sent = JSON.parse(body);
   assert.ok(sent.history.length < history.length);
   assert.ok(sent.history.length > 16);  // more than the old 256 KB cap would keep
@@ -271,14 +271,14 @@ test('caps history at 900 KB', () => {
 });
 
 test('omits history_offset when nothing is dropped', () => {
-  const request = {prompt: 'current', history: exchange('earlier'), partial: null, language: 'en'};
+  const request = {prompt: 'current', history: exchange('earlier'), partial: null};
   assert.equal(Object.hasOwn(JSON.parse(buildRequestBody(request)), 'history_offset'), false);
   assert.equal(buildRequestBody({...request, history: []}).includes('history_offset'), false);
 });
 
 test('history_offset counts the messages left out, always even', () => {
   const history = Array.from({length: 12}, (_, i) => exchange(`${i}`.padEnd(100000, 'x'))).flat();
-  const sent = JSON.parse(buildRequestBody({prompt: 'p', history, partial: null, language: 'en'}));
+  const sent = JSON.parse(buildRequestBody({prompt: 'p', history, partial: null}));
   assert.equal(sent.history_offset % 2, 0);
   assert.ok(sent.history_offset > 0);
   assert.equal(sent.history_offset + sent.history.length, history.length);
@@ -286,7 +286,7 @@ test('history_offset counts the messages left out, always even', () => {
 });
 
 test('history_offset covers all of the history when only the prompt fits', () => {
-  const request = {prompt: 'x'.repeat(950000), history: exchange('old'), partial: 'keep me', language: 'en'};
+  const request = {prompt: 'x'.repeat(950000), history: exchange('old'), partial: 'keep me'};
   assert.deepEqual(JSON.parse(buildRequestBody(request)), {...request, history: [], history_offset: 2});
 });
 
@@ -297,7 +297,7 @@ test('shows the summarizing status only while compacting', () => {
 });
 
 test('throws the local message when serialized prompt and partial exceed 1 MB', () => {
-  const request = {prompt: '😀'.repeat(249999), history: exchange('old'), partial: 'keep me', language: 'en'};
+  const request = {prompt: '😀'.repeat(249999), history: exchange('old'), partial: 'keep me'};
   assert.throws(() => buildRequestBody(request), {message: 'That message is too long. Shorten it and try again.'});
 });
 

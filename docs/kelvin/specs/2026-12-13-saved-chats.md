@@ -64,3 +64,5 @@ None needed: prompts, `stream_reply`, and replies are unchanged. One short live 
 - A terminal chat and a browser chat each produce a file; `chats list/show/delete` work; `--replay` re-sends the user turns.
 - Docs: new "Saved chats" sections in README, `docs/usage.md`, Word guide.
 - Audited by the cross-vendor auditor.
+
+2026-12-15 · Superseded in part by [English only](2026-12-15-english-1-policy.md): new chats write `"language": "en"` at the top level only, messages carry no language, and replay emits no `/language` lines. Older files are read unchanged.

@@ -15,12 +15,14 @@ from unittest.mock import Mock, patch
 import chat_store
 from chat_store import ChatStoreError
 from csoulgpt import compaction
-from local_chat import DEFAULT_MODEL, MEMORY_HEADER, ReplyTruncated, SummaryCache, chat, chat_messages
+from local_chat import (
+    DEFAULT_MODEL, ENGLISH_ONLY, ENGLISH_REMINDER, ENGLISH_RULE, MEMORY_HEADER, ReplyTruncated, SummaryCache, chat,
+    chat_messages, system_prompt,
+)
 from terminal_input import PASTE_COMMAND, PASTE_END
 from test_compaction import FakeSummarizer, tag, words
 
 
-LANGUAGES = ("en", "es", "zh", "pt")
 HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
 
 
@@ -38,9 +40,9 @@ class TempDirTests(unittest.TestCase):
 
     def make(self, *turns, **kwargs):
         """A chat in memory with the given (prompt, reply) turns."""
-        saved = chat_store.new_chat(**{"model": "m", "language": "en", "source": "terminal", **kwargs})
+        saved = chat_store.new_chat(**{"model": "m", "source": "terminal", **kwargs})
         for prompt, reply in turns:
-            chat_store.add_turn(saved, prompt, reply, language="en")
+            chat_store.add_turn(saved, prompt, reply)
         return saved
 
     def files(self):
@@ -51,7 +53,7 @@ class TempDirTests(unittest.TestCase):
 class IdAndPathTests(TempDirTests):
     def test_id_format(self):
         for _ in range(20):
-            self.assertRegex(chat_store.new_chat(model="m", language="en", source="terminal")["id"], r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+            self.assertRegex(chat_store.new_chat(model="m", source="terminal")["id"], r"^\d{8}-\d{6}-[0-9a-f]{6}$")
         self.assertNotEqual(chat_store.new_id(), chat_store.new_id())
 
     def test_bad_ids_never_reach_a_path(self):
@@ -95,7 +97,7 @@ class StoreTests(TempDirTests):
         self.assertIn("你好，世界 🙂", raw)  # written as text, not \u escapes
         self.assertEqual(saved["format"], "csoulgpt-chat")
         self.assertEqual(saved["version"], 1)
-        self.assertEqual(saved["messages"][0].keys(), {"role", "content", "time", "language", "lookup"})
+        self.assertEqual(saved["messages"][0].keys(), {"role", "content", "time", "lookup"})
         self.assertEqual(saved["messages"][1].keys(), {"role", "content", "time", "truncated"})
 
     def test_write_is_atomic_and_leaves_no_temp_file(self):
@@ -103,7 +105,7 @@ class StoreTests(TempDirTests):
         chat_store.save_chat(self.dir, saved)
         self.assertEqual(self.files(), [f"{saved['id']}.json"])
         before = (self.dir / f"{saved['id']}.json").read_bytes()
-        chat_store.add_turn(saved, "More", "Reply", language="en")
+        chat_store.add_turn(saved, "More", "Reply")
         with patch("chat_store.json.dump", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 chat_store.save_chat(self.dir, saved)
@@ -137,7 +139,7 @@ class StoreTests(TempDirTests):
 
     @unittest.skipIf(os.name == "nt", "folder sync is Linux and macOS only")
     def test_a_folder_sync_error_after_the_replace_still_counts_as_saved(self):
-        recorder = chat_store.Recorder(self.dir, model="m", language="en", settings={})
+        recorder = chat_store.Recorder(self.dir, model="m", settings={})
         real_open = os.open
 
         def open_failing_on_folders(path, flags, *rest):
@@ -146,12 +148,12 @@ class StoreTests(TempDirTests):
             return real_open(path, flags, *rest)
 
         with patch("chat_store.os.open", side_effect=open_failing_on_folders), redirect_stderr(io.StringIO()) as errors:
-            recorder.record("Private", "ok", language="en")
+            recorder.record("Private", "ok")
         self.assertEqual(errors.getvalue(), "")
         self.assertTrue(recorder.written)
         self.assertTrue(chat_store.delete_chat(self.dir, recorder.chat["id"]))
         with redirect_stderr(io.StringIO()):
-            recorder.record("Later", "ok", language="en")
+            recorder.record("Later", "ok")
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_a_folder_sync_error_is_ignored(self):
@@ -213,7 +215,7 @@ class StoreTests(TempDirTests):
         self.assertEqual([item["id"] for item in found], [new["id"], old["id"]])
         self.assertEqual(found[0], {
             "id": new["id"], "title": "New one", "created": new["created"], "updated": "2026-02-01T00:00:00Z",
-            "source": "terminal", "model": "m", "language": "en", "messages": 2,
+            "source": "terminal", "model": "m", "messages": 2,
         })
 
     def test_list_of_a_missing_folder_is_empty(self):
@@ -250,7 +252,7 @@ class StoreTests(TempDirTests):
     def test_a_delete_from_another_program_waits_for_a_save_and_then_wins(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
-        chat_store.add_turn(saved, "More", "r", language="en")
+        chat_store.add_turn(saved, "More", "r")
         with chat_store.locked(self.dir):  # this program is in the middle of a save
             deleting = subprocess.Popen(
                 [sys.executable, "-B", "main.py", "chats", "delete", saved["id"], "--chats", str(self.dir)],
@@ -411,6 +413,7 @@ class StoreTests(TempDirTests):
             (json.dumps({**saved, "messages": [1, 2]}), "messages not objects"),
             (json.dumps({**saved, "messages": [{**saved["messages"][0], "lookup": "false"}, saved["messages"][1]]}), "lookup as text"),
             (json.dumps({**saved, "messages": [{**saved["messages"][0], "language": 1}, saved["messages"][1]]}), "language as a number"),
+            (json.dumps({**saved, "language": 5}), "a saved language that is not text"),
             (json.dumps({**saved, "messages": [saved["messages"][0], {**saved["messages"][1], "truncated": 1}]}), "truncated as a number"),
             ("[" * 100000 + "]" * 100000, "nested too deep"),
         ]:
@@ -441,51 +444,50 @@ class TurnTests(TempDirTests):
                 saved = self.make((prompt, "r"))
                 self.assertEqual(saved["title"], title)
                 self.assertLessEqual(len(saved["title"]), 60)
-        self.assertEqual(chat_store.new_chat(model="m", language="en", source="browser")["title"], "")
+        self.assertEqual(chat_store.new_chat(model="m", source="browser")["title"], "")
 
     def test_the_title_comes_from_the_first_turn_only(self):
         self.assertEqual(self.make(("First", "r"), ("Second", "r"))["title"], "First")
 
     def test_a_turn_id_seen_before_replaces_its_reply(self):
         saved = self.make()
-        chat_store.add_turn(saved, "Tell a story", "Once upon", language="en", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "Tell a story", "Once upon", truncated=True, turn_id="t1")
         self.assertEqual((saved["messages"][0]["turn"], saved["messages"][1]["truncated"]), ("t1", True))
         # Continued and cut off again: still one reply, still marked.
-        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far", language="en", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far", truncated=True, turn_id="t1")
         self.assertEqual(len(saved["messages"]), 2)
         self.assertTrue(saved["messages"][1]["truncated"])
-        # Restarted in Spanish: the reply and the message's language change.
-        chat_store.add_turn(saved, "Tell a story", "Había una vez.", language="es", turn_id="t1")
+        # Restarted: the reply is replaced and no longer marked.
+        chat_store.add_turn(saved, "Tell a story", "Once upon a time.", turn_id="t1")
         self.assertEqual(len(saved["messages"]), 2)
-        self.assertEqual((saved["messages"][0]["language"], saved["messages"][1]["content"]), ("es", "Había una vez."))
+        self.assertEqual(saved["messages"][1]["content"], "Once upon a time.")
         self.assertFalse(saved["messages"][1]["truncated"])
+        self.assertNotIn("language", saved["messages"][0])
 
     def test_a_shorter_restart_replaces_the_reply(self):
         saved = self.make()
-        chat_store.add_turn(saved, "6 times 7?", "42. Here is why:", language="en", truncated=True, turn_id="t1")
-        chat_store.add_turn(saved, "6 times 7?", "42", language="es", turn_id="t1")
-        self.assertEqual(
-            (saved["messages"][0]["language"], saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("es", "42", False),
-        )
+        chat_store.add_turn(saved, "6 times 7?", "42. Here is why:", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "6 times 7?", "42", turn_id="t1")
+        self.assertEqual((saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("42", False))
 
-    def test_a_restart_with_the_same_text_still_updates_its_language(self):
+    def test_a_restart_with_the_same_text_still_clears_the_cut_off_mark(self):
         saved = self.make()
-        chat_store.add_turn(saved, "6 times 7?", "42", language="en", truncated=True, turn_id="t1")
-        chat_store.add_turn(saved, "6 times 7?", "42", language="es", turn_id="t1")
-        self.assertEqual((saved["messages"][0]["language"], saved["messages"][1]["truncated"]), ("es", False))
+        chat_store.add_turn(saved, "6 times 7?", "42", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "6 times 7?", "42", turn_id="t1")
+        self.assertFalse(saved["messages"][1]["truncated"])
 
     def test_the_same_prompt_in_another_turn_is_a_new_exchange(self):
         saved = self.make()
-        chat_store.add_turn(saved, "Story", "Cut", language="en", truncated=True, turn_id="t1")
-        chat_store.add_turn(saved, "Story", "Whole", language="en", turn_id="t2")
-        chat_store.add_turn(saved, "Story", "Again", language="en")  # the terminal has no turn ids
+        chat_store.add_turn(saved, "Story", "Cut", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "Story", "Whole", turn_id="t2")
+        chat_store.add_turn(saved, "Story", "Again")  # the terminal has no turn ids
         self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "Cut", "Story", "Whole", "Story", "Again"])
         self.assertNotIn("turn", saved["messages"][4])
 
     def test_updated_moves_forward(self):
         saved = self.make(("Hi", "Hello"))
         saved["updated"] = "2000-01-01T00:00:00Z"
-        chat_store.add_turn(saved, "More", "r", language="en")
+        chat_store.add_turn(saved, "More", "r")
         self.assertGreater(saved["updated"], "2000-01-01T00:00:00Z")
 
 
@@ -543,55 +545,50 @@ class SummaryStoreTests(TempDirTests):
         chat_store.add_summaries(saved, [VALID_ENTRY])
         chat_store.save_chat(self.dir, saved, new=True)
         loaded = chat_store.load_chat(self.dir, saved["id"])
-        chat_store.add_turn(loaded, "Next", "Sure", language="en")
+        chat_store.add_turn(loaded, "Next", "Sure")
         chat_store.save_chat(self.dir, loaded)
         self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["summaries"], [VALID_ENTRY])
 
     def test_the_recorder_saves_summaries_beside_the_messages(self):
-        recorder = chat_store.Recorder(self.dir, model="m", language="en", settings={})
-        recorder.record("Hi", "Hello", language="en")
-        recorder.record("More", "Sure", language="en", summaries=[VALID_ENTRY, "junk"])
-        recorder.record("Again", "Yes", language="en", summaries=[VALID_ENTRY])
+        recorder = chat_store.Recorder(self.dir, model="m", settings={})
+        recorder.record("Hi", "Hello")
+        recorder.record("More", "Sure", summaries=[VALID_ENTRY, "junk"])
+        recorder.record("Again", "Yes", summaries=[VALID_ENTRY])
         loaded = chat_store.load_chat(self.dir, recorder.chat["id"])
         self.assertEqual(loaded["summaries"], [VALID_ENTRY])
         self.assertEqual([m["content"] for m in loaded["messages"]], ["Hi", "Hello", "More", "Sure", "Again", "Yes"])
 
 
 class ReplayInputsTests(TempDirTests):
-    def inputs(self, *turns, language="en", **kwargs):
-        saved = self.make(language=language)
-        for prompt, turn_language, lookup in turns:
-            chat_store.add_turn(saved, prompt, "reply", language=turn_language, lookup=lookup)
-        return chat_store.replay_inputs(saved, **kwargs)
+    def inputs(self, *turns):
+        saved = self.make()
+        for prompt, lookup in turns:
+            chat_store.add_turn(saved, prompt, "reply", lookup=lookup)
+        return chat_store.replay_inputs(saved)
 
     def test_plain_prompts_are_sent_as_they_are(self):
-        self.assertEqual(self.inputs(("Hi", "en", False), ("How are you?", "en", False)), ["Hi", "How are you?"])
+        self.assertEqual(self.inputs(("Hi", False), ("How are you?", False)), ["Hi", "How are you?"])
 
-    def test_language_changes_come_before_the_message(self):
-        self.assertEqual(
-            self.inputs(("Hola", "es", False), ("Otra", "es", False), ("Back", "en", False)),
-            ["/language es", "Hola", "Otra", "/language en", "Back"],
-        )
-        self.assertEqual(self.inputs(("你好", "zh", False), language="zh"), ["你好"])
-
-    def test_the_starting_language_can_be_given(self):
-        saved = self.make(("Hola", "r"), language="en")  # the turn is in English
-        self.assertEqual(chat_store.replay_inputs(saved, language="es"), ["/language en", "Hola"])
-        self.assertEqual(chat_store.replay_inputs(saved), ["Hola"])
+    def test_a_language_an_old_chat_was_saved_with_is_ignored(self):
+        saved = self.make()
+        saved["language"] = "es"  # as an older version wrote it
+        for prompt, language in (("Hola", "es"), ("Otra", "es"), ("Back", "en"), ("你好", "zh")):
+            chat_store.add_turn(saved, prompt, "reply")
+            saved["messages"][-2]["language"] = language
+        self.assertEqual(chat_store.replay_inputs(saved), ["Hola", "Otra", "Back", "你好"])
 
     def test_lookups(self):
-        self.assertEqual(self.inputs(("What is a\n  bike?", "en", True)), ["/lookup What is a\n  bike?"])
-        self.assertEqual(self.inputs(("Hola", "es", True)), ["/language es", "/lookup Hola"])
+        self.assertEqual(self.inputs(("What is a\n  bike?", True)), ["/lookup What is a\n  bike?"])
 
     def test_multi_line_and_slash_prompts_are_one_paste_item(self):
         text = "line one\n  line two\n\n/end\nline five"
-        self.assertEqual(self.inputs((text, "en", False)), [PASTE_COMMAND, text, PASTE_END])
-        self.assertEqual(self.inputs(("/exit", "en", False)), [PASTE_COMMAND, "/exit", PASTE_END])
-        self.assertEqual(self.inputs(("/lookup tricky", "en", False)), [PASTE_COMMAND, "/lookup tricky", PASTE_END])
-        self.assertEqual(self.inputs(("  /reset", "en", False)), [PASTE_COMMAND, "  /reset", PASTE_END])
-        self.assertEqual(self.inputs((PASTE_END, "en", False)), [PASTE_END])  # the chat sends /end as text
-        self.assertEqual(self.inputs((" /end", "en", False)), [PASTE_COMMAND, " /end", PASTE_END])
-        self.assertEqual(self.inputs(("  keep spaces ", "en", False)), [PASTE_COMMAND, "  keep spaces ", PASTE_END])
+        self.assertEqual(self.inputs((text, False)), [PASTE_COMMAND, text, PASTE_END])
+        self.assertEqual(self.inputs(("/exit", False)), [PASTE_COMMAND, "/exit", PASTE_END])
+        self.assertEqual(self.inputs(("/lookup tricky", False)), [PASTE_COMMAND, "/lookup tricky", PASTE_END])
+        self.assertEqual(self.inputs(("  /reset", False)), [PASTE_COMMAND, "  /reset", PASTE_END])
+        self.assertEqual(self.inputs((PASTE_END, False)), [PASTE_END])  # the chat sends /end as text
+        self.assertEqual(self.inputs((" /end", False)), [PASTE_COMMAND, " /end", PASTE_END])
+        self.assertEqual(self.inputs(("  keep spaces ", False)), [PASTE_COMMAND, "  keep spaces ", PASTE_END])
 
     def test_assistant_messages_are_not_replayed(self):
         saved = self.make(("A", "answer one"), ("B", "answer two"))
@@ -602,7 +599,7 @@ class ReplayInputsTests(TempDirTests):
 class RecorderTests(TempDirTests):
     def recorder(self, **kwargs):
         return chat_store.Recorder(self.dir, **{
-            "model": "m", "language": "en", "settings": {"temperature": 0.7, "max_tokens": 256, "think": True}, **kwargs,
+            "model": "m", "settings": {"temperature": 0.7, "max_tokens": 256, "think": True}, **kwargs,
         })
 
     def test_nothing_is_written_before_the_first_turn(self):
@@ -613,48 +610,48 @@ class RecorderTests(TempDirTests):
 
     def test_turns_go_to_one_file(self):
         recorder = self.recorder(replay_of="20260101-000000-aaaaaa")
-        recorder.record("Say hi.", "Hi there!", language="en")
+        recorder.record("Say hi.", "Hi there!")
         first_id = recorder.chat["id"]
-        recorder.record("Next", "Sure", language="es", lookup=True)
-        recorder.record("Cut", "Par", language="es", truncated=True)
+        recorder.record("Next", "Sure", lookup=True)
+        recorder.record("Cut", "Par", truncated=True)
         self.assertEqual(recorder.chat["id"], first_id)
         self.assertEqual(self.files(), [f"{first_id}.json"])
         saved = chat_store.load_chat(self.dir, first_id)
         self.assertEqual([m["content"] for m in saved["messages"]], ["Say hi.", "Hi there!", "Next", "Sure", "Cut", "Par"])
-        self.assertEqual([(m["language"], m["lookup"]) for m in saved["messages"][::2]], [("en", False), ("es", True), ("es", False)])
+        self.assertEqual([m["lookup"] for m in saved["messages"][::2]], [False, True, False])
         self.assertEqual([m["truncated"] for m in saved["messages"][1::2]], [False, False, True])
         self.assertEqual((saved["source"], saved["model"], saved["replay_of"]), ("terminal", "m", "20260101-000000-aaaaaa"))
         self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
 
     def test_start_over_begins_a_new_file(self):
         recorder = self.recorder()
-        recorder.record("A", "a", language="en")
+        recorder.record("A", "a")
         first_id = recorder.chat["id"]
         recorder.start_over()
-        recorder.record("A", "a", language="en")  # the same exchange again still gets its own file
+        recorder.record("A", "a")  # the same exchange again still gets its own file
         self.assertNotEqual(recorder.chat["id"], first_id)
         self.assertEqual(len(self.files()), 2)
 
     def test_a_chat_deleted_while_open_is_not_saved_again_until_reset(self):
         recorder = self.recorder()
-        recorder.record("Private", "ok", language="en")
+        recorder.record("Private", "ok")
         first_id = recorder.chat["id"]
         self.assertTrue(chat_store.delete_chat(self.dir, first_id))
         errors = io.StringIO()
         with redirect_stderr(errors):
-            recorder.record("Later", "ok", language="en")
-            recorder.record("Even later", "ok", language="en")
+            recorder.record("Later", "ok")
+            recorder.record("Even later", "ok")
         self.assertEqual(errors.getvalue().count("This chat was deleted"), 1)
         self.assertEqual(chat_store.list_chats(self.dir), [])
         recorder.start_over()
-        recorder.record("Fresh", "ok", language="en")
+        recorder.record("Fresh", "ok")
         (saved,) = [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)]
         self.assertEqual([m["content"] for m in saved["messages"]], ["Fresh", "ok"])
         self.assertNotEqual(saved["id"], first_id)
 
     def test_a_file_removed_by_hand_while_a_save_waits_for_the_lock_is_not_written_again(self):
         recorder = self.recorder()
-        recorder.record("Private", "ok", language="en")
+        recorder.record("Private", "ok")
         path = self.dir / f"{recorder.chat['id']}.json"
         ready = self.dir.parent / "locked"
         holder = subprocess.Popen([
@@ -670,16 +667,16 @@ class RecorderTests(TempDirTests):
             self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
             time.sleep(0.02)
         with redirect_stderr(io.StringIO()):
-            recorder.record("Later", "ok", language="en")  # waits, then finds the file gone
+            recorder.record("Later", "ok")  # waits, then finds the file gone
         self.assertEqual(holder.wait(timeout=20), 0)
         self.assertFalse(path.exists())
 
     def test_a_file_removed_by_hand_while_open_is_not_written_again(self):
         recorder = self.recorder()
-        recorder.record("Private", "ok", language="en")
+        recorder.record("Private", "ok")
         (self.dir / f"{recorder.chat['id']}.json").unlink()
         with redirect_stderr(io.StringIO()):
-            recorder.record("Later", "ok", language="en")
+            recorder.record("Later", "ok")
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_a_save_failure_warns_once_keeps_the_turns_and_never_raises(self):
@@ -687,27 +684,31 @@ class RecorderTests(TempDirTests):
         recorder = self.recorder()
         errors = io.StringIO()
         with redirect_stderr(errors):
-            recorder.record("One", "1", language="en")
-            recorder.record("Two", "2", language="en")
+            recorder.record("One", "1")
+            recorder.record("Two", "2")
         self.assertEqual(errors.getvalue().count("Could not save this chat:"), 1)
         self.assertEqual(len(recorder.chat["messages"]), 4)  # kept in memory
         # Once the folder works, the next turn writes everything.
         self.dir.unlink()
-        recorder.record("Three", "3", language="en")
+        recorder.record("Three", "3")
         self.assertEqual(len(chat_store.load_chat(self.dir, recorder.chat["id"])["messages"]), 6)
 
-    def test_a_chat_starts_in_the_language_of_its_first_turn(self):
-        recorder = self.recorder(language="en")
-        recorder.record("Hola", "Hola", language="es")  # after /language es, or /language es then /reset
-        self.assertEqual(recorder.chat["language"], "es")
-        self.assertEqual(chat_store.replay_inputs(recorder.chat, "es"), ["Hola"])
+    def test_a_new_chat_is_marked_english_and_its_messages_carry_no_language(self):
+        recorder = self.recorder()
+        recorder.record("Hola", "Hello")
+        recorder.record("你好", "Hello again", lookup=True)
+        saved = chat_store.load_chat(self.dir, recorder.chat["id"])
+        # Always "en", so an older app that requires the field still reads the chat after a rollback.
+        self.assertEqual(saved["language"], "en")
+        self.assertTrue(all("language" not in message for message in saved["messages"]))
+        self.assertEqual(chat_store.replay_inputs(saved), ["Hola", "/lookup 你好"])
 
     def test_recorder_for(self):
         self.assertIsNone(chat_store.recorder_for(SimpleNamespace()))
         self.assertIsNone(chat_store.recorder_for(SimpleNamespace(chats=None)))
-        args = SimpleNamespace(chats=self.dir, model="x", language="es", temperature=0.2, max_tokens=9, think=False, replay_of="r")
+        args = SimpleNamespace(chats=self.dir, model="x", temperature=0.2, max_tokens=9, think=False, replay_of="r")
         recorder = chat_store.recorder_for(args)
-        self.assertEqual((recorder.model, recorder.language, recorder.replay_of), ("x", "es", "r"))
+        self.assertEqual((recorder.model, recorder.replay_of), ("x", "r"))
         self.assertEqual(recorder.settings, {"temperature": 0.2, "max_tokens": 9, "think": False})
         bare = chat_store.recorder_for(SimpleNamespace(chats=self.dir, model="x"))
         self.assertEqual(bare.settings, {"temperature": None, "max_tokens": None, "think": None})
@@ -737,8 +738,8 @@ class TerminalChatTests(TempDirTests):
                 raise ReplyTruncated()
 
         output = io.StringIO()
-        with patch("local_chat.APPROVED_LANGUAGES", LANGUAGES), patch("builtins.input", side_effect=inputs) as read, \
-                patch("local_chat.stream_reply", side_effect=stream), redirect_stdout(output), redirect_stderr(self.errors):
+        with patch("builtins.input", side_effect=inputs) as read, patch("local_chat.stream_reply", side_effect=stream), \
+                redirect_stdout(output), redirect_stderr(self.errors):
             self.assertEqual(chat(args), 0)
         return sent, output.getvalue(), read
 
@@ -746,12 +747,24 @@ class TerminalChatTests(TempDirTests):
         return [chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)]
 
     def test_a_conversation_is_saved(self):
-        self.run_chat(["Hello there", "/language es", "Hola", "/exit"], terminal_args(chats=self.dir, language="en"), ["First", "Segundo"])
+        self.run_chat(["Hello there", "Hola", "/exit"], terminal_args(chats=self.dir), ["First", "Second"])
         (saved,) = self.saved()
-        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello there", "First", "Hola", "Segundo"])
-        self.assertEqual([m.get("language") for m in saved["messages"][::2]], ["en", "es"])
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello there", "First", "Hola", "Second"])
+        self.assertEqual(saved["language"], "en")
+        self.assertTrue(all("language" not in message for message in saved["messages"]))
         self.assertEqual((saved["title"], saved["source"], saved["model"]), ("Hello there", "terminal", DEFAULT_MODEL))
         self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
+
+    def test_the_old_language_command_prints_a_note_and_the_chat_goes_on(self):
+        sent, output, _ = self.run_chat(
+            ["/language", "/language es", "/language zh please", "Hola", "/exit"], terminal_args(chats=self.dir), ["Hello"],
+        )
+        self.assertEqual(sent, ["Hola"])
+        self.assertEqual(output.count(ENGLISH_ONLY.format("/language") + "\n"), 3)
+        self.assertEqual(ENGLISH_ONLY.format("/language"), "CsoulGPT replies in English only; /language was removed.")
+        self.assertNotIn("Reply language", output)
+        (saved,) = self.saved()
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hola", "Hello"])
 
     def test_nothing_is_saved_without_a_chats_folder(self):
         self.run_chat(["Hello", "/exit"], terminal_args())
@@ -797,25 +810,26 @@ class TerminalChatTests(TempDirTests):
     def test_a_cut_off_lookup_counted_in_another_language_keeps_its_own_details(self):
         with patch("local_chat.knowledge.lookup", return_value=[]):
             self.run_chat(
-                ["/lookup bicycles", "/language es", "¿Cuántas letras tiene tu última respuesta?", "/exit"], terminal_args(chats=self.dir, language="en"),
+                ["/lookup bicycles", "¿Cuántas letras tiene tu última respuesta?", "/exit"], terminal_args(chats=self.dir),
                 [None],
             )
         (saved,) = self.saved()
         first, cut, second, counted = saved["messages"]
-        self.assertEqual((first["content"], first["language"], first["lookup"]), ("bicycles", "en", True))
+        self.assertEqual((first["content"], first["lookup"]), ("bicycles", True))
         self.assertEqual((cut["content"], cut["truncated"]), ("Part", True))
-        self.assertEqual((second["language"], second["lookup"], counted["truncated"]), ("es", False, False))
+        self.assertEqual((second["lookup"], counted["content"], counted["truncated"]), (False, "4 letters.", False))
+        self.assertTrue(all("language" not in message for message in saved["messages"]))
 
     def test_awkward_prompts_replay_unchanged(self):
-        saved = chat_store.new_chat(model="m", language="en", source="browser")
+        saved = chat_store.new_chat(model="m", source="browser")
         prompts = [
             ("line one\n/end\nline three", False), ("  /reset", False), ("/end", False),
             ("what is a\n  bicycle?", True), ("/language es", False),
         ]
         for prompt, lookup in prompts:
-            chat_store.add_turn(saved, prompt, "r", language="en", lookup=lookup)
+            chat_store.add_turn(saved, prompt, "r", lookup=lookup)
         with patch("local_chat.knowledge.lookup", return_value=[]) as lookup:
-            sent, _, _ = self.run_chat(["/exit"], terminal_args(language="en", replay_lines=chat_store.replay_inputs(saved)))
+            sent, _, _ = self.run_chat(["/exit"], terminal_args(replay_lines=chat_store.replay_inputs(saved)))
         self.assertEqual(sent, ["line one\n/end\nline three", "  /reset", "/end", "what is a\n  bicycle?", "/language es"])
         typed = ["/paste", "  keep spaces", "/end", "/paste", " /end", "/end", "/exit"]
         self.run_chat(typed, terminal_args(chats=self.dir))
@@ -839,28 +853,27 @@ class TerminalChatTests(TempDirTests):
         self.assertEqual(self.errors.getvalue().count("Could not save this chat"), 1)
 
     def test_replay_lines_come_before_the_keyboard(self):
-        replay = ["First", "/language es", "Segundo", PASTE_COMMAND, "a", "b", PASTE_END]
+        replay = ["First", "Segundo", PASTE_COMMAND, "a", "b", PASTE_END]
         sent, output, read = self.run_chat(
             ["Mine", "/exit"], terminal_args(chats=self.dir, replay_lines=replay, replay_of="20260101-000000-aaaaaa"),
         )
         self.assertEqual(sent, ["First", "Segundo", "a\nb", "Mine"])
         self.assertEqual(read.call_count, 2)  # only "Mine" and "/exit" were typed
         self.assertIn("You> First\n", output)
-        self.assertIn("You> /language es\n", output)
         self.assertIn("... a\n", output)
         (saved,) = self.saved()
         self.assertEqual(saved["replay_of"], "20260101-000000-aaaaaa")
         self.assertEqual([m["content"] for m in saved["messages"][::2]], ["First", "Segundo", "a\nb", "Mine"])
-        self.assertEqual([m["language"] for m in saved["messages"][::2]], ["en", "es", "es", "es"])
+        self.assertTrue(all("language" not in message for message in saved["messages"]))
 
     def test_a_saved_chat_replays_to_the_same_messages(self):
         self.run_chat(
-            ["What is 2+2?", "/language es", PASTE_COMMAND, "line one", "/line two", PASTE_END, "/exit"],
-            terminal_args(chats=self.dir, language="en"),
+            ["What is 2+2?", PASTE_COMMAND, "line one", "/line two", PASTE_END, "/exit"],
+            terminal_args(chats=self.dir),
         )
         (original,) = self.saved()
         lines = chat_store.replay_inputs(original)
-        sent, _, _ = self.run_chat(["/exit"], terminal_args(chats=self.dir, language="en", replay_lines=lines))
+        sent, _, _ = self.run_chat(["/exit"], terminal_args(chats=self.dir, replay_lines=lines))
         self.assertEqual(sent, ["What is 2+2?", "line one\n/line two"])
 
     def test_replay_without_saving(self):
@@ -1012,22 +1025,23 @@ class BrowserTests(TempDirTests):
             if error:
                 raise error
 
-        with patch("browser_chat.stream_reply", side_effect=stream), patch("browser_chat.APPROVED_LANGUAGES", LANGUAGES):
+        with patch("browser_chat.stream_reply", side_effect=stream):
             status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args)
         self.assertEqual(status, 200)
         return [json.loads(line) for line in content.splitlines()]
 
     def test_the_first_turn_creates_a_chat_and_the_done_event_names_it(self):
-        events = self.post({"prompt": " Hello ", "language": "es", "lookup": False})
+        events = self.post({"prompt": " Hello ", "language": "es", "lookup": False})  # the language is ignored
         self.assertEqual(events[0], {"text": "ok"})
         chat_id = events[-1]["chat"]
         self.assertTrue(chat_store.is_valid_id(chat_id))
         self.assertEqual(events[-1], {"done": True, "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
-        self.assertEqual((saved["source"], saved["model"], saved["language"], saved["title"]), ("browser", "m", "es", "Hello"))
+        self.assertEqual((saved["source"], saved["model"], saved["title"]), ("browser", "m", "Hello"))
+        self.assertEqual(saved["language"], "en")
         self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
         self.assertEqual([(m["role"], m["content"]) for m in saved["messages"]], [("user", "Hello"), ("assistant", "ok")])
-        self.assertEqual(saved["messages"][0]["language"], "es")
+        self.assertNotIn("language", saved["messages"][0])
         self.assertFalse(saved["messages"][1]["truncated"])
 
     def test_a_later_turn_with_the_chat_id_is_appended(self):
@@ -1112,12 +1126,12 @@ class BrowserTests(TempDirTests):
         saved = chat_store.load_chat(self.dir, chat_id)
         self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "First", "Story", "Sec\nond"])
 
-    def test_a_reply_restarted_in_another_language_replaces_the_saved_one(self):
+    def test_a_restarted_reply_replaces_the_saved_one(self):
         chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",))[-1]["chat"]
-        self.post({"prompt": "Hello", "language": "es", "chat": chat_id, "turn": "t1"}, chunks=("Hola",))
+        self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"}, chunks=("Hello again",))
         saved = chat_store.load_chat(self.dir, chat_id)
-        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hola"])
-        self.assertEqual(saved["messages"][0]["language"], "es")
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hello again"])
+        self.assertNotIn("language", saved["messages"][0])
 
     def test_a_malformed_turn_field_is_a_bad_request(self):
         for bad in ["", "a b", "../x", "x" * 65, 5, ["t"]]:
@@ -1164,7 +1178,7 @@ class BrowserTests(TempDirTests):
         chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",))[-1]["chat"]
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
             self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"}, chunks=("Hi again",))
-        self.post({"prompt": "Hello", "language": "es", "chat": chat_id, "turn": "t1"}, chunks=("Hola",))
+        self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"}, chunks=("Hola",))
         self.post({"prompt": "Next", "chat": chat_id, "turn": "t2"})
         saved = chat_store.load_chat(self.dir, chat_id)
         self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hola", "Next", "ok"])
@@ -1201,8 +1215,8 @@ class BrowserTests(TempDirTests):
         self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Three"])
 
     def test_a_page_id_that_names_a_terminal_chat_starts_a_new_chat(self):
-        terminal = chat_store.new_chat(model="m", language="en", source="terminal")
-        chat_store.add_turn(terminal, "Mine", "r", language="en")
+        terminal = chat_store.new_chat(model="m", source="terminal")
+        chat_store.add_turn(terminal, "Mine", "r")
         chat_store.save_chat(self.dir, terminal)
         new_id = self.post({"prompt": "Browser", "chat": terminal["id"]})[-1]["chat"]
         self.assertNotEqual(new_id, terminal["id"])
@@ -1213,8 +1227,8 @@ class BrowserTests(TempDirTests):
         chosen = "20260101-000000-aaaaaa"
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
             self.post({"prompt": "Mine", "chat": chosen}, args=args)  # never written
-        other = chat_store.new_chat(model="m", language="en", source="terminal", chat_id=chosen)
-        chat_store.add_turn(other, "Someone else's", "r", language="en")
+        other = chat_store.new_chat(model="m", source="terminal", chat_id=chosen)
+        chat_store.add_turn(other, "Someone else's", "r")
         chat_store.save_chat(self.dir, other)
         new_id = self.post({"prompt": "Next", "chat": chosen}, args=args)[-1]["chat"]
         self.assertNotEqual(new_id, chosen)
@@ -1380,9 +1394,9 @@ class BrowserTests(TempDirTests):
     # Compaction in the browser.
 
     def long_saved_chat(self, turns=22):
-        saved = chat_store.new_chat(model="m", language="en", source="browser")
+        saved = chat_store.new_chat(model="m", source="browser")
         for n in range(turns):
-            chat_store.add_turn(saved, f"Question about {tag(100 + n)}", words(tag(n), 1400), language="en")
+            chat_store.add_turn(saved, f"Question about {tag(100 + n)}", words(tag(n), 1400))
         chat_store.save_chat(self.dir, saved, new=True)
         return saved
 
@@ -1402,7 +1416,7 @@ class BrowserTests(TempDirTests):
             seen.append(messages)
             yield "ok"
 
-        with patch("browser_chat.stream_reply", side_effect=stream), patch("browser_chat.APPROVED_LANGUAGES", LANGUAGES):
+        with patch("browser_chat.stream_reply", side_effect=stream):
             status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args, gone=gone)
         self.assertEqual(status, 200)
         return [json.loads(line) for line in content.splitlines()], (seen[0] if seen else None)
@@ -1521,7 +1535,7 @@ class CommandLineTests(TempDirTests):
         import main
 
         output, errors = io.StringIO(), io.StringIO()
-        with patch("sys.argv", ["main.py", *argv]), patch("main.APPROVED_LANGUAGES", LANGUAGES), \
+        with patch("sys.argv", ["main.py", *argv]), \
                 patch("main.supports_thinking", return_value=False), patch("main.check_ollama", return_value=False) as ollama, \
                 patch("main.chat", **(chat_patch or {"return_value": 0})) as chat_command, \
                 patch("browser_chat.serve", return_value=0) as serve, redirect_stdout(output), redirect_stderr(errors):
@@ -1549,7 +1563,6 @@ class CommandLineTests(TempDirTests):
         code, *_, output, errors = self.run_main(["chats", "show", second["id"], "--chats", str(self.dir)])
         self.assertEqual(code, 0)
         self.assertEqual(output.splitlines()[0], f"{second['id']}  m  en  {second['created']}")
-        self.assertIn(f"{second['id']}  m  en  {second['created']}", output)
         self.assertIn("You> Newer chat\nmore\n", output)
         self.assertIn("Bot> Reply two\n", output)
         code, *_, output, errors = self.run_main(["chats", "delete", first["id"], "--chats", str(self.dir)])
@@ -1602,37 +1615,46 @@ class CommandLineTests(TempDirTests):
     def test_defaults_are_unchanged(self):
         _, chat_command, *_ = self.run_main(["chat"])
         args = chat_command.call_args.args[0]
-        self.assertEqual((args.model, args.language, args.replay), (DEFAULT_MODEL, "en", None))
+        self.assertEqual((args.model, args.replay), (DEFAULT_MODEL, None))
         self.assertFalse(hasattr(args, "replay_lines"))
-        _, chat_command, *_ = self.run_main(["chat", "--model", "other", "--language", "es"])
-        self.assertEqual((chat_command.call_args.args[0].model, chat_command.call_args.args[0].language), ("other", "es"))
+        _, chat_command, *_ = self.run_main(["chat", "--model", "other"])
+        self.assertEqual(chat_command.call_args.args[0].model, "other")
         with self.assertRaises(SystemExit):
             with redirect_stderr(io.StringIO()):
                 self.run_main(["chat", "--model", " "])
 
-    def test_replay_uses_the_saved_model_and_language(self):
-        saved = self.save(("Hola", "r"), model="saved-model", language="es")
-        saved["messages"][0]["language"] = "es"
-        chat_store.add_turn(saved, "Back in English", "r", language="en")
+    def test_the_old_language_option_prints_a_note_and_the_chat_goes_on(self):
+        for argv in (["--language", "es"], ["--language=zh"], ["--language"], ["--language", "xx", "--model", "other"]):
+            with self.subTest(argv=argv):
+                code, chat_command, _, _, output, errors = self.run_main(["chat", *argv])
+                self.assertEqual(code, 0)
+                chat_command.assert_called_once()
+                self.assertEqual(errors, "CsoulGPT replies in English only; --language was removed.\n")
+                self.assertEqual(output, "")
+        code, chat_command, _, _, _, errors = self.run_main(["chat"])
+        self.assertEqual((code, errors), (0, ""))
+
+    def test_replay_uses_the_saved_model(self):
+        saved = self.save(("Hola", "r"), model="saved-model")
+        chat_store.add_turn(saved, "Back in English", "r")
         chat_store.save_chat(self.dir, saved)
         code, chat_command, _, _, output, _ = self.run_main(["chat", "--replay", saved["id"], "--chats", str(self.dir)])
         self.assertEqual(code, 0)
         args = chat_command.call_args.args[0]
-        self.assertEqual((args.model, args.language, args.replay_of), ("saved-model", "es", saved["id"]))
-        self.assertEqual(args.replay_lines, ["Hola", "/language en", "Back in English"])
+        self.assertEqual((args.model, args.replay_of), ("saved-model", saved["id"]))
+        self.assertEqual(args.replay_lines, ["Hola", "Back in English"])
         self.assertEqual(args.chats, self.dir)
         self.assertEqual(output, f"Replaying chat {saved['id']}: 4 messages with saved-model.\n")
 
     def test_replay_flags_override_the_saved_chat(self):
-        saved = self.make(("Hola", "r"), model="saved-model", language="es")
-        saved["messages"][0]["language"] = "es"
+        saved = self.make(("Hola", "r"), model="saved-model")
         chat_store.save_chat(self.dir, saved)
         _, chat_command, *_ = self.run_main(
-            ["chat", "--replay", saved["id"], "--chats", str(self.dir), "--model", "mine", "--language", "pt"],
+            ["chat", "--replay", saved["id"], "--chats", str(self.dir), "--model", "mine"],
         )
         args = chat_command.call_args.args[0]
-        self.assertEqual((args.model, args.language), ("mine", "pt"))
-        self.assertEqual(args.replay_lines, ["/language es", "Hola"])  # the terminal starts in pt
+        self.assertEqual(args.model, "mine")
+        self.assertEqual(args.replay_lines, ["Hola"])
 
     def test_replay_of_a_missing_chat_stops_before_ollama(self):
         for replay in ("20260101-000000-aaaaaa", "../x"):
@@ -1664,6 +1686,132 @@ class CommandLineTests(TempDirTests):
         self.assertEqual(len(copies), 1)
         self.assertEqual(copies[0]["replay_of"], saved["id"])
         self.assertEqual([m["content"] for m in copies[0]["messages"]], ["Hello", "Again", "Second", "Again"])
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+SPANISH_CHAT = "20261201-101500-5ba15f"
+CHINESE_CHAT = "20261202-093000-c41a7e"
+FIXTURE_FILES = {SPANISH_CHAT: "chat-v1-spanish.json", CHINESE_CHAT: "chat-v1-chinese.json"}
+SPANISH_SHOW = (
+    "20261201-101500-5ba15f  lfm2.5:8b  es  2026-12-01T10:15:00Z\n"
+    "You> Hola, ¿cómo estás?\n"
+    "Bot> ¡Muy bien, gracias! ¿Y tú?\n"
+    "You> Tell me one fact about the moon.\n"
+    "Bot> The moon is slowly drifting away from Earth, about 3.8 centimeters each year.\n"
+    "You> ¿Cuántas letras tiene tu última respuesta?\n"
+    "Bot> 62 letras.\n"
+    "You> bicycles\n"
+    "Bot> Una bicicleta es un vehículo de dos ruedas.\n"
+)
+CHINESE_SHOW = (
+    "20261202-093000-c41a7e  lfm2.5:8b  zh  2026-12-02T09:30:00Z\n"
+    "You> 你好！今天过得怎么样？\n"
+    "Bot> 我很好，谢谢！你呢？\n"
+    "You> 17 乘以 23 等于多少？\n请只回答数字。\n"
+    "Bot> 391。\n"
+)
+
+
+class OldChatsWithALanguageTests(TempDirTests):
+    """Version 1 chats written when CsoulGPT had reply languages: read as saved, never rewritten, replayed in English."""
+
+    run_main = CommandLineTests.run_main
+
+    def install(self, chat_id):
+        """Copy a fixture into the chats folder and return the bytes the copy holds."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        data = (FIXTURES / FIXTURE_FILES[chat_id]).read_bytes()
+        (self.dir / f"{chat_id}.json").write_bytes(data)
+        return data
+
+    def fixture_bytes(self, chat_id):
+        return (self.dir / f"{chat_id}.json").read_bytes()
+
+    def replay(self, chat_id, lookup_pack=()):
+        """Replay the saved chat in the terminal, with a stand-in model; return what the model saw and what was printed."""
+        saved = chat_store.load_chat(self.dir, chat_id)
+        seen = []
+
+        def stream(args, messages, **_):
+            seen.append(messages)
+            yield "Reply"
+
+        args = terminal_args(chats=self.dir, replay_lines=chat_store.replay_inputs(saved), replay_of=chat_id)
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=["/exit"]), patch("local_chat.stream_reply", side_effect=stream), \
+                patch("local_chat.knowledge.lookup", return_value=list(lookup_pack)), redirect_stdout(output):
+            self.assertEqual(chat(args), 0)
+        return seen, output.getvalue()
+
+    def test_both_languages_open_and_list(self):
+        for chat_id, language in ((SPANISH_CHAT, "es"), (CHINESE_CHAT, "zh")):
+            with self.subTest(chat=chat_id):
+                self.install(chat_id)
+                saved = chat_store.load_chat(self.dir, chat_id)
+                self.assertEqual((saved["language"], saved["version"]), (language, 1))  # read as saved
+        found = chat_store.list_chats(self.dir)
+        self.assertEqual({item["id"] for item in found}, {SPANISH_CHAT, CHINESE_CHAT})
+        self.assertTrue(all("language" not in item for item in found))
+
+    def test_chats_show_prints_each_chat_exactly_as_saved(self):
+        for chat_id, expected in ((SPANISH_CHAT, SPANISH_SHOW), (CHINESE_CHAT, CHINESE_SHOW)):
+            with self.subTest(chat=chat_id):
+                self.install(chat_id)
+                code, *_, output, errors = self.run_main(["chats", "show", chat_id, "--chats", str(self.dir)])
+                self.assertEqual((code, output, errors), (0, expected, ""))
+
+    def test_replay_lines_are_the_user_turns_with_no_language_switch(self):
+        self.install(SPANISH_CHAT)
+        self.install(CHINESE_CHAT)
+        self.assertEqual(chat_store.replay_inputs(chat_store.load_chat(self.dir, SPANISH_CHAT)), [
+            "Hola, ¿cómo estás?", "Tell me one fact about the moon.", "¿Cuántas letras tiene tu última respuesta?",
+            "/lookup bicycles",
+        ])
+        self.assertEqual(chat_store.replay_inputs(chat_store.load_chat(self.dir, CHINESE_CHAT)), [
+            "你好！今天过得怎么样？", PASTE_COMMAND, "17 乘以 23 等于多少？\n请只回答数字。", PASTE_END,
+        ])
+        code, chat_command, *_ = self.run_main(["chat", "--replay", SPANISH_CHAT, "--chats", str(self.dir)])
+        self.assertEqual(code, 0)
+        args = chat_command.call_args.args[0]
+        self.assertEqual((args.model, args.replay_of), ("lfm2.5:8b", SPANISH_CHAT))
+        self.assertNotIn("/language", " ".join(args.replay_lines))
+
+    def test_the_replay_sends_every_turn_under_the_english_rule(self):
+        # The letter count is answered without the model.
+        for chat_id, expected in (
+            (SPANISH_CHAT, ["Hola, ¿cómo estás?", "Tell me one fact about the moon.", "bicycles"]),
+            (CHINESE_CHAT, ["你好！今天过得怎么样？", "17 乘以 23 等于多少？\n请只回答数字。"]),
+        ):
+            with self.subTest(chat=chat_id):
+                self.install(chat_id)
+                seen, output = self.replay(chat_id)
+                self.assertEqual([messages[-1]["content"] for messages in seen], expected)
+                for messages in seen:
+                    self.assertEqual(messages[0], {"role": "system", "content": system_prompt(DEFAULT_MODEL)})
+                    self.assertIn(ENGLISH_RULE, messages[0]["content"])
+                self.assertIn(ENGLISH_REMINDER, seen[0])  # non-English text brings the English reminder, as in any chat
+                self.assertNotIn("/language", output)
+                self.assertNotIn(ENGLISH_ONLY.format("/language"), output)
+
+    def test_the_files_are_never_rewritten_and_new_chats_are_english(self):
+        saved_bytes = {chat_id: self.install(chat_id) for chat_id in (SPANISH_CHAT, CHINESE_CHAT)}
+        for chat_id in saved_bytes:
+            chat_store.load_chat(self.dir, chat_id)
+        chat_store.list_chats(self.dir)
+        for chat_id in saved_bytes:
+            self.run_main(["chats", "show", chat_id, "--chats", str(self.dir)])
+            self.run_main(["chat", "--replay", chat_id, "--chats", str(self.dir)])
+            self.replay(chat_id)
+        for chat_id, data in saved_bytes.items():
+            self.assertEqual(self.fixture_bytes(chat_id), data)
+        copies = [
+            chat_store.load_chat(self.dir, item["id"]) for item in chat_store.list_chats(self.dir)
+            if item["id"] not in saved_bytes
+        ]
+        self.assertEqual({copy["replay_of"] for copy in copies}, set(saved_bytes))
+        for copy in copies:
+            self.assertEqual(copy["language"], "en")
+            self.assertTrue(all("language" not in message for message in copy["messages"]))
 
 
 if __name__ == "__main__":
