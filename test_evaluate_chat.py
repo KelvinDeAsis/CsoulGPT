@@ -3042,6 +3042,22 @@ class ComparatorDigestTests(unittest.TestCase):
                 compare_runs(*runs)
             self.assertIn("input_sha256", str(caught.exception))
 
+    def test_hashes_must_come_from_collection(self):
+        # A regrade by an older grader could stamp hashes it never checked: without the collection mark it is refused.
+        parent, candidate = self.runs()
+        candidate["regraded_from"] = "old.json"
+        candidate.pop("input_hashes_from_collection", None)
+        with self.assertRaises(evaluate_chat.CompareError) as caught:
+            compare_runs(parent, candidate)
+        self.assertIn("collect it again", str(caught.exception))
+        candidate["input_hashes_from_collection"] = True
+        compare_runs(parent, candidate)  # marked at collection: accepted
+        # A record marked inputs_unverified is refused even when it also carries a hash and the run is marked.
+        candidate["records"][0] = {**candidate["records"][0], "inputs_unverified": True}
+        with self.assertRaises(evaluate_chat.CompareError):
+            compare_runs(parent, candidate)
+        self.assertFalse(evaluate_chat.inputs_hashed_at_collection(candidate))
+
     def test_the_command_line_wants_the_current_grader_and_manifest(self):
         refused = CompareCommandLineRefusalTests().refused
         parent, candidate = self.runs(grader_sha256="1" * 64)

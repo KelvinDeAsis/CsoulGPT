@@ -22,7 +22,7 @@ While a reply streams, Send changes to Stop. Select Stop to keep the text receiv
 
 ### Reply language
 
-CsoulGPT replies in English. You can write in any language. Requests to translate into another language get a short English reply. The page has no language control. See [English-only replies](#english-only-replies).
+CsoulGPT replies in English. You can write in any language. Requests to translate into another language usually get a short English reply instead of a translation. The page has no language control. See [English-only replies](#english-only-replies).
 
 ### Long chats
 

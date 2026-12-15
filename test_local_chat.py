@@ -3668,6 +3668,10 @@ class RequestNoteClassificationTests(unittest.TestCase):
     def test_a_request_to_rate_a_translation_is_not_refused_as_a_translation(self):
         prompt = "Here is my translation into French, could you rate my wording?"
         self.assertEqual(self.notes(prompt), [RATING_NOTE])
+        self.assertEqual(self.notes("Rate my translation: Me gusta mucho la playa."), [RATING_NOTE])
+
+    def test_a_rating_question_inside_text_to_translate_does_not_win(self):
+        self.assertEqual(self.notes("Translate into Spanish: Is my translation good?"), [TRANSLATION_NOTE])
 
     def test_at_least_fifteen_real_requests_are_covered(self):
         self.assertGreaterEqual(len(self.TRANSLATION) + len(self.RATING), 15)

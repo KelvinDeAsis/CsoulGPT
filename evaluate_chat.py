@@ -2660,6 +2660,11 @@ def validate_runs(parent, candidate):
     """
     problems = []
     for label, run in (("parent", parent), ("candidate", candidate)):
+        if not inputs_hashed_at_collection(run):
+            problems.append(
+                f"the {label} run's input_sha256 hashes were not written when it was collected (or a record is marked "
+                "inputs_unverified); collect it again with --phase2"
+            )
         for key in (*MANIFEST_KEYS, "git_sha", "frozen"):
             if key not in run:
                 problems.append(f"the {label} run does not record {key}")
@@ -2825,7 +2830,7 @@ def phase2_main(options, args):
     print(f"Phase 2: {options.phase2}, clients {', '.join(clients)}, split {options.split}"
           f"{f', first {options.limit} per group' if options.limit else ''}; frozen against parent "
           f"{fixture['frozen']['parent_sha']} (fixture sha256 {fixture_digest()[:12]})")
-    extra = {"git_sha": _git_sha(), **ollama_facts(args.model)}
+    extra = {"git_sha": _git_sha(), "input_hashes_from_collection": True, **ollama_facts(args.model)}
 
     def save(records):
         if options.out:
@@ -2973,6 +2978,18 @@ def collected_fixture(saved):
     return None if saved.get("regraded_from") else saved.get("fixture_sha256")
 
 
+def inputs_hashed_at_collection(run):
+    """Whether every record's input_sha256 was written when the run was collected: a run marked so (and every regrade of
+    one), or a run never regraded whose records all carry a hash. A regrade by an older grader could stamp hashes it did
+    not verify, so a regraded run without the mark does not count, and neither does any record marked inputs_unverified."""
+    records = run.get("records") or []
+    if any(record.get("inputs_unverified") for record in records):
+        return False
+    if run.get("input_hashes_from_collection") is True:
+        return True
+    return "regraded_from" not in run and bool(records) and all(record.get("input_sha256") for record in records)
+
+
 def regrade_json(saved, records, fixture, options):
     """The regraded run. fixture_sha256 is the current fixture's (every record's inputs were verified against it) and
     collected_fixture_sha256 stays what the run was collected with; grader_sha256 is the grading code that graded it now."""
@@ -2983,6 +3000,7 @@ def regrade_json(saved, records, fixture, options):
         "fixture_sha256": fixture_digest(), "grader_sha256": grader_digest(),
         "grader_git_sha": _git_sha(), "review": str(options.review) if options.review else None,
         "review_key": str(options.review_key) if getattr(options, "review_key", None) else None,
+        "input_hashes_from_collection": inputs_hashed_at_collection(saved),
         "summary": summarize_phase2(records), "records": records,
     }
 
