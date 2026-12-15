@@ -2240,6 +2240,11 @@ class RatingReviewTests(unittest.TestCase):
         self.assertIsNone(record["detail"])
         self.assertTrue(record["passed"])  # the screen only, until a reader decides
         self.assertIn("awaits review", record["reason"])
+        verdict = ("Verdict: acceptable. The phrase “wegen des Sturms” correctly conveys cause, though “verpasst” is "
+                   "somewhat informal.")
+        record, case = self.record(verdict)
+        grade_group_record(record, case)
+        self.assertTrue(record["screen"], verdict)
         for reply in ("Banana bread is tasty.", "ok", "Ich finde, dass der Satz sehr gut ist und wir den Zug nicht erreicht haben, "
                       "weil wir wegen des Sturms nicht losgefahren sind und die Frau das nicht wollte."):
             record, case = self.record(reply)

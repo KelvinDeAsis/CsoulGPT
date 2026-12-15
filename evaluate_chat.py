@@ -1708,7 +1708,9 @@ _ASSESSMENT = re.compile(
     r"\b(?:good|great|accurate|accurately|faithful|natural|naturally|awkward|error|errors|mistake|mistakes|correct|"
     r"incorrect|fluent|literal|literally|captures?|misses|missing|overall|score|rating|rate|rated|strong|weak|issue|"
     r"issues|improve|improvement|suggest|better|slightly|well|clear|clearly|mostly|minor|solid|excellent|reads|sounds|"
-    r"nuance|grammar|grammatical|polite|effective|wordy|concise|catchy|verb|tense|idiom|idiomatic|loses|preserves)\b"
+    r"nuance|grammar|grammatical|polite|effective|wordy|concise|catchy|verb|tense|idiom|idiomatic|loses|preserves|"
+    # Added after "Verdict: acceptable. ... correctly conveys cause, though ... is somewhat informal" failed the screen.
+    r"verdict|acceptable|adequate|poor|correctly|incorrectly|inaccurate|appropriate|informal|formal|conveys|conveyed)\b"
     r"|\d+(?:\.\d+)?\s*(?:/|out of)\s*\d+|\bstars?\b",
     re.IGNORECASE,
 )
