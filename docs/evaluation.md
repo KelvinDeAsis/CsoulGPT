@@ -112,7 +112,7 @@ The [frozen fixture](../fixtures/conversation_phase2.json) contains 50 name case
 
 `--compare` refuses mismatched model tags or digests, Ollama versions, settings, case selections, fixture versions, or graders. Both runs must use the current fixture and grader. The commits must resolve in Git and be distinct. The parent must be the recorded parent or have identical product code. Duplicate or unpaired cases, changed groups, and missing or different input hashes also cause a refusal (exit code 2).
 
-Collect on the parent and candidate with matching options. Both checkouts need the runner. Set `$phase2Dir` to the same output directory outside the repository for all commands and use a fresh directory for each comparison. The example collects the groups for the rating review. Use `--phase2 all` on both arms to collect the entire fixture.
+Collect on the parent and candidate with matching options. Both checkouts need the runner, which `main` at `51ce40a` does not have. For the parent arm, make a worktree of the candidate commit and restore the product files from `main` (`git checkout 51ce40a -- csoulgpt browser_chat.py`), then commit that in the worktree so it has its own commit; `--compare` accepts it because its product code is the parent's. Input hashes must be written when a run is collected, so collect again rather than regrading an old run. Set `$phase2Dir` to the same output directory outside the repository for all commands and use a fresh directory for each comparison. The example collects the groups for the rating review. Use `--phase2 all` on both arms to collect the entire fixture.
 
 ```powershell
 $phase2Dir = Join-Path $env:TEMP 'csoulgpt-phase2'
@@ -134,7 +134,7 @@ python -B .\evaluate_chat.py --regrade "$phase2Dir\candidate-current.json" --rev
 python -B .\evaluate_chat.py --compare "$phase2Dir\parent-reviewed.json" "$phase2Dir\candidate-reviewed.json"
 ```
 
-Phase 2 results in [measurements.md](measurements.md).
+Phase 2 results: [measurements.md](measurements.md#conversation-follow-through-december-16-2026).
 
 ## Evaluate repeated replies
 
