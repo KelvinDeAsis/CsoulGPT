@@ -2557,6 +2557,9 @@ class UserNameTests(unittest.TestCase):
             "hi im kelvin de asis": "Kelvin",
             "hi I'm Kelvin De Asis, nice to meet you": "Kelvin",
             "I'm Maria de la Cruz.": "Maria",
+            # An English introduction after a Spanish greeting still counts, as on main.
+            "hola im kelvin": "Kelvin",
+            "buenas, I'm Kelvin": "Kelvin",
         }
         for text, name in cases.items():
             with self.subTest(text=text):

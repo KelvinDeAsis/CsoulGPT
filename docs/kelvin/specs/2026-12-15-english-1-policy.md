@@ -55,3 +55,5 @@ Run the import and `--help` smoke checks after each slice. Rollback is reverting
 - Restored `main`'s name-ending words ("y", "de") and short Spanish stop words in `user_name`; only the Spanish and Chinese introduction phrases are gone. "hi im kelvin de asis" finds Kelvin again; 35 introduction inputs match `main`.
 - New chats keep a top-level `"language": "en"` so `main` can still open them after a revert; messages carry no language. This replaces "writes no new language fields".
 - A translation request is not guaranteed an English reply: a new drift scenario showed the model translating in 10 of 10 runs (4 plain Spanish). Docs now say translation is not a feature and the model may still translate. Making translation requests reliably English is left to Phase 2.
+
+2026-12-15 · Re-audit follow-ups (after merge, decided on delegation): restored `hola|buenas` in the greeting so "hola im kelvin" finds Kelvin as on `main`; `chats show` prints `en` for a chat with no language; the translation drift scenario is listed but no longer sets the `--drift` exit code; the Word guide and docs corrected ("almost always" English, the pasted-note 2 of 10).

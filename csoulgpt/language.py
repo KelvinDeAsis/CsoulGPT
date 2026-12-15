@@ -283,7 +283,7 @@ def language_request(text):
 _NAME = r"(?P<name>[^\W\d_][\w'’-]*)"
 # Further capitalized words of a full name, as in "My name is Kelvin De Asis".
 _MORE_NAMES = r"(?P<more>(?:[ \t]+[A-Z][\w'’-]*){0,2})"
-_GREETING = r"(?:hi|hello|hey|hiya)"
+_GREETING = r"(?:hi|hello|hey|hiya|hola|buenas)"
 # "I'm" usually describes a state ("I'm tired"), so it counts only after a greeting
 # or before a capitalized word, then only before the end of a sentence or "and" or "from".
 # "y" and "de" stay too, so a surname such as "Kelvin de Asis" or "Maria de la Cruz" still ends a name.
