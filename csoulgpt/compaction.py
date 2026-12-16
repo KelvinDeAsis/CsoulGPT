@@ -562,15 +562,16 @@ def _best_cover(summaries, limit):
     return list(best[-1][1])
 
 
-def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_status=None, summarizer=None):
+def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_status=None, summarizer=None, cache_scope=None):
     """Return the Compaction for this history, calling the model to summarize old chunks when it is needed.
 
     history is the raw conversation as the page or terminal holds it; offset counts the messages (an even
     number) that come before it in the whole chat. Returns None when args.compact is false. store_summaries are
     the Summary objects a saved chat holds. cancelled is asked before each model call; once it is true,
     nothing is cached and ReplyCancelled is raised. on_status("compacting") is called once, before the first
-    wait for a summary. A summary the model cannot make (Ollama unreachable) is skipped without caching, so
-    the turn goes on without it; the reply's own request reports the problem.
+    wait for a summary. cache_scope separates in-memory entries without changing their on-disk keys.
+    A summary the model cannot make (Ollama unreachable) is skipped without caching, so the turn goes on
+    without it; the reply's own request reports the problem.
     """
     if not getattr(args, "compact", False):
         return None
@@ -582,7 +583,7 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     costs = exchange_costs(history)
     # A saved summary that runs past the end of this history, or lies inside it but was made from other
     # messages, may come from another tab that has moved on, so it is left out. One that crosses the page's
-    # first exchange is the caller's to check (the browser compares the overlap with the saved messages).
+    # first exchange is the caller's to check (the browser validates its complete suffix against the saved messages).
     store_summaries = [
         summary for summary in store_summaries
         if summary.end <= base + len(costs) - PROTECTED_EXCHANGES  # never the newest exchange
@@ -650,9 +651,10 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     # Chunks already summarized (or known to fail) cover the start of the chat again without any model call.
     done = 0
     for chunk in chunks:
-        known = cache.get(chunk.key)
+        cache_key = (cache_scope, chunk.key) if cache_scope is not None else chunk.key
+        known = cache.get(cache_key)
         if known is None and chunk.key in by_key:
-            cache.put(chunk.key, by_key[chunk.key].text)
+            cache.put(cache_key, by_key[chunk.key].text)
             known = True, by_key[chunk.key].text
         if known is None:
             break
@@ -666,19 +668,20 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     for chunk in chunks[done:]:
         if size <= TARGET * room:
             break
-        known = cache.get(chunk.key)
+        cache_key = (cache_scope, chunk.key) if cache_scope is not None else chunk.key
+        known = cache.get(cache_key)
         text = None if known is None else known[1]
         if known is None:
             if sum(message_cost(message) for message in chunk.messages) > chat_room:
                 text = None  # more than the summarizer can read; the same chunk always is
-                cache.put(chunk.key, None)
+                cache.put(cache_key, None)
             else:
                 _check_cancelled(cancelled)
                 if not announced and on_status is not None:
                     announced = True
                     on_status("compacting")
-                with cache.computing(chunk.key, cancelled):
-                    known = cache.get(chunk.key)  # another request may have finished it meanwhile
+                with cache.computing(cache_key, cancelled):
+                    known = cache.get(cache_key)  # another request may have finished it meanwhile
                     if known is not None:
                         text = known[1]
                         view.stats.reused += 1
@@ -688,7 +691,7 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
                             text = _make_summary(chunk, args, summarizer, cancelled, view.stats)
                         except ChatError:
                             break  # not the chunk's fault: nothing is cached, and the reply reports it
-                        cache.put(chunk.key, text)
+                        cache.put(cache_key, text)
         else:
             view.stats.reused += 1
         covers(chunk, text)

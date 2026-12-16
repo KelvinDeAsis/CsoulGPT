@@ -44,7 +44,7 @@ def ollama_endpoint(value=None):
         return DEFAULT_ENDPOINT
 
     def invalid(reason):
-        return ChatError(f"OLLAMA_HOST is invalid ({reason}): {value!r}. Use host, host:port, or http(s)://host[:port].")
+        return ChatError(f"OLLAMA_HOST is invalid ({reason}). Use host, host:port, or http(s)://host[:port].")
 
     scheme, separator, rest = text.partition("://")
     if separator:
@@ -78,7 +78,7 @@ def ollama_endpoint(value=None):
     elif port_text.isascii() and port_text.isdigit() and len(port_text) <= 5 and 1 <= int(port_text) <= 65535:
         port = int(port_text)
     else:
-        raise invalid(f"port {port_text!r} must be a number from 1 to 65535")
+        raise invalid("port must be a number from 1 to 65535")
 
     if not host and not bracketed and not separator and port_text is not None:
         host = "127.0.0.1"  # ':port' means the local machine

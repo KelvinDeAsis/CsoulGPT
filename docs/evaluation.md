@@ -76,8 +76,8 @@ The `translation request` scenario is in `REPORT_ONLY_DRIFT`. It counts replies 
 ```powershell
 python -B .\evaluate_chat.py --recall 20
 python -B .\evaluate_chat.py --name-recall 60
-python -B .\evaluate_chat.py --long-recall 50 --recall-depth 12000,24000 --output long-recall.json
-python -B .\evaluate_chat.py --compact-recall 5 --recall-depth 24000,48000 --output compact-recall.json
+python -B .\evaluate_chat.py --long-recall 50 --recall-depth 12000,24000 --output "$env:TEMP\long-recall.json"
+python -B .\evaluate_chat.py --compact-recall 5 --recall-depth 24000,48000 --output "$env:TEMP\compact-recall.json"
 ```
 
 `--recall N` runs the same three-turn chat N times at the app defaults. The user says “I play guitar.”, corrects it to “Correction: I actually play piano.”, then asks “What instrument do I play?” The summary counts replies that name only piano, both instruments, only guitar, or neither, plus generation failures. Replies that name both, such as “Piano, not guitar,” are listed for review because the check looks only for the words.
@@ -96,7 +96,7 @@ Add `--name-gap` to ask “What is my name?” after “hi im riley”, a reques
 
 ## Evaluate Phase 2 conversation cases
 
-The [frozen fixture](../fixtures/conversation_phase2.json) contains 50 name cases, 20 chat switches and resets, and four groups of 20 cases each for rating, correction, format, and translation. Each part or group is split evenly between tuning and holdout. Names and switches run through the interactive terminal loop and the browser's `/api/chat` handler. Earlier turns use fixture replies when the client calls the model. The last turn uses the live model if the client has no shortcut. Groups run through the shared conversation code.
+The [frozen fixture](../fixtures/conversation_phase2.json) contains 50 name cases, 20 chat switches and resets, and four groups of 20 cases each for rating, correction, format, and translation. Each part or group is split evenly between tuning and holdout. Names and switches run through the interactive terminal loop and the browser's `/api/chat` handler. Earlier turns use fixture replies when the client calls the model. The last turn uses the live model if the client has no shortcut. A switch needs successful setup and two distinct saved chats whose complete contents match their respective turns in the script. Groups run through the shared conversation code.
 
 | Option | What it does |
 | --- | --- |
@@ -110,12 +110,16 @@ The [frozen fixture](../fixtures/conversation_phase2.json) contains 50 name case
 | `--review FILE.json` with `--review-key FILE.key.json` | Applies a reader's `{"detail": true}` or `{"detail": false}` verdict to each blind rating ID when regrading. A rating passes when both the automatic screen and the detail review pass. |
 | `--compare PARENT.json CANDIDATE.json` | Pairs cases, reports differences with 95% bootstrap intervals, and checks the frozen pass criteria without calling the model. |
 
-`--compare` refuses mismatched model tags or digests, Ollama versions, settings, case selections, fixture versions, or graders. Both runs must use the current fixture and grader. The commits must resolve in Git and be distinct. The parent must be the recorded parent or have identical product code. Duplicate or unpaired cases, changed groups, and missing or different input hashes also cause a refusal (exit code 2).
+Every output path must be new, distinct and outside the repository, including the files derived from `--blind` and compact recall's `--output`. The evaluator opens each output exclusively and keeps writing progress to the file it created.
 
-Collect on the parent and candidate with matching options. Both checkouts need the runner, which `main` at `51ce40a` does not have. For the parent arm, make a worktree of the candidate commit and restore the product files from `main` (`git checkout 51ce40a -- csoulgpt browser_chat.py`), then commit that in the worktree so it has its own commit; `--compare` accepts it because its product code is the parent's. Input hashes must be written when a run is collected, so collect again rather than regrading an old run. Set `$phase2Dir` to the same output directory outside the repository for all commands and use a fresh directory for each comparison. The example collects the groups for the rating review. Use `--phase2 all` on both arms to collect the entire fixture.
+`--compare` requires matching settings and the current fixture and grader. It resolves distinct hexadecimal commit IDs after checking the manifest against the fixture. The parent must be the frozen parent or have identical product code. Each arm must contain every record selected by its part, client, split and limit. The comparer checks case metadata and collection-time input hashes against the fixture, then recomputes grades from saved replies and rating verdicts. Exit **0** means every selected gate passed, **1** means a final gate failed or a file operation failed, **2** means invalid input or incompatible runs, and **3** means the comparison has a partial or pending-review gate. Exit 3 still produces requested blind files.
+
+Collect on the frozen parent and candidate with matching options and the current runner. If needed, put the runner and fixture on a separate parent-derived commit while keeping the frozen parent's product files. The runner records commit evidence only when the evaluated product paths are clean at the start and end, with the same HEAD. Incremental and dirty runs can be inspected and regraded. Comparison requires the completed checkout verification and input hashes recorded at collection, so collect again for older runs that lack those fields or switch evidence. The JSON is editable and the check cannot prove a model ran, verify the reader's judgment, or detect edits restored between Git checks. Use the original collection files and keep the blind key with the person applying the verdicts.
+
+Set `$phase2Dir` to one new output directory outside Git for both arms. The example collects groups for rating review. Use `--phase2 all` on both arms to collect the entire fixture.
 
 ```powershell
-$phase2Dir = Join-Path $env:TEMP 'csoulgpt-phase2'
+$phase2Dir = Join-Path $env:TEMP ("csoulgpt-phase2-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $phase2Dir | Out-Null
 # In the parent checkout
 python -B .\evaluate_chat.py --phase2 groups --out "$phase2Dir\parent.json"

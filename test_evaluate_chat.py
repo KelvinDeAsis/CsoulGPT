@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr
+import copy
 import io
 import os
 import re
@@ -1812,6 +1813,26 @@ class DriverTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_switch_requires_both_chats_and_successful_setup(self):
+        case = next(case for case in FIXTURE["switches"] if case["question"] == "Who am I?")
+        live = FakeLive(lambda m: "I don't know your name yet.")
+        for client in ("terminal", "browser"):
+            traces, saved = evaluate_chat.DRIVERS[client](PHASE2_ARGS, evaluate_chat.switch_script(case, client), live)
+            for failure in ("missing chat", "mixed content", "failed setup"):
+                with self.subTest(client=client, failure=failure):
+                    observed = copy.deepcopy(saved)
+                    steps = copy.deepcopy(traces)
+                    setup = next(chat for chat in observed if chat["messages"][0]["content"] == steps[0].text)
+                    if failure == "missing chat":
+                        observed.remove(setup)
+                    elif failure == "mixed content":
+                        setup["messages"][1]["content"] = "Unexpected reply"
+                    else:
+                        steps[0].failure = "setup failed"
+                    record = run_switch_case(PHASE2_ARGS, case, client, live, lambda: "1",
+                                             drivers={client: lambda *args: (steps, observed)})
+                    self.assertFalse(record["passed"])
+
     def names_case(self, tag):
         return next(case for case in FIXTURE["names"] if case["tag"] == tag)
 
@@ -1997,7 +2018,7 @@ def manifest(sha, **changes):
     return {
         "model": "test-model", "model_digest": "digest-1", "ollama_version": "0.40.22", "temperature": 0, "think": True,
         "max_tokens": 2048, "fixture_sha256": fixture_digest(), "grader_sha256": evaluate_chat.grader_digest(), "part": "all",
-        "client": "both", "split": "tuning", "limit": None, "git_sha": sha, **changes,
+        "client": "both", "split": "tuning", "limit": None, "git_sha": sha, "product_checkout_verified": True, **changes,
     }
 
 
@@ -2011,11 +2032,17 @@ def pair(parent, candidate, **changes):
     return stamped(parent, PARENT_SHA), stamped(candidate, CANDIDATE_SHA, **changes)
 
 
+def compare_rows(parent, candidate, fixture=None):
+    """Exercise the gate arithmetic with synthetic grades."""
+    old, new = evaluate_chat._pair_records(parent, candidate)
+    return evaluate_chat._compare_rows(old, new, FIXTURE["frozen"], fixture)
+
+
 class CompareTests(unittest.TestCase):
     def test_paired_difference_counts_and_interval(self):
         parent = fake_run([True] * 40 + [False] * 10)
         candidate = fake_run([True] * 38 + [False] * 2 + [True] * 9 + [False])
-        [row] = compare_runs(*pair(parent, candidate))
+        [row] = compare_rows(parent, candidate)
         self.assertEqual((row["pairs"], row["parent"], row["candidate"]), (50, 40, 47))
         self.assertEqual((row["better"], row["worse"]), (9, 2))
         self.assertAlmostEqual(row["mean_difference"], 0.14)
@@ -2026,28 +2053,28 @@ class CompareTests(unittest.TestCase):
 
     def test_gates(self):
         def names(passed, parent=0):
-            return compare_runs(*pair(
+            return compare_rows(
                 fake_run([True] * parent + [False] * (50 - parent)), fake_run([True] * passed + [False] * (50 - passed)),
-            ))[0]["gate"]
+            )[0]["gate"]
 
         self.assertEqual(names(47), "PASS")
         self.assertEqual(names(46), "FAIL")
         self.assertEqual(names(47, parent=49), "FAIL")  # at least the parent's count
-        self.assertEqual(compare_runs(*pair(fake_run([True] * 10), fake_run([True] * 10)))[0]["gate"], "partial")
+        self.assertEqual(compare_rows(fake_run([True] * 10), fake_run([True] * 10))[0]["gate"], "partial")
 
         def groups(passed, parent):
-            return compare_runs(*pair(
+            return compare_rows(
                 fake_run([True] * parent + [False] * (20 - parent), "groups", "stream", "rating"),
                 fake_run([True] * passed + [False] * (20 - passed), "groups", "stream", "rating"),
-            ))[0]["gate"]
+            )[0]["gate"]
 
         self.assertEqual((groups(18, 15), groups(17, 15), groups(18, 19)), ("PASS", "FAIL", "FAIL"))
 
         def switches(passed):
-            return compare_runs(*pair(
+            return compare_rows(
                 fake_run([True] * 20, "switches", "browser", "switches"),
                 fake_run([True] * passed + [False] * (20 - passed), "switches", "browser", "switches"),
-            ))[0]["gate"]
+            )[0]["gate"]
 
         self.assertEqual((switches(20), switches(19)), ("PASS", "FAIL"))
 
@@ -2058,7 +2085,7 @@ class CompareTests(unittest.TestCase):
         candidate = {"frozen": FIXTURE["frozen"], "records": [
             *fake_run([True, True])["records"], *fake_run([False], "groups", "stream", "format")["records"],
         ]}
-        rows = compare_runs(*pair(parent, candidate))
+        rows = compare_rows(parent, candidate)
         self.assertEqual([(r["part"], r["group"], r["pairs"]) for r in rows], [("groups", "format", 1), ("names", "names", 2)])
         self.assertEqual([r["mean_difference"] for r in rows], [-1.0, 0.5])
         text = "\n".join(compare_lines(rows))
@@ -2075,6 +2102,42 @@ class CompareTests(unittest.TestCase):
 
 
 class Phase2CommandLineTests(unittest.TestCase):
+    def test_out_and_blind_must_have_distinct_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            with self.assertRaises(SystemExit) as caught, redirect_stderr(io.StringIO()):
+                self.run_cli(["--phase2", "names", "--limit", "1", "--out", str(path), "--blind", str(path)],
+                             FakeLive(says_your_name))
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(path.exists())
+
+    def test_exclusive_output_preserves_a_file_created_after_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+
+            def create_first(args, messages, **options):
+                path.write_text("created by another process", "utf-8")
+                yield "The day is Thursday."
+
+            with redirect_stderr(io.StringIO()):
+                code, _ = self.run_cli(["--phase2", "groups", "--limit", "1", "--out", str(path)], create_first)
+            self.assertEqual(code, 1)
+            self.assertEqual(path.read_text("utf-8"), "created by another process")
+
+    def test_compare_preserves_an_existing_derived_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent, candidate, blind = (Path(directory) / name for name in ("parent.json", "candidate.json", "blind.json"))
+            first, second = pair(fake_run([True]), fake_run([True]))
+            parent.write_text(json.dumps(first), "utf-8")
+            candidate.write_text(json.dumps(second), "utf-8")
+            key = blind.with_name("blind.key.json")
+            key.write_text("original", "utf-8")
+            with self.assertRaises(SystemExit) as caught, redirect_stderr(io.StringIO()):
+                self.run_cli(["--compare", str(parent), str(candidate), "--blind", str(blind)])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertEqual(key.read_text("utf-8"), "original")
+            self.assertFalse(blind.exists())
+
     def run_cli(self, argv, live=None):
         output = io.StringIO()
         with unittest.mock.patch.object(evaluate_chat, "check_ollama", return_value=False), \
@@ -2112,18 +2175,17 @@ class Phase2CommandLineTests(unittest.TestCase):
     def test_compare_mode_needs_no_model(self):
         with tempfile.TemporaryDirectory() as directory:
             parent, candidate = Path(directory) / "parent.json", Path(directory) / "candidate.json"
-            first, second = pair(fake_run([True] * 20, "groups", "stream", "rating"),
-                                 fake_run([True] * 17 + [False] * 3, "groups", "stream", "rating"))
+            first, second = pair(named_run([True] * 50), named_run([True] * 46 + [False] * 4))
             parent.write_text(json.dumps(first), "utf-8")
             candidate.write_text(json.dumps(second), "utf-8")
             blind = Path(directory) / "blind.json"
             code, text = self.run_cli(["--compare", str(parent), str(candidate), "--blind", str(blind)])
-            self.assertEqual(code, 1)  # 17 of 20 misses the gate
+            self.assertEqual(code, 1)  # 46 of 50 misses the gate
             self.assertIn("FAIL", text)
             self.assertIn(PARENT_SHA, text)
             self.assertIn(CANDIDATE_SHA, text)
             self.assertTrue(blind.with_name("blind.key.json").is_file())
-            self.assertEqual(len(json.loads(blind.read_text("utf-8"))), 40)
+            self.assertEqual(len(json.loads(blind.read_text("utf-8"))), 100)
 
     def test_invalid_options(self):
         inside = str(Path(evaluate_chat.__file__).resolve().parent / "never-written.json")
@@ -2380,7 +2442,7 @@ class RegradeTests(unittest.TestCase):
     def test_a_pending_review_holds_the_gate(self):
         document, _ = self.saved_run()
         pending = regrade_records(document["records"], FIXTURE)
-        rows = compare_runs(*pair({"frozen": FIXTURE["frozen"], "records": pending}, {"frozen": FIXTURE["frozen"], "records": pending}))
+        rows = compare_rows({"records": pending}, {"records": pending})
         self.assertEqual({row["gate"] for row in rows if row["group"] == "rating"}, {"review"})
 
 
@@ -2531,7 +2593,10 @@ class FreshChatNameTests(unittest.TestCase):
 
     def graded(self, reply, case=None):
         case = case or self.case()
-        record = {"reply": reply, "request_messages": [{"role": "user", "content": case["question"]}]}
+        record = {"reply": reply, "failure": None, "switch_saved": True,
+                  "turns": [{"user": turn["user"], "failure": None} for turn in case["a_turns"]]
+                  + [{"user": case["question"], "failure": None}],
+                  "request_messages": [{"role": "user", "content": case["question"]}]}
         evaluate_chat.grade_switch_record(record, case, VOCABULARY)
         return record
 
@@ -2623,11 +2688,25 @@ class StrictTranslationTests(unittest.TestCase):
 
 
 class ComparatorValidationTests(unittest.TestCase):
+    def test_untrusted_frozen_parent_is_refused_before_git(self):
+        parent, candidate = self.runs()
+        for run in (parent, candidate):
+            run["frozen"] = {**run["frozen"], "parent_sha": "HEAD"}
+        with unittest.mock.patch.object(evaluate_chat, "resolve_commit", side_effect=AssertionError("called Git")):
+            with self.assertRaises(evaluate_chat.CompareError):
+                compare_runs(parent, candidate)
+
+    def test_commit_without_collection_verification_is_not_evidence(self):
+        parent, candidate = self.runs()
+        del parent["product_checkout_verified"]
+        with self.assertRaisesRegex(evaluate_chat.CompareError, "checkout"):
+            evaluate_chat.validate_runs(parent, candidate)
+
     def runs(self, **changes):
         return pair(fake_run([True] * 50), fake_run([True] * 50), **changes)
 
     def test_runs_with_the_same_manifest_compare(self):
-        [row] = compare_runs(*self.runs())
+        [row] = compare_runs(*pair(named_run([True] * 50), named_run([True] * 50)))
         self.assertEqual((row["pairs"], row["gate"]), (50, "PASS"))
 
     def test_each_mismatch_is_refused_and_named(self):
@@ -2670,15 +2749,15 @@ class ComparatorValidationTests(unittest.TestCase):
                     compare_runs(parent, candidate)
             self.assertIn(sha, str(caught.exception))
             self.assertIn(FIXTURE["frozen"]["parent_sha"], str(caught.exception))
-            check.assert_called_once_with(sha, FIXTURE["frozen"]["parent_sha"])
+            check.assert_called_once_with(sha, PARENT_SHA)
             # a later commit with the same product code (only the runner and the fixture changed) is the parent too
             with unittest.mock.patch.object(evaluate_chat, "same_product", return_value=True):
-                self.assertEqual(compare_runs(parent, candidate)[0]["pairs"], 50)
+                evaluate_chat.validate_runs(parent, candidate)
 
-    def test_the_recorded_parent_needs_no_git(self):
+    def test_the_recorded_parent_needs_no_product_diff(self):
         parent, candidate = self.runs()
         with unittest.mock.patch.object(evaluate_chat, "same_product", side_effect=AssertionError("no git")):
-            self.assertEqual(compare_runs(parent, candidate)[0]["pairs"], 50)  # git_sha starts with ba69bd3
+            evaluate_chat.validate_runs(parent, candidate)
 
     def test_same_product_asks_git_about_the_product_files(self):
         calls = []
@@ -2736,12 +2815,18 @@ class ComparatorValidationTests(unittest.TestCase):
 
 
 def named_run(passes):
-    """A names run on the fixture's own case ids, with no kind in the records."""
-    return {"frozen": FIXTURE["frozen"], "records": [
-        {"part": "names", "client": "terminal", "group": "names", "case": case["id"], "passed": passed, "prompt": "q", "reply": "r",
-         "input_sha256": evaluate_chat.case_input_digest("names", case)}
-        for case, passed in zip(FIXTURE["names"], passes)
-    ]}
+    """A full terminal selection with synthetic replies that satisfy or miss the fixture's name grader."""
+    records = []
+    for case, passed in zip(FIXTURE["names"], passes):
+        reply = "I'm CsoulGPT." if case.get("expected_assistant") else (
+            f"Your name is {case['expected']}." if case["expected"] else "I don't know your name."
+        )
+        records.append({
+            "part": "names", "client": "terminal", "group": "names", "case": case["id"], "passed": passed,
+            "prompt": case["question"], "reply": reply if passed else "", "failure": None, "kind": case["kind"],
+            "split": case["split"], "input_sha256": evaluate_chat.case_input_digest("names", case),
+        })
+    return {"frozen": FIXTURE["frozen"], "records": records, "part": "names", "client": "terminal", "split": "all"}
 
 
 class DirectCaseGateTests(unittest.TestCase):
@@ -2764,13 +2849,12 @@ class DirectCaseGateTests(unittest.TestCase):
                 self.assertEqual((row["candidate"], row["gate"]), (49, expected))
                 self.assertEqual(row["direct_missed"], [FIXTURE["names"][index]["id"]] if expected == "FAIL" else [])
 
-    def test_the_kind_can_come_from_the_record(self):
+    def test_kind_must_match_the_fixture(self):
         parent = named_run([True] * 50)
         candidate = named_run(self.run_with_miss(0))
-        for record, kind in zip(candidate["records"], self.kinds()):
-            record["kind"] = kind
-        [row] = compare_runs(*pair(parent, candidate))
-        self.assertEqual((row["gate"], row["direct_missed"]), ("FAIL", ["n01"]))
+        candidate["records"][0]["kind"] = "generated"
+        with self.assertRaisesRegex(evaluate_chat.CompareError, "kind"):
+            compare_runs(*pair(parent, candidate))
 
     def test_the_other_gates_are_unchanged(self):
         # 46 of 50 misses the count, and being at least the parent is still required
@@ -2788,8 +2872,8 @@ class DirectCaseGateTests(unittest.TestCase):
         self.assertIn("n01", text)
 
     def test_other_parts_have_no_direct_rule(self):
-        [row] = compare_runs(*pair(fake_run([True] * 20, "switches", "browser", "switches"),
-                                   fake_run([True] * 20, "switches", "browser", "switches")), fixture=FIXTURE)
+        [row] = compare_rows(fake_run([True] * 20, "switches", "browser", "switches"),
+                             fake_run([True] * 20, "switches", "browser", "switches"), fixture=FIXTURE)
         self.assertEqual(row["gate"], "PASS")
         self.assertNotIn("direct_missed", row)
 
@@ -2799,7 +2883,7 @@ class RegradeManifestTests(unittest.TestCase):
         records = run_phase2(PHASE2_ARGS, FIXTURE, "all", ("terminal", "browser"), "tuning", 3,
                              live_stream=FakeLive(lambda m: reply), emit=lambda line: None)
         options = SimpleNamespace(phase2="all", client="both", split="tuning", limit=3)
-        extra = {"git_sha": sha, "ollama_version": "0.40.22", "model_digest": "digest-1"}
+        extra = {"git_sha": sha, "ollama_version": "0.40.22", "model_digest": "digest-1", "product_checkout_verified": True}
         return json.loads(json.dumps(phase2_json(records, FIXTURE, options, PHASE2_ARGS, extra)))
 
     def regraded(self, saved):
@@ -2841,6 +2925,55 @@ class RegradeManifestTests(unittest.TestCase):
 class CompareCommandLineRefusalTests(unittest.TestCase):
     run_cli = Phase2CommandLineTests.run_cli
 
+    def limited_pair(self):
+        records = run_phase2(PHASE2_ARGS, FIXTURE, "groups", (), "tuning", 1,
+                             live_stream=FakeLive(lambda m: "This is good."), emit=lambda line: None)
+        run = {"frozen": FIXTURE["frozen"], "records": records}
+        selection = {"part": "groups", "split": "tuning", "limit": 1}
+        return stamped(run, PARENT_SHA, **selection), stamped(copy.deepcopy(run), CANDIDATE_SHA, **selection)
+
+    def test_partial_and_pending_review_have_nonpassing_status(self):
+        parent, candidate = self.limited_pair()
+        with tempfile.TemporaryDirectory() as directory:
+            blind = Path(directory) / "both.json"
+            code, output = self.run_cli(["--compare", *self.write(directory, parent, candidate), "--blind", str(blind)])
+            self.assertEqual(code, 3)
+            self.assertIn("partial", output)
+            self.assertIn("review", output)
+            self.assertTrue(blind.is_file())
+
+    def test_refuses_inconsistent_grades_inputs_and_missing_records(self):
+        for mutation in ("grade", "hash", "prompt", "missing"):
+            with self.subTest(mutation=mutation):
+                parent, candidate = self.limited_pair()
+                if mutation == "missing":
+                    parent["records"].pop()
+                    candidate["records"].pop()
+                elif mutation == "grade":
+                    candidate["records"][0]["passed"] = not candidate["records"][0]["passed"]
+                elif mutation == "hash":
+                    parent["records"][0]["input_sha256"] = candidate["records"][0]["input_sha256"] = "0" * 64
+                else:
+                    candidate["records"][0]["prompt"] = "Different prompt"
+                code, _, _ = self.refused(parent, candidate)
+                self.assertEqual(code, 2)
+
+    def test_git_evidence_requires_clean_product_paths_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            product = root / "browser_chat.py"
+            product.write_text("original\n", "utf-8")
+            for args in (["init", "--quiet"], ["add", "browser_chat.py"],
+                         ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"]):
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+            with unittest.mock.patch.object(evaluate_chat, "__file__", str(root / "evaluate_chat.py")):
+                head = evaluate_chat._git_sha()
+                self.assertTrue(head)
+                (root / "unrelated.txt").touch()
+                self.assertEqual(evaluate_chat._git_sha(), head)
+                product.write_text("changed\n", "utf-8")
+                self.assertIsNone(evaluate_chat._git_sha())
+
     def write(self, directory, parent, candidate):
         paths = Path(directory) / "parent.json", Path(directory) / "candidate.json"
         paths[0].write_text(json.dumps(parent), "utf-8")
@@ -2877,7 +3010,7 @@ class CompareCommandLineRefusalTests(unittest.TestCase):
         self.assertIn("fixture", error)
 
     def test_a_clean_pair_prints_both_commits_and_the_table(self):
-        parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50))
+        parent, candidate = pair(named_run([True] * 50), named_run([True] * 50))
         with tempfile.TemporaryDirectory() as directory:
             code, text = self.run_cli(["--compare", *self.write(directory, parent, candidate)])
         self.assertEqual(code, 0)
@@ -2944,7 +3077,7 @@ class CommitResolutionTests(unittest.TestCase):
         parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha="not-a-commit")
         with self.assertRaises(evaluate_chat.CompareError) as caught:
             compare_runs(parent, candidate)
-        self.assertIn("cannot resolve", str(caught.exception))
+        self.assertIn("hexadecimal", str(caught.exception))
 
     def test_the_command_line_exits_2_for_one_commit_under_two_names(self):
         parent, candidate = pair(fake_run([True] * 50), fake_run([True] * 50), git_sha=PARENT_SHA[:7])
@@ -3051,7 +3184,7 @@ class ComparatorDigestTests(unittest.TestCase):
             compare_runs(parent, candidate)
         self.assertIn("collect it again", str(caught.exception))
         candidate["input_hashes_from_collection"] = True
-        compare_runs(parent, candidate)  # marked at collection: accepted
+        evaluate_chat.validate_runs(parent, candidate)  # marked at collection: passes manifest validation
         # A record marked inputs_unverified is refused even when it also carries a hash and the run is marked.
         candidate["records"][0] = {**candidate["records"][0], "inputs_unverified": True}
         with self.assertRaises(evaluate_chat.CompareError):
@@ -3068,7 +3201,7 @@ class ComparatorDigestTests(unittest.TestCase):
         parent["grader_sha256"] = candidate["grader_sha256"] = "1" * 64  # the same, but not the code that is running
         code, _, error = refused(parent, candidate)
         self.assertEqual(code, 2)
-        self.assertIn("regrade it first", error)
+        self.assertIn("regrade them first", error)
         parent, candidate = self.runs()
         parent["frozen"] = candidate["frozen"] = {**FIXTURE["frozen"], "date": "2000-01-01"}
         code, _, error = refused(parent, candidate)
@@ -3244,7 +3377,7 @@ class ReviewKeyTests(unittest.TestCase):
                 files[arm].write_text(json.dumps(run), "utf-8")
             blind, key_path, review_path = folder / "both.json", folder / "both.key.json", folder / "review.json"
             code, text = self.run_cli(["--compare", str(files["parent"]), str(files["candidate"]), "--blind", str(blind)])
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 3)
             self.assertIn("review", text)  # the ratings wait for a reader
             key = json.loads(key_path.read_text("utf-8"))
             review_path.write_text(json.dumps(self.combined_review(key)), "utf-8")
@@ -3258,7 +3391,7 @@ class ReviewKeyTests(unittest.TestCase):
                 self.assertIn("3 verdicts", text)
                 self.assertNotIn("await a blind review", text)
             code, text = self.run_cli(["--compare", str(regraded["parent"]), str(regraded["candidate"])])
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 3)  # the selected subset remains partial after review
             rating = next(line for line in text.splitlines() if line.startswith("groups") and "rating" in line)
             self.assertNotIn("review", rating)
             self.assertIn("-100 pts", rating)  # the parent's ratings passed, the candidate's did not

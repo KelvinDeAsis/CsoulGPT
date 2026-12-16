@@ -432,6 +432,17 @@ class StoreTests(TempDirTests):
 
 
 class TurnTests(TempDirTests):
+    def test_turn_id_cannot_replace_an_unrelated_reply(self):
+        saved = self.make()
+        chat_store.add_turn(saved, "First", "Original", turn_id="t1")
+        chat_store.add_turn(saved, "Second", "Latest", turn_id="t2")
+        before = json.dumps(saved)
+        with self.assertRaises(chat_store.ChatStoreError):
+            chat_store.add_turn(saved, "First", "Replacement", turn_id="t1")
+        with self.assertRaises(chat_store.ChatStoreError):
+            chat_store.add_turn(saved, "Different prompt", "Replacement", turn_id="t2")
+        self.assertEqual(json.dumps(saved), before)
+
     def test_title_is_the_first_line_cut_at_sixty(self):
         for prompt, title in [
             ("  Hello there\nsecond line  ", "Hello there"),
@@ -449,32 +460,33 @@ class TurnTests(TempDirTests):
     def test_the_title_comes_from_the_first_turn_only(self):
         self.assertEqual(self.make(("First", "r"), ("Second", "r"))["title"], "First")
 
-    def test_a_turn_id_seen_before_replaces_its_reply(self):
+    def test_the_latest_truncated_turn_can_be_extended(self):
         saved = self.make()
         chat_store.add_turn(saved, "Tell a story", "Once upon", truncated=True, turn_id="t1")
         self.assertEqual((saved["messages"][0]["turn"], saved["messages"][1]["truncated"]), ("t1", True))
         # Continued and cut off again: still one reply, still marked.
-        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far", truncated=True, turn_id="t1")
+        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far", truncated=True, turn_id="t1", partial="Once upon")
         self.assertEqual(len(saved["messages"]), 2)
         self.assertTrue(saved["messages"][1]["truncated"])
-        # Restarted: the reply is replaced and no longer marked.
-        chat_store.add_turn(saved, "Tell a story", "Once upon a time.", turn_id="t1")
+        chat_store.add_turn(saved, "Tell a story", "Once upon\na time, far\naway.", turn_id="t1", partial="Once upon\na time, far")
         self.assertEqual(len(saved["messages"]), 2)
-        self.assertEqual(saved["messages"][1]["content"], "Once upon a time.")
+        self.assertEqual(saved["messages"][1]["content"], "Once upon\na time, far\naway.")
         self.assertFalse(saved["messages"][1]["truncated"])
         self.assertNotIn("language", saved["messages"][0])
 
-    def test_a_shorter_restart_replaces_the_reply(self):
+    def test_a_continuation_cannot_shorten_the_saved_reply(self):
         saved = self.make()
         chat_store.add_turn(saved, "6 times 7?", "42. Here is why:", truncated=True, turn_id="t1")
-        chat_store.add_turn(saved, "6 times 7?", "42", turn_id="t1")
-        self.assertEqual((saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("42", False))
+        with self.assertRaises(chat_store.TurnConflict):
+            chat_store.add_turn(saved, "6 times 7?", "42", turn_id="t1", partial="42. Here is why:")
+        self.assertEqual((saved["messages"][1]["content"], saved["messages"][1]["truncated"]), ("42. Here is why:", True))
 
-    def test_a_restart_with_the_same_text_still_clears_the_cut_off_mark(self):
+    def test_a_restart_with_the_same_text_cannot_clear_the_cut_off_mark(self):
         saved = self.make()
         chat_store.add_turn(saved, "6 times 7?", "42", truncated=True, turn_id="t1")
-        chat_store.add_turn(saved, "6 times 7?", "42", turn_id="t1")
-        self.assertFalse(saved["messages"][1]["truncated"])
+        with self.assertRaises(chat_store.TurnConflict):
+            chat_store.add_turn(saved, "6 times 7?", "42", turn_id="t1")
+        self.assertTrue(saved["messages"][1]["truncated"])
 
     def test_the_same_prompt_in_another_turn_is_a_new_exchange(self):
         saved = self.make()
@@ -1093,6 +1105,39 @@ class TerminalChatTests(TempDirTests):
 class BrowserTests(TempDirTests):
     HOST = "127.0.0.1:8000"
 
+    def test_existing_chat_validates_history_before_a_shortcut(self):
+        chat_id = chat_store.new_id()
+        self.post({"prompt": "My name is Ana.", "chat": chat_id, "turn": "t1", "revision": None})
+        _, _, body = self.request("GET", f"/api/chats/{chat_id}")
+        revision = json.loads(body).get("revision")
+        events = self.post({
+            "chat": chat_id, "turn": "t2", "revision": revision, "prompt": "What's my name?",
+            "history": [{"role": "user", "content": "My name is Riley."}, {"role": "assistant", "content": "ok"}],
+        })
+        self.assertEqual(len(events), 1)
+        self.assertIn("error", events[0])
+        self.assertEqual(len(chat_store.load_chat(self.dir, chat_id)["messages"]), 2)
+
+    def test_revision_changes_during_generation_block_the_save(self):
+        chat_id = chat_store.new_id()
+        self.post({"prompt": "First", "chat": chat_id, "turn": "t1", "revision": None})
+        _, _, body = self.request("GET", f"/api/chats/{chat_id}")
+        revision = json.loads(body).get("revision")
+        history = [{"role": "user", "content": "First"}, {"role": "assistant", "content": "ok"}]
+
+        def stream(*args, **kwargs):
+            saved = chat_store.load_chat(self.dir, chat_id)
+            chat_store.add_turn(saved, "Other change", "Other reply", turn_id="other")
+            chat_store.save_chat(self.dir, saved)
+            yield "Stale reply"
+
+        with patch("browser_chat.stream_reply", side_effect=stream):
+            _, _, body = self.request("POST", "/api/chat", {
+                "chat": chat_id, "turn": "t2", "revision": revision, "prompt": "Second", "history": history,
+            })
+        self.assertIn("error", json.loads(body.splitlines()[-1]))
+        self.assertEqual(chat_store.load_chat(self.dir, chat_id)["messages"][-1]["content"], "Other reply")
+
     def args(self, **extra):
         return SimpleNamespace(
             prompt=None, model="m", max_tokens=256, temperature=0.7, think=True, **{"chats": self.dir, **extra},
@@ -1125,17 +1170,36 @@ class BrowserTests(TempDirTests):
                 raise error
 
         with patch("browser_chat.stream_reply", side_effect=stream):
-            status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args)
+            status, _, content = self.request("POST", "/api/chat", self.page_payload(payload), args)
         self.assertEqual(status, 200)
         return [json.loads(line) for line in content.splitlines()]
+
+    def page_payload(self, payload):
+        """Construct a page request from a synthetic fixture, unless the test already provides its revision."""
+        if "revision" in payload:
+            return {"history": [], **payload}
+        if "chat" not in payload and ("history" in payload or "history_offset" in payload):
+            return {"history": [], **payload}  # anonymous, page-only history
+        chat_id = payload.get("chat", chat_store.new_id())
+        saved = None
+        if chat_store.is_valid_id(chat_id):
+            try:
+                saved = chat_store.load_chat(self.dir, chat_id)
+            except chat_store.ChatStoreError:
+                pass
+        history = self.page_history(saved) if saved else []
+        if saved and payload.get("partial") and payload.get("turn") and saved["messages"][-2].get("turn") == payload["turn"]:
+            history = history[:-2]
+        return {"history": history, "chat": chat_id, "turn": chat_store.new_id(),
+                "revision": chat_store.revision(saved) if saved else None, **payload}
 
     def test_the_first_turn_creates_a_chat_and_the_done_event_names_it(self):
         events = self.post({"prompt": " Hello ", "language": "es", "lookup": False})  # the language is ignored
         self.assertEqual(events[0], {"text": "ok"})
         chat_id = events[-1]["chat"]
         self.assertTrue(chat_store.is_valid_id(chat_id))
-        self.assertEqual(events[-1], {"done": True, "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual(events[-1], {"done": True, "chat": chat_id, "revision": chat_store.revision(saved)})
         self.assertEqual((saved["source"], saved["model"], saved["title"]), ("browser", "m", "Hello"))
         self.assertEqual(saved["language"], "en")
         self.assertEqual(saved["settings"], {"temperature": 0.7, "max_tokens": 256, "think": True})
@@ -1161,21 +1225,24 @@ class BrowserTests(TempDirTests):
         chosen = "20260101-000000-aaaaaa"
         events = self.post({"prompt": "Hi", "chat": chosen, "turn": "t1"}, chunks=("Hel",), error=ReplyTruncated("limit"))
         self.assertEqual(events[-1]["chat"], chosen)
-        # Even if that done event was lost, the continuation goes to the same file.
-        self.post({"prompt": "Hi", "partial": "Hel", "chat": chosen, "turn": "t1"}, chunks=("lo",))
+        payload = {"prompt": "Hi", "partial": "Hel", "chat": chosen, "turn": "t1"}
+        # A lost done event leaves the page with its old precondition. A fresh revision allows continuation.
+        self.assertTrue(self.post({**payload, "revision": None}, chunks=("lo",))[-1]["conflict"])
+        self.post({**payload, "revision": events[-1]["revision"]}, chunks=("lo",))
         self.assertEqual(self.files(), [f"{chosen}.json"])
         self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chosen)["messages"]], ["Hi", "Hel\nlo"])
 
-    def test_an_unreadable_chat_is_left_alone_and_a_new_one_starts(self):
+    def test_a_damaged_chat_is_left_alone(self):
         damaged = "20260101-000000-aaaaaa"
         self.dir.mkdir()
         (self.dir / f"{damaged}.json").write_text("{broken", encoding="utf-8")
-        again = self.post({"prompt": "Hi", "chat": damaged})[-1]["chat"]
-        self.assertNotEqual(again, damaged)
+        self.assertTrue(self.post({"prompt": "Hi", "chat": damaged})[-1]["conflict"])
+        self.assertEqual(self.files(), [f"{damaged}.json"])
         self.assertEqual((self.dir / f"{damaged}.json").read_text(encoding="utf-8"), "{broken")
 
     def test_a_briefly_unreadable_chat_is_read_again(self):
         chat_id = self.post({"prompt": "First"})[-1]["chat"]
+        payload = self.page_payload({"prompt": "Second", "chat": chat_id})
         real_open = open
         failures = iter([PermissionError("in use")])
 
@@ -1187,7 +1254,7 @@ class BrowserTests(TempDirTests):
             return real_open(path, *rest, **options)
 
         with patch("builtins.open", side_effect=flaky_open), patch("chat_store.time.sleep"):
-            self.post({"prompt": "Second", "chat": chat_id})
+            self.post(payload)
         self.assertIsNone(next(failures, None))  # the read did fail once
         self.assertEqual(self.files(), [f"{chat_id}.json"])
         self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["First", "Second"])
@@ -1195,7 +1262,8 @@ class BrowserTests(TempDirTests):
     def test_continuing_a_lookup_without_its_excerpts_keeps_it_a_lookup(self):
         with patch("browser_chat.lookup", return_value=[]):
             chat_id = self.post({"prompt": "bikes", "lookup": True, "turn": "t1"}, error=ReplyTruncated("limit"))[-1]["chat"]
-        self.post({"prompt": "bikes", "partial": "ok", "chat": chat_id, "turn": "t1"})  # the page sends lookup=false here
+        events = self.post({"prompt": "bikes", "partial": "ok", "chat": chat_id, "turn": "t1", "was_lookup": True})
+        self.assertTrue(events[-1]["done"])
         self.assertTrue(chat_store.load_chat(self.dir, chat_id)["messages"][0]["lookup"])
 
     def test_a_malformed_chat_field_is_a_bad_request(self):
@@ -1205,17 +1273,17 @@ class BrowserTests(TempDirTests):
                 self.assertEqual(len(events), 1)
                 self.assertIn("error", events[0])
         self.assertFalse(self.dir.exists())
-        self.assertEqual(self.post({"prompt": "Hi", "chat": None})[-1].keys(), {"done", "chat"})
+        self.assertEqual(self.post({"prompt": "Hi", "chat": None})[-1].keys(), {"done"})
 
     def test_a_truncated_reply_is_saved_and_its_continuation_replaces_it(self):
         cut = self.post({"prompt": "Story", "turn": "t1"}, chunks=("Once upon",), error=ReplyTruncated("limit"))
         chat_id = cut[-1]["chat"]
-        self.assertEqual(cut[-1], {"done": True, "truncated": True, "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual(cut[-1], {"done": True, "truncated": True, "chat": chat_id, "revision": chat_store.revision(saved)})
         self.assertEqual([(m["content"], m.get("truncated")) for m in saved["messages"]], [("Story", None), ("Once upon", True)])
         done = self.post({"prompt": "Story", "partial": "Once upon", "chat": chat_id, "turn": "t1"}, chunks=(" a time", ".\n"))
-        self.assertEqual(done[-1], {"done": True, "chat": chat_id})
         saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual(done[-1], {"done": True, "chat": chat_id, "revision": chat_store.revision(saved)})
         self.assertEqual([(m["content"], m.get("truncated")) for m in saved["messages"]], [("Story", None), ("Once upon\na time.", False)])
 
     def test_continuing_a_repeated_question_never_overwrites_the_first_reply(self):
@@ -1225,11 +1293,11 @@ class BrowserTests(TempDirTests):
         saved = chat_store.load_chat(self.dir, chat_id)
         self.assertEqual([m["content"] for m in saved["messages"]], ["Story", "First", "Story", "Sec\nond"])
 
-    def test_a_restarted_reply_replaces_the_saved_one(self):
+    def test_a_restarted_reply_cannot_replace_a_completed_turn(self):
         chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",))[-1]["chat"]
-        self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"}, chunks=("Hello again",))
+        self.assertTrue(self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"})[-1]["conflict"])
         saved = chat_store.load_chat(self.dir, chat_id)
-        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hello again"])
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hi"])
         self.assertNotIn("language", saved["messages"][0])
 
     def test_a_malformed_turn_field_is_a_bad_request(self):
@@ -1245,11 +1313,12 @@ class BrowserTests(TempDirTests):
         self.assertFalse(self.dir.exists())
 
     def test_a_shortcut_answer_is_saved(self):
-        events = self.post({"prompt": "How many letters?", "history": HISTORY})
-        chat_id = events[-1]["chat"]
-        self.assertEqual(events, [{"text": "7 letters."}, {"done": True, "chat": chat_id}])
+        chat_id = self.post({"prompt": HISTORY[0]["content"]}, chunks=(HISTORY[1]["content"],))[-1]["chat"]
+        events = self.post({"prompt": "How many letters?", "chat": chat_id, "history": HISTORY})
+        self.assertEqual(events[0], {"text": "7 letters."})
+        self.assertEqual(events[-1]["chat"], chat_id)
         self.assertEqual(
-            [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"]], ["How many letters?", "7 letters."],
+            [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][-2:]], ["How many letters?", "7 letters."],
         )
 
     def test_saving_off_adds_no_chat_field_and_no_file(self):
@@ -1257,30 +1326,31 @@ class BrowserTests(TempDirTests):
             self.assertEqual(self.post({"prompt": "Hi"}, args=args), [{"text": "ok"}, {"done": True}])
         self.assertFalse(self.dir.exists())
 
-    def test_a_save_failure_warns_once_and_the_reply_still_completes(self):
-        self.dir.write_text("a file, not a folder")
+    def test_a_save_failure_warns_once_and_the_reply_can_be_retried(self):
         chat_id = "20260101-000000-aaaaaa"
         args = self.args()
         errors = io.StringIO()
-        with redirect_stderr(errors):
-            first = self.post({"prompt": "Hi", "chat": chat_id}, args=args)
-            second = self.post({"prompt": "Hi again", "chat": chat_id}, args=args)
-        self.assertEqual(first, [{"text": "ok"}, {"done": True, "chat": chat_id}])
-        self.assertEqual(second, [{"text": "ok"}, {"done": True, "chat": chat_id}])
+        payload = {"prompt": "Hi", "chat": chat_id, "turn": "t1", "revision": None}
+        with redirect_stderr(errors), patch("chat_store.os.replace", side_effect=OSError("disk full")):
+            first = self.post(payload, args=args)
+            second = self.post(payload, args=args)
+        for events in (first, second):
+            self.assertEqual(events[0], {"text": "ok"})
+            self.assertIn("error", events[-1])
+            self.assertNotIn("done", events[-1])
         self.assertEqual(errors.getvalue().count("Could not save this chat:"), 1)
-        self.dir.unlink()  # the folder works again
-        self.post({"prompt": "Third", "chat": chat_id})
+        self.post(payload, args=args)
         saved = chat_store.load_chat(self.dir, chat_id)
-        self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Third"])  # the failed turns are not in it
+        self.assertEqual([m["content"] for m in saved["messages"][::2]], ["Hi"])
 
     def test_a_failed_save_never_rolls_back_a_newer_reply(self):
-        chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",))[-1]["chat"]
+        chat_id = self.post({"prompt": "Hello", "turn": "t1"}, chunks=("Hi",), error=ReplyTruncated("limit"))[-1]["chat"]
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
-            self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"}, chunks=("Hi again",))
-        self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1"}, chunks=("Hola",))
+            self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1", "partial": "Hi"}, chunks=("again",))
+        self.post({"prompt": "Hello", "chat": chat_id, "turn": "t1", "partial": "Hi"}, chunks=("there",))
         self.post({"prompt": "Next", "chat": chat_id, "turn": "t2"})
         saved = chat_store.load_chat(self.dir, chat_id)
-        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hola", "Next", "ok"])
+        self.assertEqual([m["content"] for m in saved["messages"]], ["Hello", "Hi\nthere", "Next", "ok"])
 
     def test_a_chat_deleted_after_a_failed_save_stays_deleted(self):
         for how in ("browser", "command line"):
@@ -1295,7 +1365,7 @@ class BrowserTests(TempDirTests):
                 else:
                     self.assertTrue(chat_store.delete_chat(self.dir, chat_id))
                 events = self.post({"prompt": "Three", "chat": chat_id}, args=args)
-                self.assertEqual(events[-1], {"done": True})  # answered, but not saved
+                self.assertTrue(events[-1]["conflict"])
                 self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_continuing_a_deleted_chat_does_not_save_it_again(self):
@@ -1313,12 +1383,11 @@ class BrowserTests(TempDirTests):
         self.post({"prompt": "Three", "chat": chat_id})
         self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Three"])
 
-    def test_a_page_id_that_names_a_terminal_chat_starts_a_new_chat(self):
+    def test_a_page_id_that_names_a_terminal_chat_conflicts(self):
         terminal = chat_store.new_chat(model="m", source="terminal")
         chat_store.add_turn(terminal, "Mine", "r")
         chat_store.save_chat(self.dir, terminal)
-        new_id = self.post({"prompt": "Browser", "chat": terminal["id"]})[-1]["chat"]
-        self.assertNotEqual(new_id, terminal["id"])
+        self.assertTrue(self.post({"prompt": "Browser", "chat": terminal["id"]})[-1]["conflict"])
         self.assertEqual(len(chat_store.load_chat(self.dir, terminal["id"])["messages"]), 2)
 
     def test_retrying_a_failed_first_save_never_replaces_another_chat(self):
@@ -1329,10 +1398,10 @@ class BrowserTests(TempDirTests):
         other = chat_store.new_chat(model="m", source="terminal", chat_id=chosen)
         chat_store.add_turn(other, "Someone else's", "r")
         chat_store.save_chat(self.dir, other)
-        new_id = self.post({"prompt": "Next", "chat": chosen}, args=args)[-1]["chat"]
-        self.assertNotEqual(new_id, chosen)
+        result = self.post({"prompt": "Next", "chat": chosen, "turn": "t1", "revision": None}, args=args)
+        self.assertTrue(result[-1]["conflict"])
         self.assertEqual(chat_store.load_chat(self.dir, chosen)["title"], "Someone else's")
-        self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, new_id)["messages"][::2]], ["Next"])
+        self.assertEqual(self.files(), [f"{chosen}.json"])
 
     def test_a_browser_save_waits_while_another_program_holds_the_folder(self):
         ready = self.dir.parent / "locked"
@@ -1356,7 +1425,7 @@ class BrowserTests(TempDirTests):
     def test_a_turn_that_could_not_be_locked_leaves_the_chat_one_file(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
         with patch("chat_store.locked", side_effect=OSError("folder busy")), redirect_stderr(io.StringIO()):
-            self.assertEqual(self.post({"prompt": "Two", "chat": chat_id})[-1]["chat"], chat_id)
+            self.assertIn("error", self.post({"prompt": "Two", "chat": chat_id})[-1])
         self.post({"prompt": "Three", "chat": chat_id})
         self.assertEqual(self.files(), [f"{chat_id}.json"])
         self.assertEqual([m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]], ["One", "Three"])
@@ -1366,21 +1435,22 @@ class BrowserTests(TempDirTests):
         with patch("chat_store.locked", side_effect=OSError("folder busy")), redirect_stderr(io.StringIO()):
             self.post({"prompt": "Two", "chat": chat_id})
         self.assertTrue(chat_store.delete_chat(self.dir, chat_id))  # from the command line
-        self.assertEqual(self.post({"prompt": "Three", "chat": chat_id})[-1], {"done": True})
+        self.assertTrue(self.post({"prompt": "Three", "chat": chat_id})[-1]["conflict"])
         self.assertEqual(chat_store.list_chats(self.dir), [])
         self.assertEqual(self.files(), [f"{chat_id}.json"])  # only the deleted note
 
     def test_a_failed_save_never_drops_a_turn_another_server_saved(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
         first_server = self.server
+        old_page = self.page_payload({"prompt": "Four", "chat": chat_id})
         with patch("chat_store.os.replace", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
             self.post({"prompt": "Two", "chat": chat_id})  # held in this server's memory
         self.server = SimpleNamespace(server_port=8000)  # another web server on the same folder
         self.post({"prompt": "Three", "chat": chat_id})
         self.server = first_server
-        self.post({"prompt": "Four", "chat": chat_id})
+        self.assertTrue(self.post(old_page)[-1]["conflict"])
         saved = [m["content"] for m in chat_store.load_chat(self.dir, chat_id)["messages"][::2]]
-        self.assertEqual(sorted(saved), ["Four", "One", "Three"])
+        self.assertEqual(saved, ["One", "Three"])
 
     def test_two_failed_saves_at_once_leave_the_saved_turns_alone(self):
         chat_id = self.post({"prompt": "One"})[-1]["chat"]
@@ -1417,7 +1487,7 @@ class BrowserTests(TempDirTests):
     def test_a_reply_the_page_stopped_is_not_saved(self):
         from browser_chat import Turn
 
-        turn = Turn("20260101-000000-aaaaaa", "t1", "Story", "en", False, None)
+        turn = Turn("20260101-000000-aaaaaa", "t1", "Story", False, None, None)
         for gone in ([True], [False, True]):  # stopped before saving, or while waiting for the folder
             with self.subTest(gone=gone):
                 handler, ChatHandler = self.handler(gone)
@@ -1425,14 +1495,11 @@ class BrowserTests(TempDirTests):
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_a_chat_that_cannot_be_read_is_not_copied_into_a_new_one(self):
-        from browser_chat import Turn
-
-        handler, ChatHandler = self.handler([False, False])
-        turn = Turn("20260101-000000-aaaaaa", "t1", "Story", "en", False, "Opening")
         unreadable = chat_store.ChatUnreadable("held by another program")
-        with patch("chat_store.load_chat", side_effect=unreadable), redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(ChatHandler.save_turn(handler, turn, "Opening\nEnding", False), {"chat": turn.chat})
-        self.assertIn("Could not save this chat", errors.getvalue())
+        with patch("chat_store.load_chat", side_effect=unreadable):
+            events = self.post({"chat": "20260101-000000-aaaaaa", "turn": "t1", "prompt": "Story", "revision": None})
+        self.assertEqual(len(events), 1)
+        self.assertIn("error", events[0])
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
     def test_list_endpoint(self):
@@ -1453,7 +1520,8 @@ class BrowserTests(TempDirTests):
         status, head, content = self.request("GET", f"/api/chats/{chat_id}")
         self.assertEqual(status, 200)
         self.assertIn("Cache-Control: no-store", head)
-        self.assertEqual(json.loads(content), chat_store.load_chat(self.dir, chat_id))
+        saved = chat_store.load_chat(self.dir, chat_id)
+        self.assertEqual(json.loads(content), {**saved, "revision": chat_store.revision(saved)})
         for path in [
             "/api/chats/20260101-000000-aaaaaa", "/api/chats/..%2Fx", "/api/chats/../x", "/api/chats/x", "/api/chats/",
             f"/api/chats/{chat_id}/more", f"/api/chats/{chat_id}?x=1",
@@ -1516,7 +1584,7 @@ class BrowserTests(TempDirTests):
             yield "ok"
 
         with patch("browser_chat.stream_reply", side_effect=stream):
-            status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args, gone=gone)
+            status, _, content = self.request("POST", "/api/chat", self.page_payload(payload), args, gone=gone)
         self.assertEqual(status, 200)
         return [json.loads(line) for line in content.splitlines()], (seen[0] if seen else None)
 
@@ -1527,7 +1595,7 @@ class BrowserTests(TempDirTests):
         events, messages = self.post_seen({"prompt": "Next", "history": self.page_history(saved), "chat": saved["id"]}, args)
         self.assertEqual(events[0], {"status": "compacting"})
         self.assertEqual([next(iter(event)) for event in events], ["status", "text", "done"])
-        self.assertEqual(events[-1], {"done": True, "chat": saved["id"]})
+        self.assertEqual(events[-1]["chat"], saved["id"])
         self.assertTrue(messages[1]["content"].startswith(MEMORY_HEADER))
         reloaded = chat_store.load_chat(self.dir, saved["id"])
         self.assertEqual(json.dumps(reloaded["messages"][:-2], sort_keys=True), before)
@@ -1558,6 +1626,14 @@ class BrowserTests(TempDirTests):
         self.assertEqual(events[0], {"status": "compacting"})
         self.assertEqual(events[-1], {"done": True})
         self.assertTrue(messages[1]["content"].startswith(MEMORY_HEADER))
+
+    def test_identical_history_in_two_chats_does_not_share_cached_summaries(self):
+        first = self.long_saved_chat()
+        second = self.long_saved_chat()
+        args = self.compacting_args()
+        for saved in (first, second):
+            events, _ = self.post_seen({"prompt": "Next", "chat": saved["id"]}, args)
+            self.assertEqual(events[0], {"status": "compacting"})
 
     def test_history_offset_is_validated(self):
         error = [{"error": "The message could not be read or was too large. Try a shorter message."}]
@@ -1590,17 +1666,16 @@ class BrowserTests(TempDirTests):
         # Only the page's own part was summarized again, and what was saved is still all there.
         self.assertGreaterEqual(len(chat_store.valid_summaries(chat_store.load_chat(self.dir, saved["id"]))), len(entries))
 
-    def test_summaries_of_messages_that_differ_from_the_saved_chat_are_not_written(self):
+    def test_mismatched_history_is_rejected_before_summarizing(self):
         saved = self.long_saved_chat()
         history = self.page_history(saved)
         history[0] = {**history[0], "content": "A question that was edited"}
         args = self.compacting_args()
-        self.post_seen({"prompt": "Next", "history": history, "chat": saved["id"]}, args)
-        reloaded = chat_store.load_chat(self.dir, saved["id"])
-        entries = chat_store.valid_summaries(reloaded)
-        self.assertTrue(entries)
-        self.assertNotIn(0, [entry["start"] for entry in entries])  # the chunk with the edited message
-        self.assertEqual(reloaded["messages"][0]["content"], saved["messages"][0]["content"])
+        events, messages = self.post_seen({"prompt": "Next", "history": history, "chat": saved["id"]}, args)
+        self.assertTrue(events[-1]["conflict"])
+        self.assertIsNone(messages)
+        self.assertEqual(args.summarizer.calls, [])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"]), saved)
 
     def test_malformed_summaries_in_a_saved_chat_are_ignored(self):
         saved = self.long_saved_chat()
@@ -1612,7 +1687,7 @@ class BrowserTests(TempDirTests):
         events, messages = self.post_seen(
             {"prompt": "Next", "history": self.page_history(saved), "chat": saved["id"]}, self.compacting_args(),
         )
-        self.assertEqual(events[-1], {"done": True, "chat": saved["id"]})
+        self.assertEqual(events[-1]["chat"], saved["id"])
         entries = chat_store.valid_summaries(chat_store.load_chat(self.dir, saved["id"]))
         self.assertTrue(entries)
 
@@ -1631,7 +1706,7 @@ class BrowserTests(TempDirTests):
     def post_fixed(self, payload, args=None):
         """Post a request that must not reach the model; return its events."""
         with patch("browser_chat.stream_reply", side_effect=AssertionError("the model was called")):
-            status, _, content = self.request("POST", "/api/chat", {"history": [], **payload}, args)
+            status, _, content = self.request("POST", "/api/chat", self.page_payload(payload), args)
         self.assertEqual(status, 200)
         return [json.loads(line) for line in content.splitlines()]
 
@@ -1647,10 +1722,11 @@ class BrowserTests(TempDirTests):
         self.assertEqual([m["content"] for m in saved["messages"]], ["what's my name?", "I don't know your name yet."])
 
     def test_the_name_in_the_pages_history_is_answered_without_the_model(self):
-        events = self.post_fixed({"prompt": "whats my name?", "history": self.NAMED})
+        chat_id = self.seed_named_chat()
+        events = self.post_fixed({"prompt": "whats my name?", "history": self.NAMED, "chat": chat_id})
         self.assertEqual(events[0], {"text": "Your name is Kelvin."})
         saved = chat_store.load_chat(self.dir, events[-1]["chat"])
-        self.assertEqual([m["content"] for m in saved["messages"]], ["whats my name?", "Your name is Kelvin."])
+        self.assertEqual([m["content"] for m in saved["messages"][-2:]], ["whats my name?", "Your name is Kelvin."])
         events = self.post_fixed({"prompt": "what's your name?", "history": self.NAMED})
         self.assertEqual(events[0], {"text": "I'm CsoulGPT."})
 
@@ -1660,17 +1736,24 @@ class BrowserTests(TempDirTests):
         history += [{"role": "user", "content": "my name isn't Kel"}, {"role": "assistant", "content": "Okay."}]
         self.assertEqual(self.post_fixed({"prompt": "what's my name?", "history": history})[0], {"text": "I don't know your name yet."})
 
+    def seed_named_chat(self):
+        saved = chat_store.new_chat(model="m", source="browser", chat_id="20260101-000000-aaaaaa")
+        for user, reply in zip(self.NAMED[::2], self.NAMED[1::2]):
+            chat_store.add_turn(saved, user["content"], reply["content"])  # legacy turns have no ID
+        chat_store.save_chat(self.dir, saved, new=True)
+        return saved["id"]
+
     def test_a_different_chat_starts_with_no_name(self):
-        first = self.post_fixed({"prompt": "what's my name?", "history": self.NAMED, "chat": "20260101-000000-aaaaaa"})
+        first = self.post_fixed({"prompt": "what's my name?", "history": self.NAMED, "chat": self.seed_named_chat()})
         self.assertEqual(first[0], {"text": "Your name is Kelvin."})
         second = self.post_fixed({"prompt": "what's my name?", "chat": "20260101-000000-bbbbbb"})
         self.assertEqual(second[0], {"text": "I don't know your name yet."})
         self.assertEqual(sorted(self.files()), ["20260101-000000-aaaaaa.json", "20260101-000000-bbbbbb.json"])
 
-    def test_a_retried_name_question_replaces_its_saved_reply(self):
-        payload = {"prompt": "what's my name?", "chat": "20260101-000000-aaaaaa", "turn": "t1"}
+    def test_a_retried_name_question_cannot_replace_its_saved_reply(self):
+        payload = {"prompt": "what's my name?", "chat": "20260101-000000-aaaaaa", "turn": "t1", "revision": None}
         self.post_fixed(payload)
-        self.post_fixed(payload)
+        self.assertTrue(self.post_fixed(payload)[-1]["conflict"])
         saved = chat_store.load_chat(self.dir, "20260101-000000-aaaaaa")
         self.assertEqual([m["content"] for m in saved["messages"]], ["what's my name?", "I don't know your name yet."])
 

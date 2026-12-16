@@ -2,6 +2,7 @@
 
 import math
 import re
+import unicodedata
 
 import knowledge
 
@@ -175,10 +176,9 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         raise ChatError(MESSAGE_TOO_LONG)
     # The whole history is read, so the name stays known after its exchange is trimmed below.
     # A name that was replaced or withdrawn is called out too: a record of older messages may still hold it.
-    note = name_note(
-        *speaker([message["content"] for message in [*history, *own_words] if message["role"] == "user"]),
-        prompt if partial is None else None,
-    )
+    name, earlier = speaker([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
+    name_prompt = prompt if partial is None else None
+    note = name_note(name, earlier, name_prompt)
     if note:
         system["content"] += " " + note
     if excerpts:
@@ -230,7 +230,16 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         latest.insert(len(latest) if switching else -1, ENGLISH_REMINDER)
     if task is not None:
         latest.append(task)
-    return [system, *recalled, *history[start:], *latest]
+    visible = [*recalled, *history[start:], *latest]
+    if earlier:
+        # Budget for the full note first. Keep a named override only where the old name is still sent.
+        contents = [unicodedata.normalize("NFC", message["content"]).casefold() for message in visible]
+        present = tuple(old for old in earlier if any(old.casefold() in text for text in contents))
+        if present != earlier:
+            system["content"] = system_prompt(model) + " " + name_note(name, present, name_prompt, withdrawn=True)
+            if excerpts:
+                system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
+    return [system, *visible]
 
 
 def chat_messages(history, prompt, max_tokens, partial=None, *, model, memory=None):
