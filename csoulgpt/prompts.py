@@ -155,6 +155,20 @@ def _keep_exchanges(history, start, floor, remaining, reminded):
     return start, remaining, reminded
 
 
+def _mentions_name(text, name):
+    """Check folded text without caching a withdrawn name in a compiled regex. Jo is not part of a joke."""
+    def word_char(char):
+        return char.isalnum() or char == "_" or unicodedata.category(char) in ("Mn", "Mc")
+
+    start = text.find(name)
+    while start >= 0:
+        end = start + len(name)
+        if (not start or not word_char(text[start - 1])) and (end == len(text) or not word_char(text[end])):
+            return True
+        start = text.find(name, end)
+    return False
+
+
 def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="", memory=None):
     """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
 
@@ -234,7 +248,7 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
     if earlier:
         # Budget for the full note first. Keep a named override only where the old name is still sent.
         contents = [unicodedata.normalize("NFC", message["content"]).casefold() for message in visible]
-        present = tuple(old for old in earlier if any(old.casefold() in text for text in contents))
+        present = tuple(old for old in earlier if any(_mentions_name(text, old.casefold()) for text in contents))
         if present != earlier:
             system["content"] = system_prompt(model) + " " + name_note(name, present, name_prompt, withdrawn=True)
             if excerpts:

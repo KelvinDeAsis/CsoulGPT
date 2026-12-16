@@ -3316,6 +3316,20 @@ class PastedTextIdentityTests(unittest.TestCase):
                 self.assertEqual(chat_messages(history, prompt, 2048, model="m")[0], original)
         self.assertEqual(user_name(["My name is Ana.", "Please rate this email: My name is Riley."]), "Ana")
 
+    def test_trimmed_name_is_not_reintroduced_by_part_of_another_word(self):
+        history = [
+            {"role": "user", "content": "My name is Jo. Don't call me Jo."},
+            {"role": "assistant", "content": "Okay."},
+            {"role": "user", "content": "filler " * 30000},
+            {"role": "assistant", "content": "Okay."},
+        ]
+        for prompt in ("Tell me a joke.", "I need a job.", "What is a banjo?"):
+            with self.subTest(prompt=prompt):
+                system = chat_messages(history, prompt, 2048, model="m")[0]["content"]
+                self.assertNotIn("Jo", system)
+                self.assertIn("don't know their name", system)
+        self.assertIn("Jo", chat_messages(history, "What about JO?", 2048, model="m")[0]["content"])
+
     def test_trimmed_withdrawal_does_not_repeat_the_old_name(self):
         history = [
             {"role": "user", "content": "My name is Ana. My name isn't Ana."},
