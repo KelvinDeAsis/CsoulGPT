@@ -1,6 +1,6 @@
 # PR 3 · Reopen saved browser conversations
 
-Status: Draft · Scope size: balanced proposal · `feat/browser-history` · after PR 2 sync
+Status: Built (PR 36, awaiting merge) · Scope size: balanced proposal · `feat/browser-history` · after PR 2 sync
 
 ## For Kelvin's approval (plain language)
 
@@ -42,3 +42,5 @@ Test corrupted siblings, invalid summaries, missing storage, unreadable folder v
 ## Revisions
 
 2026-12-15 · Visibility, restored partials and conflict behavior await approval.
+
+2026-12-17 · Built at the recommended choices with the advisor's changes (see decisions.md). Audit round 1 and 2 findings fixed; the saved-reply language label is omitted rather than guessed.
