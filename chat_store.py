@@ -600,15 +600,16 @@ def delete_chat(directory, chat_id, *, source=None):
     if not path.parent.is_dir():
         return False
     with locked(path.parent):
-        _remove_temporaries(path.parent, required=chat_id)  # a killed save may have left the chat's text there
         try:
             saved = load_chat(directory, chat_id)
-        except ChatDeleted:
-            return False
-        except ChatMissing:
-            return False
-        if source is not None and saved["source"] != source:
+        except (ChatDeleted, ChatMissing):
+            saved = None
+        # Checked before anything is removed, so a refused delete changes no file, its leftovers included.
+        if source is not None and saved is not None and saved["source"] != source:
             raise ChatStoreError(f"Saved chat {chat_id} was not made in the {source}.")
+        _remove_temporaries(path.parent, required=chat_id)  # a killed save may have left the chat's text there
+        if saved is None:
+            return False
         _replace(path.parent, path, _tombstone(chat_id))
     return True
 

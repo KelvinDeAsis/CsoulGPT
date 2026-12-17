@@ -49,9 +49,9 @@ function createApiSession(key, fetchRequest = globalThis.fetch, onSessionLost = 
     try {
       response = await fetchRequest(path, request);
     } catch (error) {
-      if (hasConnected && !options.signal?.aborted && isConnectionError(error)) {
-        if (path === '/api/knowledge') expireSession();
-        else await checkConnection();
+      // A refused connection can be a brief outage, so it never expires the page; only a refused key (403) does.
+      if (hasConnected && !options.signal?.aborted && isConnectionError(error) && path !== '/api/knowledge') {
+        await checkConnection();
       }
       throw error;
     }
@@ -740,7 +740,7 @@ function startChat() {
         body,
       });
       if (!response.ok) checkSave = false;
-      if (!response.ok || !response.body) throw new Error('Could not connect to CsoulGPT. Try again.');
+      if (!response.ok || !response.body) throw new Error('Could not connect to CsoulGPT. If you closed it, open it again from its window, then try again.');
       const reader = response.body.getReader();
       streamStarted = true;
       const decoder = new TextDecoder();
@@ -838,7 +838,7 @@ function startChat() {
         }
       } else {
         if (turn.stream.trim()) turn.unsaved = turn.stream.trim();
-        turn.error = chat.conflict || (isConnectionError(error) ? 'Could not connect to CsoulGPT. Try again.' : error.message);
+        turn.error = chat.conflict || (isConnectionError(error) ? 'Could not connect to CsoulGPT. If you closed it, open it again from its window, then try again.' : error.message);
       }
     } finally {
       turn.stream = '';

@@ -35,7 +35,7 @@ from terminal_input import collect_paste
 import knowledge
 
 
-KEY = "test-session-key"  # the session key the browser server tests start with
+KEY = "test-session-key-0123456789"  # the session key the browser server tests start with
 
 
 def arguments(prompt=None):

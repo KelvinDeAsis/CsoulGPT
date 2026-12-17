@@ -36,6 +36,7 @@ CHATS_PATH = "/api/chats"
 BROWSER = "browser"  # the source of the chats this page makes and may list, open and delete
 REVISION = re.compile(r"[0-9a-f]{64}")
 KEY_HEADER = "X-CsoulGPT-Key"
+KEY_FORMAT = re.compile(r"[A-Za-z0-9_-]{20,100}")  # what secrets.token_urlsafe(32) makes
 REPLY_SLOTS = 2  # replies that may stream at once, across every tab
 BUSY = "CsoulGPT is already answering in two other tabs. Wait for one to finish, then try again."
 CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -107,8 +108,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         if not isinstance(expected, str) or not expected:
             return False  # never matches, so a server without a key refuses everything
         values = self.headers.get_all(KEY_HEADER) or []
-        if len(values) != 1:
-            return False
+        if len(values) != 1 or not KEY_FORMAT.fullmatch(values[0]):
+            return False  # not the shape a launch key has, so it is refused before the compare
         try:
             return hmac.compare_digest(values[0].encode("ascii"), expected.encode("ascii"))
         except (UnicodeEncodeError, AttributeError, TypeError):

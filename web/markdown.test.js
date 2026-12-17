@@ -82,7 +82,7 @@ test('expires on 403 and stays expired when a pending request succeeds', async (
   assert.deepEqual(loss, [true]);
 });
 
-test('expires after a failed chat request and a refused knowledge check', async () => {
+test('a refused connection checks the server but never expires the page by itself', async () => {
   const paths = [];
   const api = createApiSession(sessionKey, async path => {
     paths.push(path);
@@ -92,7 +92,8 @@ test('expires after a failed chat request and a refused knowledge check', async 
   await api.apiFetch('/api/chats');
   await assert.rejects(api.apiFetch('/api/chat', {method: 'POST'}), /Failed to fetch/);
   assert.deepEqual(paths, ['/api/chats', '/api/chat', '/api/knowledge']);
-  assert.equal(api.sessionLost, true);
+  assert.equal(api.sessionLost, false);
+  assert.equal((await api.apiFetch('/api/chats')).ok, true);  // usable again once the server answers
 });
 
 test('a healthy follow-up after an interrupted stream keeps the session usable', async () => {

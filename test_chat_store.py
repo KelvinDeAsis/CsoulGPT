@@ -25,7 +25,7 @@ from test_compaction import FakeSummarizer, tag, words
 
 
 HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
-KEY = "test-session-key"  # the session key the handler tests' server was started with
+KEY = "test-session-key-0123456789"  # the session key the handler tests' server was started with
 
 
 class TempDirTests(unittest.TestCase):
@@ -517,6 +517,16 @@ class DeleteSourceTests(TempDirTests):
         self.assertFalse(chat_store.delete_chat(self.dir, browser["id"], source="browser"))  # already deleted
         self.assertTrue(chat_store.delete_chat(self.dir, terminal["id"]))
         self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_a_refused_delete_leaves_a_killed_saves_leftover_alone(self):
+        saved, path = self.save(source="terminal")
+        leftover = self.dir / f"{saved['id']}.0123abcd.tmp"
+        leftover.write_text("terminal text", encoding="utf-8")
+        with self.assertRaises(ChatStoreError):
+            chat_store.delete_chat(self.dir, saved["id"], source="browser")
+        self.assertTrue(leftover.exists())
+        self.assertTrue(chat_store.delete_chat(self.dir, saved["id"]))  # the command line still cleans it up
+        self.assertFalse(leftover.exists())
 
     def test_the_source_is_checked_while_the_folder_lock_is_held(self):
         saved, _ = self.save(source="terminal")
@@ -1893,7 +1903,7 @@ class BrowserTests(TempDirTests):
     BAD_KEYS = [
         ("missing", None), ("empty", ""), ("wrong", "not-the-key"), ("one character off", KEY[:-1] + "x"),
         ("a prefix", KEY[:6]), ("the key and more", KEY + "x"), ("duplicate", [KEY, KEY]),
-        ("duplicate with a wrong one", ["not-the-key", KEY]), ("non-ASCII", "clé-" + KEY),
+        ("duplicate with a wrong one", ["not-the-key", KEY]), ("non-ASCII", "clé-" + KEY), ("not a key's shape", "a b" + KEY), ("too long", KEY * 3),
     ]
 
     def routes(self, chat_id):
