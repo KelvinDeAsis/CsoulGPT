@@ -131,7 +131,9 @@ def main():
         parser.error("--lookup needs --prompt or --stdin")
     args.pack = find_pack(args.pack)
     args.compact = not args.no_compact
-    args.compaction_cache = SummaryCache()  # summaries shared by every turn and every request
+    # One bounded cache for the process; each browser chat and each terminal session reads and writes only under its
+    # own scope (browser_chat.py, csoulgpt/terminal.py), so identical text in two chats never shares a summary.
+    args.compaction_cache = SummaryCache()
     args.auto_max_tokens = args.max_tokens is None
     if args.auto_max_tokens:
         args.max_tokens = DEFAULT_MAX_TOKENS

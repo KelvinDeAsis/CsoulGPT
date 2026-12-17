@@ -221,6 +221,70 @@ class StoreTests(TempDirTests):
     def test_list_of_a_missing_folder_is_empty(self):
         self.assertEqual(chat_store.list_chats(self.dir), [])
 
+    def test_list_status_of_a_missing_folder_is_empty_and_not_a_problem(self):
+        self.assertEqual(chat_store.list_status(self.dir), ([], None, 0))
+        self.assertFalse(self.dir.exists())  # looking never creates the folder
+
+    def test_list_status_counts_damaged_files_but_not_tombstones_or_other_files(self):
+        good = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, good)
+        gone = self.make(("Bye", "Gone"))
+        chat_store.save_chat(self.dir, gone)
+        chat_store.delete_chat(self.dir, gone["id"])
+        (self.dir / "20260101-000000-aaaaaa.json").write_text("{not json", encoding="utf-8")
+        (self.dir / "20260101-000000-bbbbbb.json").write_bytes(b"\xff\xfe\x00")
+        (self.dir / "20260101-000000-cccccc.json").write_text(json.dumps({**good, "id": "20260101-000000-cccccc", "source": 5}), encoding="utf-8")
+        (self.dir / "notes.json").write_text("{}", encoding="utf-8")
+        (self.dir / "readme.txt").write_text("hi", encoding="utf-8")
+        listing = chat_store.list_status(self.dir)
+        self.assertEqual([item["id"] for item in listing.chats], [good["id"]])
+        self.assertEqual((listing.problem, listing.skipped), (None, 3))
+
+    def test_a_file_without_a_valid_source_is_skipped_and_left_untouched(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        path = self.dir / f"{saved['id']}.json"
+        without = {key: value for key, value in json.loads(path.read_text(encoding="utf-8")).items() if key != "source"}
+        path.write_text(json.dumps(without), encoding="utf-8")
+        before = path.read_bytes()
+        self.assertEqual(chat_store.list_status(self.dir), ([], None, 1))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_list_status_reports_a_folder_that_cannot_be_listed(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+
+        def failing_listing(error):
+            def listing(path):
+                yield path / f"{saved['id']}.json"
+                raise error
+            return listing
+
+        for name, listing in {
+            "denied": Mock(side_effect=PermissionError("denied")),
+            "other": Mock(side_effect=OSError("input/output error")),
+            "midway": failing_listing(OSError("network drive went away")),
+        }.items():
+            with self.subTest(name), patch.object(Path, "iterdir", listing):
+                self.assertEqual(chat_store.list_status(self.dir), ([], "unreadable", 0))
+                self.assertEqual(chat_store.list_chats(self.dir), [])
+        with patch.object(Path, "glob", side_effect=AssertionError("glob hides listing errors")):
+            self.assertEqual(len(chat_store.list_status(self.dir).chats), 1)
+
+    def test_a_file_where_the_folder_should_be_is_unreadable_not_empty(self):
+        self.dir.write_text("a file, not a folder", encoding="utf-8")
+        self.assertEqual(chat_store.list_status(self.dir), ([], "unreadable", 0))
+
+    def test_listing_a_folder_changes_nothing_in_it(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved)
+        (self.dir / "20260101-000000-aaaaaa.json").write_text("{not json", encoding="utf-8")
+        snapshot = lambda: {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.dir.iterdir()}
+        before = snapshot()
+        chat_store.list_status(self.dir)
+        chat_store.list_chats(self.dir)
+        self.assertEqual(snapshot(), before)
+
     def test_delete(self):
         saved = self.make(("Hi", "Hello"))
         chat_store.save_chat(self.dir, saved)
@@ -1002,6 +1066,79 @@ class TerminalChatTests(TempDirTests):
         self.assertEqual(fresh.summarizer.calls, [])
         self.assertTrue(view.summaries)
 
+    def marking(self, **extra):
+        """Compacting arguments whose every summary holds a marker no other summary has.
+
+        Returns (args, owner): owner maps each marker to how many requests had been sent when it was made,
+        so a test can tell which part of a run a marker belongs to.
+        """
+        owner = {}
+
+        def summarize(messages, unsupported):
+            marker = tag(5000 + len(owner))
+            owner[marker] = len(self.messages)
+            return f"They discussed {marker}."
+
+        return terminal_args(**self.compacting(summarizer=FakeSummarizer(summarize), **extra)), owner
+
+    def marked_in(self, messages, owner):
+        """The markers that appear anywhere in these requests."""
+        text = "\n".join(message["content"] for request in messages for message in request)
+        return {marker for marker in owner if marker in text}
+
+    def summary_markers(self, chat, owner):
+        return {marker for entry in chat_store.valid_summaries(chat) for marker in owner if marker in entry["text"]}
+
+    def test_two_terminal_sessions_with_one_cache_do_not_share_summaries(self):
+        prompts, replies, _ = self.long_chat()
+        args, owner = self.marking(chats=self.dir)
+        self.run_chat([*prompts, "/exit"], args, replies)
+        first_requests = len(self.messages)
+        (first,) = self.saved()
+        lines = chat_store.replay_inputs(first)
+        # A replay of the same chat, in a new session that holds the same cache, asks for its own summaries.
+        self.run_chat(["/exit"], SimpleNamespace(**{**vars(args), "replay_lines": lines, "replay_of": first["id"]}), replies)
+        first_markers = {marker for marker, made in owner.items() if made < first_requests}
+        second_markers = set(owner) - first_markers
+        self.assertTrue(first_markers and second_markers)
+        seen = self.marked_in(self.messages[first_requests:], owner)
+        self.assertTrue(seen and seen <= second_markers)
+        saved = {chat["id"]: chat for chat in self.saved()}
+        self.assertEqual(len(saved), 2)
+        own = [self.summary_markers(chat, owner) for chat in saved.values()]
+        self.assertTrue(all(own))
+        self.assertFalse(own[0] & own[1])
+        self.assertEqual(len(args.summarizer.calls), len(owner))
+
+    def test_reset_starts_with_a_summary_cache_of_its_own(self):
+        prompts, replies, _ = self.long_chat()
+        args, owner = self.marking(chats=self.dir)
+        self.run_chat([*prompts, "/reset", *prompts, "/exit"], args, replies * 2)
+        self.assertEqual(len(self.messages), 2 * len(prompts))
+        before = {marker for marker, made in owner.items() if made < len(prompts)}
+        after = set(owner) - before
+        self.assertTrue(before and after)
+        seen = self.marked_in(self.messages[len(prompts):], owner)
+        self.assertTrue(seen and seen <= after)
+        first, second = self.saved()
+        own = [self.summary_markers(chat, owner) for chat in (first, second)]
+        self.assertTrue(all(own))
+        self.assertFalse(own[0] & own[1])
+
+    def test_unsaved_terminal_sessions_do_not_share_summaries_either(self):
+        prompts, replies, _ = self.long_chat()
+        args, owner = self.marking(chats=None)
+        self.run_chat([*prompts, "/reset", *prompts, "/exit"], args, replies * 2)
+        self.run_chat([*prompts, "/exit"], args, replies)
+        self.assertFalse(self.dir.exists())
+        first = {marker for marker, made in owner.items() if made < len(prompts)}
+        second = {marker for marker, made in owner.items() if len(prompts) <= made < 2 * len(prompts)}
+        third = {marker for marker, made in owner.items() if made >= 2 * len(prompts)}
+        self.assertTrue(first and second and third)
+        for start, own in ((0, first), (len(prompts), second), (2 * len(prompts), third)):
+            seen = self.marked_in(self.messages[start:start + len(prompts)], owner)
+            self.assertTrue(seen and seen <= own)
+
     def test_a_name_question_is_answered_without_the_model_even_on_the_first_turn(self):
         sent, output, _ = self.run_chat(["what's my name?", "/exit"], terminal_args(chats=self.dir))
         self.assertEqual(sent, [])
@@ -1504,7 +1641,7 @@ class BrowserTests(TempDirTests):
 
     def test_list_endpoint(self):
         status, head, content = self.request("GET", "/api/chats")
-        self.assertEqual((status, json.loads(content)), (200, {"saving": True, "chats": []}))
+        self.assertEqual((status, json.loads(content)), (200, {"saving": True, "chats": [], "problem": None, "skipped": 0}))
         self.assertIn("Cache-Control: no-store", head)
         self.assertIn("application/json", head)
         chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
@@ -1513,7 +1650,79 @@ class BrowserTests(TempDirTests):
         self.assertEqual((found["id"], found["title"], found["messages"], found["source"]), (chat_id, "Hello", 2, "browser"))
         off = self.args(chats=None)
         _, _, content = self.request("GET", "/api/chats", args=off)
-        self.assertEqual(json.loads(content), {"saving": False, "chats": []})
+        self.assertEqual(json.loads(content), {"saving": False, "chats": [], "problem": None, "skipped": 0})
+
+    def test_list_endpoint_is_unfiltered_by_source_and_counts_skipped_files(self):
+        mine = self.post({"prompt": "Hello"})[-1]["chat"]
+        terminal = self.make(("From the terminal", "Hi"))
+        chat_store.save_chat(self.dir, terminal)
+        (self.dir / "20260101-000000-aaaaaa.json").write_text("{not json", encoding="utf-8")
+        deleted = self.make(("Gone", "Gone"))
+        chat_store.save_chat(self.dir, deleted)
+        chat_store.delete_chat(self.dir, deleted["id"])
+        _, _, content = self.request("GET", "/api/chats")
+        listing = json.loads(content)
+        self.assertEqual(sorted((item["id"], item["source"]) for item in listing["chats"]), sorted([(mine, "browser"), (terminal["id"], "terminal")]))
+        self.assertEqual(set(listing["chats"][0]), {"id", "title", "created", "updated", "source", "model", "messages"})
+        self.assertEqual((listing["saving"], listing["problem"], listing["skipped"]), (True, None, 1))
+
+    def test_list_endpoint_says_when_the_folder_cannot_be_listed(self):
+        self.post({"prompt": "Hello"})
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            status, _, content = self.request("GET", "/api/chats")
+        self.assertEqual((status, json.loads(content)), (200, {"saving": True, "chats": [], "problem": "unreadable", "skipped": 0}))
+        self.assertEqual(self.request("GET", "/api/chats")[0], 200)  # and recovers when the folder can be read again
+        self.assertEqual(len(json.loads(self.request("GET", "/api/chats")[2])["chats"]), 1)
+
+    def test_reads_change_no_file(self):
+        saved = self.long_saved_chat(turns=3)
+        browser = self.post({"prompt": "Hello"})[-1]["chat"]
+        (self.dir / "20260101-000000-aaaaaa.json").write_text("{not json", encoding="utf-8")
+        gone = self.make(("Gone", "Gone"))
+        chat_store.save_chat(self.dir, gone)
+        chat_store.delete_chat(self.dir, gone["id"])
+        snapshot = lambda: {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.dir.iterdir()}
+        before = snapshot()
+        for path in ("/api/chats", f"/api/chats/{saved['id']}", f"/api/chats/{browser}", f"/api/chats/{gone['id']}",
+                     "/api/chats/20260101-000000-aaaaaa", "/api/chats/20260101-000000-bbbbbb"):
+            self.request("GET", path)
+        self.assertEqual(snapshot(), before)
+        # Reading a folder that does not exist yet does not create it either.
+        elsewhere = self.dir.parent / "never-made"
+        for path in ("/api/chats", f"/api/chats/{saved['id']}"):
+            self.request("GET", path, args=self.args(chats=elsewhere))
+        self.assertFalse(elsewhere.exists())
+
+    def test_detail_is_404_for_deleted_damaged_or_missing_chats(self):
+        gone = self.make(("Gone", "Gone"))
+        chat_store.save_chat(self.dir, gone)
+        chat_store.delete_chat(self.dir, gone["id"])
+        (self.dir / "20260101-000000-aaaaaa.json").write_text("{not json", encoding="utf-8")
+        for chat_id in (gone["id"], "20260101-000000-aaaaaa", "20260101-000000-bbbbbb"):
+            with self.subTest(chat_id=chat_id):
+                status, _, content = self.request("GET", f"/api/chats/{chat_id}")
+                self.assertEqual(status, 404)
+                self.assertNotIn(b"Gone", content)
+
+    def test_detail_is_503_when_the_file_cannot_be_read_and_says_nothing_from_the_chat(self):
+        chat_id = self.post({"prompt": "Private words"})[-1]["chat"]
+        unreadable = chat_store.ChatUnreadable("Saved chat could not be read: Private words")
+        with patch("chat_store.load_chat", side_effect=unreadable):
+            status, _, content = self.request("GET", f"/api/chats/{chat_id}")
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"Private", content)
+        self.assertEqual(self.request("GET", f"/api/chats/{chat_id}")[0], 200)  # Retry works once the file can be read
+        # The real failure path: the file is held open by another program for longer than the retries.
+        with patch("chat_store.REPLACE_TRIES", 1), patch("builtins.open", side_effect=PermissionError("in use")):
+            self.assertEqual(self.request("GET", f"/api/chats/{chat_id}")[0], 503)
+
+    def test_detail_keeps_its_shape_plus_the_revision(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        saved = chat_store.load_chat(self.dir, chat_id)
+        with patch("browser_chat.lookup", side_effect=AssertionError("a read looked something up")), \
+                patch("browser_chat.stream_reply", side_effect=AssertionError("a read called the model")):
+            _, _, content = self.request("GET", f"/api/chats/{chat_id}")
+        self.assertEqual(json.loads(content), {**saved, "revision": chat_store.revision(saved)})
 
     def test_get_one_chat(self):
         chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
@@ -1634,6 +1843,62 @@ class BrowserTests(TempDirTests):
         for saved in (first, second):
             events, _ = self.post_seen({"prompt": "Next", "chat": saved["id"]}, args)
             self.assertEqual(events[0], {"status": "compacting"})
+
+    def marking_args(self, **extra):
+        """Compacting arguments whose every summary holds a marker no other summary has."""
+        made = []
+
+        def summarize(messages, unsupported):
+            made.append(tag(5000 + len(made)))
+            return f"They discussed {made[-1]}."
+
+        return self.compacting_args(summarizer=FakeSummarizer(summarize), **extra), made
+
+    @staticmethod
+    def markers_in(messages, made):
+        text = "\n".join(message["content"] for message in messages)
+        return {marker for marker in made if marker in text}
+
+    def test_two_simultaneous_chats_with_identical_chunks_never_see_each_others_summaries(self):
+        first, second = self.long_saved_chat(), self.long_saved_chat()  # the same messages, two ids
+        args, made = self.marking_args()
+        _, one = self.post_seen({"prompt": "Next", "history": self.page_history(first), "chat": first["id"]}, args)
+        made_one = set(made)
+        _, two = self.post_seen({"prompt": "Next", "history": self.page_history(second), "chat": second["id"]}, args)
+        made_two = set(made) - made_one
+        self.assertTrue(made_one and made_two)
+        self.assertEqual(self.markers_in(one, made) - made_one, set())
+        self.assertTrue(self.markers_in(two, made) and self.markers_in(two, made) <= made_two)
+        # Back to the first chat while the second is open: it keeps its own summaries and none of the second's.
+        reloaded = chat_store.load_chat(self.dir, first["id"])
+        calls = len(made)
+        _, again = self.post_seen({"prompt": "Next again", "history": self.page_history(reloaded), "chat": first["id"]}, args)
+        self.assertEqual(len(made), calls)  # its own summaries were reused
+        self.assertTrue(self.markers_in(again, made) and self.markers_in(again, made) <= made_one)
+        for saved, own in ((first, made_one), (second, made_two)):
+            found = chat_store.load_chat(self.dir, saved["id"])
+            markers = {marker for entry in chat_store.valid_summaries(found) for marker in made if marker in entry["text"]}
+            self.assertTrue(markers and markers <= own)
+            self.assertEqual([m["content"] for m in found["messages"][:len(saved["messages"])]], [m["content"] for m in saved["messages"]])
+
+    def test_unsaved_chats_with_identical_chunks_never_see_each_others_summaries(self):
+        saved = self.long_saved_chat()
+        args, made = self.marking_args(chats=None)
+        seen = []
+        for _ in range(2):
+            before = set(made)
+            _, messages = self.post_seen({"prompt": "Next", "history": self.page_history(saved)}, args)
+            new = set(made) - before
+            self.assertTrue(new and self.markers_in(messages, made) <= new)
+            seen.append(new)
+        self.assertFalse(seen[0] & seen[1])
+        # The page may send the same chat id with saving off; the scope is still its own chat.
+        other = self.long_saved_chat()
+        args.chats = None
+        for chat_id in (saved["id"], other["id"]):
+            before = set(made)
+            _, messages = self.post_seen({"prompt": "Next", "history": self.page_history(saved), "chat": chat_id, "turn": "t1", "revision": None}, args)
+            self.assertTrue(self.markers_in(messages, made) <= set(made) - before)
 
     def test_history_offset_is_validated(self):
         error = [{"error": "The message could not be read or was too large. Try a shorter message."}]

@@ -601,6 +601,64 @@ class SummarizerCallTests(unittest.TestCase):
         self.assertNotIn(history[0], [message for call, _ in args.summarizer.calls for message in call])
 
 
+class CacheScopeTests(unittest.TestCase):
+    """Identical chunks in different chats or sessions never share a summary in memory."""
+
+    def test_without_a_cache_or_scope_two_sessions_do_not_share_summaries(self):
+        for cache in ("missing", None):
+            with self.subTest(cache=cache), patch.object(compaction, "DEFAULT_CACHE", SummaryCache()):
+                summarizer = FakeSummarizer(lambda messages, unsupported: f"They discussed {tag(5000 + len(summarizer.calls))}.")
+                sessions = [arguments(summarizer), arguments(summarizer)]
+                for args in sessions:
+                    if cache == "missing":
+                        del args.compaction_cache
+                    else:
+                        args.compaction_cache = None
+                history = over_trigger(sessions[0], extra=3 * CHUNK_TOKENS)
+                first = prepare(history, 0, args=sessions[0])
+                calls = len(summarizer.calls)
+                self.assertGreater(calls, 0)
+                second = prepare(history, 0, args=sessions[1])
+                self.assertEqual(len(summarizer.calls), 2 * calls)  # the second one had to ask again
+                self.assertEqual(second.stats.reused, 0)
+                self.assertFalse({s.text for s in first.summaries} & {s.text for s in second.summaries})
+
+    def test_a_fresh_scope_does_not_grow_the_shared_cache_past_its_bound(self):
+        with patch.object(compaction, "DEFAULT_CACHE", SummaryCache(limit=4)) as shared:
+            for _ in range(5):
+                args = arguments()
+                del args.compaction_cache
+                prepare(over_trigger(args, extra=3 * CHUNK_TOKENS), 0, args=args)
+            self.assertLessEqual(len(shared), 4)
+
+    def test_an_explicit_scope_still_reuses_within_itself_and_only_there(self):
+        for shared in (SummaryCache(), None):
+            with self.subTest(shared=shared), patch.object(compaction, "DEFAULT_CACHE", SummaryCache()):
+                summarizer = FakeSummarizer(lambda messages, unsupported: f"They discussed {tag(5000 + len(summarizer.calls))}.")
+                args = arguments(summarizer)
+                if shared is None:
+                    del args.compaction_cache
+                else:
+                    args.compaction_cache = shared
+                history = over_trigger(args, extra=3 * CHUNK_TOKENS)
+                one, two = object(), object()
+                first = prepare(history, 0, args=args, cache_scope=one)
+                calls = len(summarizer.calls)
+                again = prepare(history, 0, args=args, cache_scope=one)
+                self.assertEqual(len(summarizer.calls), calls)  # the same scope reuses
+                self.assertEqual(again.summaries, first.summaries)
+                other = prepare(history, 0, args=args, cache_scope=two)
+                self.assertEqual(len(summarizer.calls), 2 * calls)  # another scope asks again
+                self.assertFalse({s.text for s in first.summaries} & {s.text for s in other.summaries})
+
+    def test_a_supplied_cache_without_a_scope_keeps_its_plain_keys(self):
+        args = arguments()
+        history = over_trigger(args, extra=3 * CHUNK_TOKENS)
+        prepare(history, 0, args=args)
+        first_chunk = closed_chunks(history, 0, 0, MODEL)[0]
+        self.assertEqual(args.compaction_cache.get(first_chunk.key), (True, SUMMARY))
+
+
 class CancelTests(unittest.TestCase):
     def test_a_request_waiting_for_another_ones_summary_notices_stop(self):
         cache = SummaryCache()

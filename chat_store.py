@@ -15,6 +15,7 @@ import secrets
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 from terminal_input import PASTE_COMMAND, PASTE_END
 
@@ -466,20 +467,48 @@ def summary(chat):
     }
 
 
-def list_chats(directory):
-    """Summaries of the saved chats, newest first. Files that cannot be read are skipped."""
+UNREADABLE = "unreadable"
+
+
+class Listing(NamedTuple):
+    """What list_status found: the chats, newest first; a problem (None or UNREADABLE); and how many files were skipped."""
+
+    chats: list
+    problem: str | None
+    skipped: int
+
+
+def list_status(directory):
+    """List the saved chats and say why the list may be short. Never writes, creates or deletes anything.
+
+    A folder that does not exist yet is an empty list with no problem. A folder that exists but cannot be
+    listed (permission, a file in its place, a drive that went away) has problem UNREADABLE and no chats, so
+    "empty" and "cannot look" are never confused. A file that is not a usable saved chat (damaged, an unknown
+    format, no valid source) is skipped, left as it is, and counted. A deleted chat's note is not counted.
+    """
     try:
-        paths = [path for path in Path(directory).glob("*.json") if is_valid_id(path.stem)]
+        paths = [path for path in Path(directory).iterdir() if path.suffix == ".json" and is_valid_id(path.stem)]
+    except FileNotFoundError:
+        return Listing([], None, 0)
     except OSError:
-        return []
-    found = []
+        return Listing([], UNREADABLE, 0)
+    found, skipped = [], 0
     for path in paths:
         try:
             found.append(summary(load_chat(directory, path.stem)))
-        except ChatStoreError:
+        except ChatDeleted:
             continue
+        except ChatMissing:
+            continue  # removed while the list was being made
+        except ChatStoreError:  # damaged, unknown format, or a file that cannot be read now
+            skipped += 1
     found.sort(key=lambda item: (item["updated"], item["id"]), reverse=True)
-    return found
+    return Listing(found, None, skipped)
+
+
+def list_chats(directory):
+    """Summaries of the saved chats, newest first. Files that cannot be read are skipped."""
+    return list_status(directory).chats
 
 
 def delete_chat(directory, chat_id):
