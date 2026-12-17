@@ -168,14 +168,22 @@ function isSavedCutoff(turn, last) {
 
 // Keeps everything the page holds that the saved chat does not: the failed prompt, the whole unsaved answer
 // (text kept from a stopped reply as well as text still streaming), and any earlier recovered exchange.
-function captureConflict(turn, draft, previous = null) {
-  const answer = [turn.answer, turn.stream.trim() || turn.unsaved].filter(Boolean).join('\n');
-  const join = (first, second) => (first && first !== second ? `${first}\n\n${second}` : second);
+function captureConflict(turn, draft, previous = null, unsavedTurns = []) {
+  // Earlier turns of this page that never reached the saved chat (stopped or failed) are kept too.
+  const parts = [...unsavedTurns.filter(item => item !== turn), turn].map(item => ({
+    prompt: item.prompt,
+    answer: [item.answer, item.stream.trim() || item.unsaved].filter(Boolean).join('\n'),
+  }));
+  const join = (first, second) => (!second || first?.includes(second) ? first || '' : first ? `${first}\n\n${second}` : second);
+  let prompt = previous?.prompt || '';
+  let answer = previous?.answer || '';
+  for (const part of parts) {
+    prompt = join(prompt, part.prompt);
+    answer = join(answer, part.answer);
+  }
   return {
     conflict: 'This chat changed or is no longer available, possibly in another tab.',
-    recovery: {
-      prompt: join(previous?.prompt, turn.prompt), answer: join(previous?.answer, answer), draft,
-    },
+    recovery: {prompt, answer, draft},
     copyStatus: '', copyText: '',
   };
 }
@@ -675,6 +683,7 @@ function startChat() {
               turn.truncated = Boolean(event.truncated);
               if (typeof event.chat === 'string') chat.savedId = event.chat;
               if (typeof event.revision === 'string') chat.revision = event.revision;
+              chat.recovery = null;  // the saved chat now holds what was recovered, or the person sent something new
               chat.updated = new Date().toISOString();
               finished = true;
               break;
@@ -701,7 +710,7 @@ function startChat() {
       }
       if (!finished) throw new Error('The reply was interrupted. Try again.');
     } catch (error) {
-      if (conflicted) Object.assign(chat, captureConflict(turn, chat.draft, chat.recovery));
+      if (conflicted) Object.assign(chat, captureConflict(turn, chat.draft, chat.recovery, chat.turns.filter(item => typeof item.historyAnswer !== 'string')));
       if (checkSave && savingEnabled && chat.savedId && turn.id) {
         turn.reconciling = true;
         if (active === chat) syncComposer();
@@ -718,7 +727,7 @@ function startChat() {
           }
           if (saved && savedTurnIsBehind(saved, turn)) {
             // Saved, then another tab added more: this page cannot continue, so keep its text and offer Reload.
-            Object.assign(chat, captureConflict(turn, chat.draft, chat.recovery));
+            Object.assign(chat, captureConflict(turn, chat.draft, chat.recovery, chat.turns.filter(item => typeof item.historyAnswer !== 'string')));
           } else if (!saved) turn.saveUnconfirmed = 'The save could not be confirmed.';
         } catch {
           turn.saveUnconfirmed = 'The save could not be confirmed.';

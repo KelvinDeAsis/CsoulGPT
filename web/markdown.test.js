@@ -489,3 +489,13 @@ test('a conflict keeps a stopped answer and an earlier recovered exchange', () =
   assert.equal(again.recovery.prompt, 'first\n\nsecond');
   assert.equal(again.recovery.draft, 'd2');
 });
+
+test('a conflict also keeps an earlier stopped turn and does not repeat recovered text', () => {
+  const stopped = {prompt: 'one', answer: 'cut', stream: '', unsaved: ''};
+  const failed = {prompt: 'two', answer: '', stream: 'live', unsaved: ''};
+  const first = captureConflict(failed, 'd', null, [stopped, failed]);
+  assert.equal(first.recovery.prompt, 'one\n\ntwo');
+  assert.equal(first.recovery.answer, 'cut\n\nlive');
+  const again = captureConflict(failed, 'd', first.recovery, [stopped, failed]);
+  assert.deepEqual(again.recovery, first.recovery);
+});
