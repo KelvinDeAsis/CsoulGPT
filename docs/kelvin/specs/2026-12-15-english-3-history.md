@@ -37,7 +37,7 @@ Test corrupted siblings, invalid summaries, missing storage, unreadable folder v
 | # | Slice and file owners | Done check | Status | Commit |
 |---|---|---|---|---|
 | 1 | A · `browser_chat.py`, `chat_store.py`, `main.py`, `csoulgpt/terminal.py`, `csoulgpt/compaction.py`, `test_compaction.py`, `test_chat_store.py`, `test_local_chat.py`. B · `web/chat.js`, `web/index.html`, `web/chat.css`, `web/markdown.test.js` | Seeded read-only sidebar and detail survive restart, opt-out, failed reads and rapid switching. Cache isolation passes before enabling resume | done | 52c33cd, a1eb454 |
-| 2 | A and B · same respective files. B and lead · common docs and delivery | Safe resume, truncation, conflict recovery and stored-prefix assertions pass in both installations' isolated launch tests | done | SLICE2 |
+| 2 | A and B · same respective files. B and lead · common docs and delivery | Safe resume, truncation, conflict recovery and stored-prefix assertions pass in both installations' isolated launch tests | done | 21cf954 |
 
 ## Revisions
 
