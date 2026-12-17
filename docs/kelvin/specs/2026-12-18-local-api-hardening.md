@@ -1,6 +1,6 @@
 # Local API hardening after the pre-Phase 4 security review
 
-Status: Approved by Kelvin ("i approve", 2026-12-18) · Scope: balanced · `fix/local-api-hardening` · before Phase 4
+Status: Built (awaiting merge) · Approved by Kelvin ("i approve", 2026-12-18) · Scope: balanced · `fix/local-api-hardening` · before Phase 4
 
 ## For Kelvin's approval (plain language)
 
@@ -46,9 +46,10 @@ Tests: 403 for every `/api` route without or with a wrong key (no file read, no 
 
 | # | Slice and file owners | Done check | Status | Commit |
 |---|---|---|---|---|
-| 1 | A · `browser_chat.py`, `chat_store.py`, `input_battery.py`, `evaluate_chat.py`, `test_chat_store.py`, `test_local_chat.py`, `test_input_battery.py`, `test_evaluate_chat.py`, `test_lookup.py`. B · `web/chat.js`, `web/markdown.test.js`, `README.md`, `docs/usage.md`. Lead · this spec, `docs/kelvin/decisions.md` | Done-when 1–6 | todo | — |
+| 1 | A · `browser_chat.py`, `chat_store.py`, `input_battery.py`, `evaluate_chat.py`, `test_chat_store.py`, `test_local_chat.py`, `test_input_battery.py`, `test_evaluate_chat.py`, `test_lookup.py`. B · `web/chat.js`, `web/markdown.test.js`, `README.md`, `docs/usage.md`. Lead · this spec, `docs/kelvin/decisions.md` | Done-when 1–6 | done | 9cff2c8, 94fa344, c7b9d2f, 3551ad4, fa42567 |
 
 ## Revisions
 
 2026-12-18 · Written from the approved review recommendations.
 2026-12-18 · Advisor (go with changes), all taken: one helper sets up the key and reply slots for `serve()` and `evaluate_chat.py`'s in-process server; malformed, duplicate, non-ASCII or missing keys are refused before the compare and the key is never empty; DELETE also refuses non-browser chats, checked under the folder lock; the reply slot is taken after the key check and before `read_request` (compaction and lookup happen there) and released in `finally` on every path; the page uses one authenticated fetch helper for every `/api` call (including the recovery fetch), scrubs the `#` at once, copes with blocked `sessionStorage`, and keeps a persistent "reopen" state that no later render clears, also when an old tab gets connection refused after a restart on a new port; `input_battery.py` reads the key with a bounded wait; the Windows folder is created in one step with a protected access list (owner, SYSTEM, Administrators) through `CreateDirectoryW` with an SDDL descriptor, so there is no window and no external program; existing folders and non-Windows systems are unchanged. Also update `test_lookup.py` and the Phase 3 test that expected terminal chats in the list. Known limit: the launch address is a bearer key and can appear in browser history or a console capture; a program running as Kelvin's own account is outside this protection.
+2026-12-18 · Audit round 1 (fix first: a refused connection expired the page; malformed keys reached the compare; a refused delete removed leftovers) and round 2 (reopen hint on list and detail errors; exact key length) fixed. Accepted as is: no overall connection cap beyond the 30 s idle close; folder-wide leftover cleanup when deleting a missing chat (unchanged from `main`); `E:\CsoulGPT` stays writable for Codex agents.
