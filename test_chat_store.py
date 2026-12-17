@@ -25,6 +25,7 @@ from test_compaction import FakeSummarizer, tag, words
 
 
 HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
+KEY = "test-session-key"  # the session key the handler tests' server was started with
 
 
 class TempDirTests(unittest.TestCase):
@@ -494,6 +495,117 @@ class StoreTests(TempDirTests):
         self.assertFalse(self.dir.exists())
         chat_store.save_chat(self.dir, self.make(("Hi", "Hello")))
         self.assertTrue(self.dir.is_dir())
+
+
+class DeleteSourceTests(TempDirTests):
+    def save(self, **kwargs):
+        saved = self.make(("Hi", "Hello"), **kwargs)
+        chat_store.save_chat(self.dir, saved, new=True)
+        return saved, self.dir / f"{saved['id']}.json"
+
+    def test_delete_with_a_source_leaves_a_chat_made_elsewhere_untouched(self):
+        saved, path = self.save(source="terminal")
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        with self.assertRaises(ChatStoreError):
+            chat_store.delete_chat(self.dir, saved["id"], source="browser")
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_delete_with_a_source_deletes_a_chat_made_there_and_without_one_deletes_any(self):
+        browser, _ = self.save(source="browser")
+        terminal, _ = self.save(source="terminal")
+        self.assertTrue(chat_store.delete_chat(self.dir, browser["id"], source="browser"))
+        self.assertFalse(chat_store.delete_chat(self.dir, browser["id"], source="browser"))  # already deleted
+        self.assertTrue(chat_store.delete_chat(self.dir, terminal["id"]))
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def test_the_source_is_checked_while_the_folder_lock_is_held(self):
+        saved, _ = self.save(source="terminal")
+        depths = []
+        real = chat_store.load_chat
+
+        def spying(*args, **kwargs):
+            depths.append(chat_store._lock_depth)
+            return real(*args, **kwargs)
+
+        with patch("chat_store.load_chat", spying), self.assertRaises(ChatStoreError):
+            chat_store.delete_chat(self.dir, saved["id"], source="browser")
+        self.assertEqual(depths, [1])
+
+
+def icacls(path):
+    """The access list of a folder as icacls prints it, without the folder's own path."""
+    result = subprocess.run(["icacls", str(path)], capture_output=True, text=True, check=True)
+    return result.stdout.replace(str(path), "")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows access lists")
+class PrivateFolderTests(TempDirTests):
+    OPEN_TO_OTHERS = re.compile(r"BUILTIN\\Users|Everyone|Authenticated Users")
+
+    def test_a_new_chats_folder_and_its_new_parents_are_private(self):
+        nested = self.dir / "a" / "b" / "chats"
+        with chat_store.locked(nested):
+            pass
+        for folder in (nested,):
+            access = icacls(folder)
+            self.assertIsNone(self.OPEN_TO_OTHERS.search(access), access)
+            self.assertIn(r"NT AUTHORITY\SYSTEM:(OI)(CI)(F)", access)
+            self.assertIn(r"BUILTIN\Administrators:(OI)(CI)(F)", access)
+            self.assertIn("OWNER RIGHTS:(OI)(CI)(F)", access)
+            self.assertNotIn("(I)", access)  # nothing is inherited from the parent folder
+        self.assertTrue(nested.parent.is_dir())  # the parents are made as before
+
+    def test_files_in_the_new_folder_work_and_are_private_too(self):
+        saved = self.make(("Hi", "Hello"))
+        chat_store.save_chat(self.dir, saved, new=True)
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"][0]["content"], "Hi")
+        access = icacls(self.dir / f"{saved['id']}.json")
+        self.assertIsNone(self.OPEN_TO_OTHERS.search(access), access)
+        self.assertEqual(chat_store.delete_chat(self.dir, saved["id"]), True)
+
+    def test_an_existing_folder_is_left_exactly_as_it_was(self):
+        self.dir.mkdir(parents=True)
+        subprocess.run(["icacls", str(self.dir), "/grant", "*S-1-5-32-545:(OI)(CI)R"], capture_output=True, check=True)
+        before = icacls(self.dir)
+        self.assertIn(r"BUILTIN\Users", before)
+        errors = io.StringIO()
+        with redirect_stderr(errors), chat_store.locked(self.dir):
+            pass
+        self.assertEqual(icacls(self.dir), before)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertFalse(chat_store._create_private_directory(self.dir))  # also when the folder appears just before it is made
+        self.assertEqual(icacls(self.dir), before)
+
+    def test_a_path_that_is_a_file_still_fails_as_before(self):
+        self.dir.parent.mkdir(parents=True, exist_ok=True)
+        self.dir.write_text("not a folder", encoding="utf-8")
+        with self.assertRaises(OSError), chat_store.locked(self.dir):
+            pass
+        self.assertEqual(self.dir.read_text(encoding="utf-8"), "not a folder")
+
+    def test_a_refused_private_folder_is_made_the_usual_way_and_warned_once(self):
+        errors = io.StringIO()
+        with patch.object(chat_store, "_private_folder_warned", False), redirect_stderr(errors), \
+                patch.object(chat_store, "_create_private_directory", side_effect=OSError("access denied")) as create:
+            for name in ("first", "second"):
+                with chat_store.locked(self.dir / name):
+                    pass
+        self.assertEqual(create.call_count, 2)
+        self.assertTrue((self.dir / "first").is_dir() and (self.dir / "second").is_dir())
+        warning = "Could not make the chats folder private to this user: access denied"
+        self.assertEqual(errors.getvalue(), warning + "\n")
+
+    def test_the_security_descriptor_is_the_planned_one(self):
+        self.assertEqual(chat_store.PRIVATE_FOLDER_SDDL, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+
+
+@unittest.skipIf(os.name == "nt", "Windows makes private folders")
+class OtherSystemsFolderTests(TempDirTests):
+    def test_the_folder_is_made_with_mkdir_and_no_private_call(self):
+        with patch.object(chat_store, "_create_private_directory") as create, chat_store.locked(self.dir / "a" / "chats"):
+            pass
+        create.assert_not_called()
+        self.assertTrue((self.dir / "a" / "chats").is_dir())
 
 
 class TurnTests(TempDirTests):
@@ -1278,27 +1390,33 @@ class BrowserTests(TempDirTests):
 
     def args(self, **extra):
         return SimpleNamespace(
-            prompt=None, model="m", max_tokens=256, temperature=0.7, think=True, **{"chats": self.dir, **extra},
+            prompt=None, model="m", max_tokens=256, temperature=0.7, think=True,
+            **{"api_key": KEY, "reply_slots": threading.BoundedSemaphore(2), "chats": self.dir, **extra},
         )
 
-    def request(self, method, path, payload=None, args=None, headers=None, gone=False):
+    def request(self, method, path, payload=None, args=None, headers=None, gone=False, send=None):
         from browser_chat import ChatHandler
 
         body = json.dumps(payload).encode() if payload is not None else b""
-        sent = {"Host": self.HOST, "Origin": f"http://{self.HOST}", **(headers or {})}
+        sent = {"Host": self.HOST, "Origin": f"http://{self.HOST}", "X-CsoulGPT-Key": KEY, **(headers or {})}
         if payload is not None:
             sent.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
-        text = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in sent.items() if v is not None) + "\r\n"
+        # A header given as a list is sent once per value; None leaves the header out.
+        lines = "".join(
+            f"{k}: {value}\r\n" for k, v in sent.items() if v is not None for value in (v if isinstance(v, list) else [v])
+        )
+        text = f"{method} {path} HTTP/1.1\r\n{lines}\r\n"
         client = Mock()
         client.makefile.return_value = io.BytesIO(text.encode() + body)
         output = io.BytesIO()
-        client.sendall.side_effect = output.write
+        client.sendall.side_effect = send or output.write
         if not hasattr(self, "server"):
             self.server = SimpleNamespace(server_port=8000)
         with patch.object(ChatHandler, "client_gone", Mock(return_value=gone)):
             ChatHandler(client, ("127.0.0.1", 1234), self.server, args=args or self.args())
         head, _, content = output.getvalue().partition(b"\r\n\r\n")
-        status = int(re.match(rb"HTTP/1\.\d (\d+)", head).group(1))
+        started = re.match(rb"HTTP/1\.\d (\d+)", head)
+        status = int(started.group(1)) if started else None  # None: the connection failed before any answer
         return status, head.decode("latin-1"), content
 
     def post(self, payload, chunks=("ok",), error=None, args=None):
@@ -1460,7 +1578,9 @@ class BrowserTests(TempDirTests):
         )
 
     def test_saving_off_adds_no_chat_field_and_no_file(self):
-        for args in (self.args(chats=None), SimpleNamespace(prompt=None, model="m", max_tokens=256, temperature=0.7, think=True)):
+        without_chats = self.args()
+        del without_chats.chats  # saving was never set up
+        for args in (self.args(chats=None), without_chats):
             self.assertEqual(self.post({"prompt": "Hi"}, args=args), [{"text": "ok"}, {"done": True}])
         self.assertFalse(self.dir.exists())
 
@@ -1653,7 +1773,7 @@ class BrowserTests(TempDirTests):
         _, _, content = self.request("GET", "/api/chats", args=off)
         self.assertEqual(json.loads(content), {"saving": False, "chats": [], "problem": None, "skipped": 0})
 
-    def test_list_endpoint_is_unfiltered_by_source_and_counts_skipped_files(self):
+    def test_list_endpoint_lists_only_browser_chats_and_counts_skipped_files(self):
         mine = self.post({"prompt": "Hello"})[-1]["chat"]
         terminal = self.make(("From the terminal", "Hi"))
         chat_store.save_chat(self.dir, terminal)
@@ -1663,7 +1783,7 @@ class BrowserTests(TempDirTests):
         chat_store.delete_chat(self.dir, deleted["id"])
         _, _, content = self.request("GET", "/api/chats")
         listing = json.loads(content)
-        self.assertEqual(sorted((item["id"], item["source"]) for item in listing["chats"]), sorted([(mine, "browser"), (terminal["id"], "terminal")]))
+        self.assertEqual([(item["id"], item["source"]) for item in listing["chats"]], [(mine, "browser")])
         self.assertEqual(set(listing["chats"][0]), {"id", "title", "created", "updated", "source", "model", "messages"})
         self.assertEqual((listing["saving"], listing["problem"], listing["skipped"]), (True, None, 1))
 
@@ -1767,6 +1887,176 @@ class BrowserTests(TempDirTests):
         self.assertEqual(self.request("DELETE", "/api/chats/20260101-000000-aaaaaa")[0], 404)
         self.assertTrue((self.dir / "20260101-000000-aaaaaa.json").exists())
 
+
+    # The session key, browser-only chats, the reply slots and the page policy.
+
+    BAD_KEYS = [
+        ("missing", None), ("empty", ""), ("wrong", "not-the-key"), ("one character off", KEY[:-1] + "x"),
+        ("a prefix", KEY[:6]), ("the key and more", KEY + "x"), ("duplicate", [KEY, KEY]),
+        ("duplicate with a wrong one", ["not-the-key", KEY]), ("non-ASCII", "clé-" + KEY),
+    ]
+
+    def routes(self, chat_id):
+        return [
+            ("GET", "/api/chats", None), ("GET", f"/api/chats/{chat_id}", None), ("GET", "/api/knowledge", None),
+            ("POST", "/api/chat", {"prompt": "Hello", "history": []}), ("DELETE", f"/api/chats/{chat_id}", None),
+        ]
+
+    def folder_state(self):
+        return {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in self.dir.iterdir()}
+
+    def test_every_api_route_refuses_a_missing_wrong_duplicate_or_non_ascii_key(self):
+        from browser_chat import ChatHandler
+
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        terminal = self.make(("From the terminal", "Hi"))
+        chat_store.save_chat(self.dir, terminal)
+        before = self.folder_state()
+        with patch("browser_chat.lookup") as lookup, patch("browser_chat.stream_reply") as stream, \
+                patch("browser_chat.pack_status") as pack, patch("chat_store.load_chat") as load, \
+                patch("chat_store.list_status") as listing, patch("chat_store.delete_chat") as delete, \
+                patch("chat_store.save_chat") as save, patch.object(ChatHandler, "read_request") as read:
+            for method, path, payload in self.routes(chat_id):
+                for name, value in self.BAD_KEYS:
+                    with self.subTest(method=method, path=path, key=name):
+                        status, _, content = self.request(method, path, payload, headers={"X-CsoulGPT-Key": value})
+                        self.assertEqual(status, 403)
+                        self.assertNotIn(b"Hello", content)
+            for refused in (lookup, stream, pack, load, listing, delete, save, read):
+                refused.assert_not_called()
+        self.assertEqual(self.folder_state(), before)  # no byte or modified time changed, no file made or removed
+
+    def test_the_right_key_opens_every_api_route(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        for method, path, payload in self.routes(chat_id)[:3]:
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.request(method, path, payload)[0], 200)
+        self.assertEqual(self.post({"prompt": "Again"})[-1].get("done"), True)
+        self.assertEqual(self.request("DELETE", f"/api/chats/{chat_id}")[0], 200)
+
+    def test_a_server_without_a_key_refuses_everything(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        for key in (None, ""):
+            args = self.args(api_key=key)
+            for method, path, payload in self.routes(chat_id):
+                with self.subTest(key=key, method=method, path=path):
+                    self.assertEqual(self.request(method, path, payload, args, headers={"X-CsoulGPT-Key": key or ""})[0], 403)
+        args = self.args()
+        del args.api_key  # never set up
+        self.assertEqual(self.request("GET", "/api/chats", args=args)[0], 403)
+
+    def test_the_key_is_compared_in_constant_time_as_bytes(self):
+        import hmac
+
+        import browser_chat
+
+        with patch.object(browser_chat.hmac, "compare_digest", wraps=hmac.compare_digest) as compare:
+            self.assertEqual(self.request("GET", "/api/chats")[0], 200)
+        compare.assert_called_once_with(KEY.encode(), KEY.encode())
+
+    def test_the_host_and_origin_are_checked_before_the_key(self):
+        chat_id = self.post({"prompt": "Hello"})[-1]["chat"]
+        for headers in ({"Host": "evil.example"}, {"Origin": "http://evil.example"}, {"Origin": None}):
+            for method, path, payload in self.routes(chat_id)[3:]:
+                with self.subTest(method=method, headers=headers):
+                    self.assertEqual(self.request(method, path, payload, headers={**headers, "X-CsoulGPT-Key": KEY})[0], 403)
+
+    def test_static_assets_stay_public_and_every_response_carries_the_page_policy(self):
+        policy = "Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        for path in ("/", "/chat.css", "/chat.js", "/markdown.js"):
+            with self.subTest(path=path):
+                status, head, _ = self.request("GET", path, headers={"X-CsoulGPT-Key": None})
+                self.assertEqual(status, 200)
+                self.assertIn(policy + "\r\n", head + "\r\n")
+        self.assertEqual(self.request("GET", "/other", headers={"X-CsoulGPT-Key": None})[0], 404)
+        self.assertIn(policy, self.request("GET", "/api/chats")[1])
+        with patch("browser_chat.stream_reply", side_effect=lambda *_, **__: (chunk for chunk in ["ok"])):
+            self.assertIn(policy, self.request("POST", "/api/chat", {"prompt": "Hi", "history": []})[1])
+
+    def test_terminal_chats_are_not_listed_opened_or_deleted_through_the_browser(self):
+        mine = self.post({"prompt": "Hello"})[-1]["chat"]
+        others = [self.make(("Private terminal words", "Hi")), self.make(("Private other words", "Hi"), source="import")]
+        for other in others:
+            chat_store.save_chat(self.dir, other)
+        _, _, content = self.request("GET", "/api/chats")
+        self.assertEqual([item["id"] for item in json.loads(content)["chats"]], [mine])
+        self.assertNotIn(b"Private", content)
+        for other in others:
+            path = self.dir / f"{other['id']}.json"
+            before = (path.read_bytes(), path.stat().st_mtime_ns)
+            for method in ("GET", "DELETE"):
+                with self.subTest(method=method, source=other["source"]):
+                    status, _, content = self.request(method, f"/api/chats/{other['id']}")
+                    self.assertEqual(status, 404)
+                    self.assertNotIn(b"Private", content)
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual(self.request("GET", f"/api/chats/{mine}")[0], 200)
+
+    def test_the_command_line_still_deletes_a_terminal_chat(self):
+        from main import show_saved_chats
+
+        terminal = self.make(("From the terminal", "Hi"))
+        chat_store.save_chat(self.dir, terminal)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(show_saved_chats(SimpleNamespace(action="delete", id=terminal["id"], chats=str(self.dir))), 0)
+        self.assertIn(f"Deleted {terminal['id']}.", output.getvalue())
+        self.assertEqual(chat_store.list_chats(self.dir), [])
+
+    def assert_both_slots_free(self, slots):
+        taken = [slots.acquire(blocking=False) for _ in range(3)]
+        self.assertEqual(taken, [True, True, False])
+        slots.release()
+        slots.release()
+
+    def test_a_reply_slot_is_given_back_on_every_way_out(self):
+        from local_chat import ChatError, ReplyCancelled
+
+        def reply(*_, **__):
+            return (chunk for chunk in ["ok"])
+
+        def failing(error):
+            def stream(*_, **__):
+                raise error
+            return stream
+
+        anonymous = {"prompt": "Hi", "history": []}
+        stale = {"prompt": "Hi", "history": [], "chat": chat_store.new_id(), "turn": "t9", "revision": "0" * 64}
+        cases = [
+            ("an ordinary reply", anonymous, reply, {}),
+            ("a shortcut reply", {"prompt": "How many letters?", "history": HISTORY}, failing(AssertionError), {}),
+            ("a reply the page stopped", anonymous, failing(ReplyCancelled("stopped")), {}),
+            ("a page that is gone", anonymous, reply, {"gone": True}),
+            ("a model error", anonymous, failing(ChatError("down")), {}),
+            ("a conflict", stale, failing(AssertionError), {}),
+            ("a bad request", {"prompt": " ", "history": []}, failing(AssertionError), {}),
+            ("a lost connection", anonymous, reply, {"send": Mock(side_effect=BrokenPipeError)}),
+        ]
+        for name, payload, stream, options in cases:
+            with self.subTest(name):
+                args = self.args()
+                with patch("browser_chat.stream_reply", side_effect=stream):
+                    self.request("POST", "/api/chat", payload, args, **options)
+                self.assert_both_slots_free(args.reply_slots)
+
+    def test_a_third_reply_is_refused_without_reading_it_while_two_hold_the_slots(self):
+        from browser_chat import ChatHandler
+
+        args = self.args()
+        slots = args.reply_slots
+        self.assertTrue(slots.acquire(blocking=False) and slots.acquire(blocking=False))
+        busy = "CsoulGPT is already answering in two other tabs. Wait for one to finish, then try again."
+        chat = {"prompt": "Hi", "history": [], "chat": chat_store.new_id(), "turn": "t1", "revision": None}
+        with patch("browser_chat.stream_reply") as stream, patch("browser_chat.lookup") as lookup, \
+                patch.object(ChatHandler, "read_request") as read:
+            status, _, content = self.request("POST", "/api/chat", chat, args)
+            self.assertEqual(self.request("POST", "/api/chat", chat, args, headers={"X-CsoulGPT-Key": "wrong"})[0], 403)
+        self.assertEqual((status, [json.loads(line) for line in content.splitlines()]), (200, [{"error": busy}]))
+        for refused in (stream, lookup, read):
+            refused.assert_not_called()
+        self.assertFalse(self.dir.exists())  # nothing was saved
+        self.assertFalse(slots.acquire(blocking=False))  # the refusal gave nothing back and took nothing
+        slots.release()
+        self.assertEqual(self.post({"prompt": "Hi"}, args=args)[-1].get("done"), True)  # a slot is free again
 
     # Compaction in the browser.
 

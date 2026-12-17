@@ -1,5 +1,6 @@
 import base64
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from functools import partial
 import hashlib
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -16,7 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from local_chat import (
     CHAT_TIMEOUT, ChatError, CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, DEFAULT_ENDPOINT, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
@@ -34,8 +35,14 @@ from terminal_input import collect_paste
 import knowledge
 
 
+KEY = "test-session-key"  # the session key the browser server tests start with
+
+
 def arguments(prompt=None):
-    return SimpleNamespace(prompt=prompt, model=DEFAULT_MODEL, max_tokens=256, temperature=0.7, think=True)
+    return SimpleNamespace(
+        prompt=prompt, model=DEFAULT_MODEL, max_tokens=256, temperature=0.7, think=True,
+        api_key=KEY, reply_slots=threading.BoundedSemaphore(2),
+    )
 
 
 def reply(body, status=200):
@@ -794,7 +801,7 @@ class BrowserServerTests(IsolatedEnvironmentTests):
         body = json.dumps(payload).encode()
         headers = (
             "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n"
-            "Origin: http://127.0.0.1:8000\r\n"
+            f"Origin: http://127.0.0.1:8000\r\nX-CsoulGPT-Key: {KEY}\r\n"
             f"Content-Type: {content_type}\r\nContent-Length: {len(body)}\r\n\r\n"
         )
         client = Mock()
@@ -918,7 +925,9 @@ class BrowserServerTests(IsolatedEnvironmentTests):
                 def post(headers):
                     connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
                     try:
-                        connection.request("POST", "/api/chat", body, {"Content-Type": "application/json", **headers})
+                        connection.request(
+                            "POST", "/api/chat", body, {"Content-Type": "application/json", "X-CsoulGPT-Key": args.api_key, **headers},
+                        )
                         response = connection.getresponse()
                         return response.status, response.read()
                     finally:
@@ -947,6 +956,150 @@ class BrowserServerTests(IsolatedEnvironmentTests):
                 thread.join(5)
         http.assert_not_called()
         https.assert_not_called()
+
+    def serve_once(self, args):
+        """Run serve() against a fake server that stops at once; return (its output, the address the browser was sent to)."""
+        import browser_chat
+
+        server = MagicMock()
+        server.__enter__.return_value = server
+        server.server_port = 8000
+        server.serve_forever.side_effect = KeyboardInterrupt
+        output = io.StringIO()
+        with patch("browser_chat.ThreadingHTTPServer", return_value=server), \
+                patch("browser_chat.webbrowser.open") as opened, redirect_stdout(output):
+            self.assertEqual(browser_chat.serve(args), 0)
+        return output.getvalue(), opened
+
+    def test_the_launch_address_carries_a_fresh_key_and_is_opened_in_the_browser(self):
+        keys = []
+        for _ in range(2):
+            args = SimpleNamespace(no_browser=False, rerank_status=None)
+            output, opened = self.serve_once(args)
+            self.assertRegex(args.api_key, r"\A[A-Za-z0-9_-]{43}\Z")  # token_urlsafe(32)
+            url = f"http://127.0.0.1:8000/#key={args.api_key}"
+            self.assertIn(f"CsoulGPT is running at {url}\n", output)
+            opened.assert_called_once_with(url)
+            self.assertEqual(output.count(args.api_key), 1)  # printed on the launch line only
+            keys.append(args.api_key)
+        self.assertNotEqual(keys[0], keys[1])
+
+    def test_no_browser_prints_the_address_but_opens_nothing(self):
+        args = SimpleNamespace(no_browser=True, rerank_status=None)
+        output, opened = self.serve_once(args)
+        self.assertIn(f"CsoulGPT is running at http://127.0.0.1:8000/#key={args.api_key}\n", output)
+        opened.assert_not_called()
+
+    def test_prepare_server_makes_a_nonempty_key_and_two_reply_slots(self):
+        from browser_chat import prepare_server
+
+        server = SimpleNamespace(server_port=4321)
+        first, second = SimpleNamespace(), SimpleNamespace()
+        url = prepare_server(server, first)
+        prepare_server(server, second)
+        self.assertEqual(url, f"http://127.0.0.1:4321/#key={first.api_key}")
+        self.assertTrue(first.api_key)
+        self.assertNotEqual(first.api_key, second.api_key)
+        self.assertEqual([first.reply_slots.acquire(blocking=False) for _ in range(3)], [True, True, False])
+        self.assertTrue(second.reply_slots.acquire(blocking=False))  # each server has its own slots
+
+    def exchange(self, server, args, headers=None, prompt="Hi"):
+        """Post one chat request to a running server; return (status, events)."""
+        connection = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+        try:
+            connection.request("POST", "/api/chat", json.dumps({"prompt": prompt, "history": []}), {
+                "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{server.server_port}",
+                "X-CsoulGPT-Key": args.api_key, **(headers or {}),
+            })
+            response = connection.getresponse()
+            body = response.read()
+            return response.status, [json.loads(line) for line in body.splitlines()] if response.status == 200 else []
+        finally:
+            connection.close()
+
+    def test_a_connection_that_sends_nothing_is_closed(self):
+        from browser_chat import ChatHandler
+
+        self.assertEqual(ChatHandler.timeout, 30)
+        quick = type("QuickHandler", (ChatHandler,), {"timeout": 0.3})
+        with running_server(arguments(), quick) as server:
+            for sent in (b"", b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1"):  # nothing, or a request that never ends
+                with self.subTest(sent=sent), socket.create_connection(("127.0.0.1", server.server_port), timeout=10) as idle:
+                    idle.sendall(sent)
+                    started = time.monotonic()
+                    try:
+                        closed = idle.recv(1) == b""
+                    except ConnectionError:
+                        closed = True
+                    self.assertTrue(closed)
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_slow_model_is_not_cut_off_by_the_idle_timeout(self):
+        from browser_chat import ChatHandler
+
+        def slow(*_, **__):
+            time.sleep(1.0)  # well past the handler's timeout: the wait is on the model, not this connection
+            yield "late"
+
+        quick = type("QuickHandler", (ChatHandler,), {"timeout": 0.3})
+        args = arguments()
+        with running_server(args, quick) as server, patch("browser_chat.stream_reply", side_effect=slow):
+            self.assertEqual(self.exchange(server, args), (200, [{"text": "late"}, {"done": True}]))
+
+    def test_a_third_simultaneous_reply_is_refused_and_the_slots_come_back(self):
+        started = threading.Semaphore(0)
+        release = threading.Event()
+        calls = []
+
+        def stream(*_, **__):
+            calls.append(1)
+            started.release()
+            release.wait(10)
+            yield "ok"
+
+        args = arguments()
+        results = []
+        with running_server(args) as server, patch("browser_chat.stream_reply", side_effect=stream):
+            holders = [threading.Thread(target=lambda: results.append(self.exchange(server, args))) for _ in range(2)]
+            for holder in holders:
+                holder.start()
+            try:
+                for _ in holders:
+                    self.assertTrue(started.acquire(timeout=10))
+                third = self.exchange(server, args)
+                busy = "CsoulGPT is already answering in two other tabs. Wait for one to finish, then try again."
+                self.assertEqual(third, (200, [{"error": busy}]))
+                self.assertEqual(len(calls), 2)  # the third reached no model
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+                try:  # a GET: a server that refuses a POST early may reset the connection while the body is still being sent
+                    connection.request("GET", "/api/chats", headers={"X-CsoulGPT-Key": "wrong"})
+                    self.assertEqual(connection.getresponse().status, 403)
+                finally:
+                    connection.close()
+            finally:
+                release.set()
+                for holder in holders:
+                    holder.join(10)
+            self.assertEqual(results, [(200, [{"text": "ok"}, {"done": True}])] * 2)
+            self.assertEqual(self.exchange(server, args), (200, [{"text": "ok"}, {"done": True}]))  # a slot is free again
+            self.assertEqual(len(calls), 3)
+
+
+@contextmanager
+def running_server(args, handler=None):
+    """A real browser server on loopback, set up as serve() sets it up (key and reply slots), for one test."""
+    import browser_chat
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(handler or browser_chat.ChatHandler, args=args))
+    browser_chat.prepare_server(server, args)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
 
 
 def thinking_stream(lines=4):

@@ -12,11 +12,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from browser_chat import MAX_REQUEST_BYTES
+from browser_chat import KEY_HEADER, MAX_REQUEST_BYTES
 from local_chat import detect_language, letter_count_reply, repeat_kind
 
 
@@ -28,6 +29,9 @@ ANSWER = "answer"
 # An oversized request may get the app's error, or lose its connection while still being sent.
 REJECTED_OR_CLOSED = "rejected or closed"
 REQUEST_TIMEOUT = 600
+START_TIMEOUT = 180  # seconds to wait for the server's launch line (it checks Ollama first)
+# The server's launch line: the address, with this launch's session key after the "#".
+LAUNCH_ADDRESS = re.compile(r"http://127\.0\.0\.1:\d+/#key=[A-Za-z0-9_-]+")
 TAGS = ("<think>", "</think>")
 # A tag alone on a line is the model's own; a question about the tags only quotes them.
 OWN_LINE_TAG = re.compile(r"(?m)^[ \t]*</?think>[ \t]*$")
@@ -203,6 +207,9 @@ def post(url, payload):
     try:
         connection.connect()
         headers = {"Content-Type": "application/json", "Origin": f"http://{address.netloc}"}
+        key = parse_qs(address.fragment).get("key")
+        if key:
+            headers[KEY_HEADER] = key[0]
         try:
             connection.request("POST", "/api/chat", body=json.dumps(payload).encode("utf-8"), headers=headers)
         except ConnectionError:
@@ -239,17 +246,41 @@ def run_case(url, turns):
     return records
 
 
+def find_launch_address(lines, timeout=START_TIMEOUT):
+    """Return the launch address (with its key) from the first line that has one, or None.
+
+    Waits at most timeout seconds in all, so a server that never prints it does not hang this tool; an ended
+    output stream returns None at once.
+    """
+    found = []
+    done = threading.Event()
+
+    def read():
+        for line in lines:
+            match = LAUNCH_ADDRESS.search(line)
+            if match:
+                found.append(match[0])
+                break
+        done.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    done.wait(timeout)
+    return found[0] if found else None
+
+
 def start_server(think, errors):
-    """Start the browser server and return (process, url); url is None when it did not start."""
+    """Start the browser server and return (process, url); url is None when it did not start.
+
+    url is the launch address, including the session key after the "#"; post() sends the key as a header.
+    """
     process = subprocess.Popen(
         [sys.executable, "-B", "main.py", "web", "--no-browser", "--think", think],
         cwd=Path(__file__).resolve().parent, stdout=subprocess.PIPE, stderr=errors, encoding="utf-8", errors="replace",
     )
-    for line in process.stdout:
-        found = re.search(r"http://127\.0\.0\.1:\d+/", line)
-        if found:
-            return process, found[0]
-    return process, None
+    url = find_launch_address(process.stdout, START_TIMEOUT)
+    if url is None and process.poll() is None:
+        process.terminate()  # still running but never said where: do not wait for it
+    return process, url
 
 
 def describe(record):

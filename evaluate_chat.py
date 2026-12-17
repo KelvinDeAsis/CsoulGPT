@@ -2090,6 +2090,7 @@ def drive_browser(args, sessions, live_stream, clock=perf_counter):
             **vars(args), chats=Path(directory), compact=True, compaction_cache=SummaryCache(), no_browser=True,
         )
         server = ThreadingHTTPServer(("127.0.0.1", 0), partial(browser_chat.ChatHandler, args=options))
+        browser_chat.prepare_server(server, options)  # the key and reply slots, as the real server has them
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         original = browser_chat.stream_reply
@@ -2104,7 +2105,9 @@ def drive_browser(args, sessions, live_stream, clock=perf_counter):
                         continue
                     chat_turn += 1
                     trace = _begin(dispatcher, traces, step, chat_turn, clock)
-                    revision = _post_turn(server.server_port, host, step.text, history, chat_id, trace, clock, revision)
+                    revision = _post_turn(
+                        server.server_port, host, step.text, history, chat_id, trace, clock, revision, options.api_key,
+                    )
                     _end(dispatcher, clock)
                     if trace.reply and trace.failure is None:
                         history = [*history, {"role": "user", "content": step.text}, {"role": "assistant", "content": trace.reply}]
@@ -2117,7 +2120,9 @@ def drive_browser(args, sessions, live_stream, clock=perf_counter):
     return traces, saved
 
 
-def _post_turn(port, host, prompt, history, chat_id, trace, clock, revision):
+def _post_turn(port, host, prompt, history, chat_id, trace, clock, revision, key):
+    from browser_chat import KEY_HEADER
+
     body = json.dumps({
         "prompt": prompt, "history": history, "partial": None, "chat": chat_id, "turn": uuid.uuid4().hex,
         "revision": revision,
@@ -2128,6 +2133,7 @@ def _post_turn(port, host, prompt, history, chat_id, trace, clock, revision):
     try:
         connection.request("POST", "/api/chat", body, {
             "Content-Type": "application/json", "Host": host, "Origin": f"http://{host}",
+            KEY_HEADER: key,
         })
         response = connection.getresponse()
         if response.status != 200:

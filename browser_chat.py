@@ -3,12 +3,15 @@
 from contextlib import closing
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 from pathlib import Path
 import re
+import secrets
 import select
 import socket
 import sys
+import threading
 from typing import NamedTuple
 import webbrowser
 
@@ -30,7 +33,12 @@ ASSETS = {
 }
 LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 CHATS_PATH = "/api/chats"
+BROWSER = "browser"  # the source of the chats this page makes and may list, open and delete
 REVISION = re.compile(r"[0-9a-f]{64}")
+KEY_HEADER = "X-CsoulGPT-Key"
+REPLY_SLOTS = 2  # replies that may stream at once, across every tab
+BUSY = "CsoulGPT is already answering in two other tabs. Wait for one to finish, then try again."
+CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 
 class ChatConflict(ChatError):
@@ -58,7 +66,20 @@ class Turn(NamedTuple):
     summaries: tuple = ()
 
 
+def prepare_server(server, args):
+    """Give a server this launch's session key and its reply slots; return the address to open.
+
+    The key is a new secret for every launch, set on args (the server's settings) and never empty. The address
+    carries it after the "#", which a browser never sends, so only the page that was opened with it can use the API.
+    """
+    args.api_key = secrets.token_urlsafe(32)
+    args.reply_slots = threading.BoundedSemaphore(REPLY_SLOTS)
+    return f"http://127.0.0.1:{server.server_port}/#key={args.api_key}"
+
+
 class ChatHandler(BaseHTTPRequestHandler):
+    timeout = 30  # seconds a connection may send nothing; the wait for the model is not on this socket
+
     def __init__(self, *request, args):
         self.args = args
         super().__init__(*request)
@@ -80,18 +101,34 @@ class ChatHandler(BaseHTTPRequestHandler):
         except OSError:  # includes ConnectionError
             return True
 
+    def has_key(self):
+        """Whether the request carries this launch's key: exactly one header, ASCII, equal in constant time."""
+        expected = getattr(self.args, "api_key", None)
+        if not isinstance(expected, str) or not expected:
+            return False  # never matches, so a server without a key refuses everything
+        values = self.headers.get_all(KEY_HEADER) or []
+        if len(values) != 1:
+            return False
+        try:
+            return hmac.compare_digest(values[0].encode("ascii"), expected.encode("ascii"))
+        except (UnicodeEncodeError, AttributeError, TypeError):
+            return False
+
     def begin_response(self, content_type, length=None):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", CSP)
         if length is not None:
             self.send_header("Content-Length", str(length))
         self.end_headers()
 
     def do_GET(self):
         if self.headers.get("Host") != self.local_host():
+            self.send_error(403)
+            return
+        if self.path.startswith("/api/") and not self.has_key():
             self.send_error(403)
             return
         if self.path == "/api/knowledge":
@@ -131,18 +168,19 @@ class ChatHandler(BaseHTTPRequestHandler):
     def get_chats(self):
         directory = self.saving_to()
         if self.path == CHATS_PATH:
-            # Every saved chat, whatever its source: the page chooses which to show. problem is None or
+            # Only the chats made in the browser: terminal chats stay on the command line. problem is None or
             # "unreadable" (the folder exists but cannot be listed); skipped counts files that are not usable chats.
             listing = chat_store.list_status(directory) if directory is not None else chat_store.Listing([], None, 0)
-            self.send_json({
-                "saving": directory is not None, "chats": listing.chats, "problem": listing.problem, "skipped": listing.skipped,
-            })
+            chats = [item for item in listing.chats if item["source"] == BROWSER]
+            self.send_json({"saving": directory is not None, "chats": chats, "problem": listing.problem, "skipped": listing.skipped})
             return
         chat_id = self.chat_id_in_path()
         try:
             if chat_id is None:
                 raise chat_store.ChatStoreError
             saved = chat_store.load_chat(directory, chat_id)
+            if saved["source"] != BROWSER:
+                raise chat_store.ChatStoreError  # a terminal chat is not opened here
         except chat_store.ChatUnreadable:
             self.send_error(503)  # the file exists but cannot be read now: the page offers Retry
             return
@@ -153,7 +191,7 @@ class ChatHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         host = self.local_host()
-        if self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}":
+        if self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}" or not self.has_key():
             self.send_error(403)
             return
         chat_id = self.chat_id_in_path() if self.path.startswith(f"{CHATS_PATH}/") else None
@@ -161,7 +199,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         try:
-            deleted = chat_store.delete_chat(self.saving_to(), chat_id)
+            deleted = chat_store.delete_chat(self.saving_to(), chat_id, source=BROWSER)
         except chat_store.ChatStoreError:
             self.send_error(404)  # not a saved chat, so it is not removed
             return
@@ -341,7 +379,7 @@ class ChatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         host = self.local_host()
-        if self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}":
+        if self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}" or not self.has_key():
             self.send_error(403)
             return
         if self.path != "/api/chat":
@@ -351,8 +389,22 @@ class ChatHandler(BaseHTTPRequestHandler):
         def event(**data):
             self.wfile.write(json.dumps(data).encode("utf-8") + b"\n")
 
+        # One of the reply slots, taken before the request is read: reading may summarize older messages and look
+        # passages up. Every way out of this method gives the slot back.
+        slots = getattr(self.args, "reply_slots", None)
+        held = slots is not None and slots.acquire(blocking=False)
+        try:
+            self.stream_answer(event, refused=slots is not None and not held)
+        finally:
+            if held:
+                slots.release()
+
+    def stream_answer(self, event, refused):
         try:
             self.begin_response("application/x-ndjson; charset=utf-8")
+            if refused:
+                event(error=BUSY)
+                return
             try:
                 answer, messages, previous, sources, without_excerpts, turn = self.read_request(
                     on_status=lambda status: event(status=status),
@@ -410,7 +462,7 @@ def serve(args):
         print(f"Could not open the local browser server: {error}", file=sys.stderr)
         return 1
     with server:
-        url = f"http://127.0.0.1:{server.server_port}/"
+        url = prepare_server(server, args)  # the address carries this launch's session key
         print(f"CsoulGPT is running at {url}\nKeep this window open. Press Ctrl+C to stop.", flush=True)
         if getattr(args, "rerank_status", None):
             print(args.rerank_status, flush=True)

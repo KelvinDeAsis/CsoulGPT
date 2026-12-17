@@ -1,7 +1,11 @@
+import threading
 import unittest
+from unittest.mock import MagicMock, Mock, patch
 
+import input_battery
 from input_battery import (
-    REJECTED_OR_CLOSED, TOO_LONG, UNREADABLE, Turn, build_cases, check_turn, history_turns, read_events,
+    REJECTED_OR_CLOSED, TOO_LONG, UNREADABLE, Turn, build_cases, check_turn, find_launch_address, history_turns, post,
+    read_events, start_server,
 )
 from browser_chat import MAX_REQUEST_BYTES
 from local_chat import CONTEXT_LENGTH, DEFAULT_MODEL, ChatError, message_cost, DEFAULT_MAX_TOKENS, chat_messages, letter_count_reply
@@ -150,6 +154,93 @@ class CaseTests(unittest.TestCase):
         self.assertLess(len(turn.prompt.encode("utf-8")), MAX_REQUEST_BYTES)
         self.assertGreater(message_cost({"content": turn.prompt}), CONTEXT_LENGTH)
         self.assertEqual(build_cases()["paste-29k"][0].patterns, build_cases()["paste-12k"][0].patterns)
+
+
+KEY = "k3y_with-url_safe_CHARS"
+LAUNCH = f"CsoulGPT is running at http://127.0.0.1:8123/#key={KEY}\n"
+
+
+class LaunchTests(unittest.TestCase):
+    def test_the_address_and_key_come_from_the_launch_line(self):
+        lines = ["Checking Ollama.\n", LAUNCH, "Keep this window open. Press Ctrl+C to stop.\n"]
+        self.assertEqual(find_launch_address(iter(lines)), f"http://127.0.0.1:8123/#key={KEY}")
+
+    def test_an_address_without_a_key_is_not_a_launch_line(self):
+        self.assertIsNone(find_launch_address(iter(["CsoulGPT is running at http://127.0.0.1:8123/\n"])))
+
+    def test_the_end_of_the_output_returns_none_at_once(self):
+        self.assertIsNone(find_launch_address(iter([]), timeout=30))
+
+    def test_a_server_that_never_prints_the_line_does_not_hang_the_tool(self):
+        never = threading.Event()
+
+        def silent():
+            never.wait(10)  # a pipe that stays open and quiet
+            yield from ()
+
+        try:
+            self.assertIsNone(find_launch_address(silent(), timeout=0.2))
+        finally:
+            never.set()
+
+    def started(self, lines, running=True):
+        process = MagicMock()
+        process.stdout = iter(lines)
+        process.poll.return_value = None if running else 1
+        return process
+
+    def test_start_server_returns_the_process_and_the_address_with_its_key(self):
+        process = self.started([LAUNCH])
+        with patch("input_battery.subprocess.Popen", return_value=process):
+            self.assertEqual(start_server("auto", None), (process, f"http://127.0.0.1:8123/#key={KEY}"))
+        process.terminate.assert_not_called()
+
+    def test_start_server_stops_a_server_that_stays_silent(self):
+        process = self.started([])
+        process.stdout = iter([])
+        with patch("input_battery.subprocess.Popen", return_value=process):
+            self.assertEqual(start_server("auto", None), (process, None))
+        process.terminate.assert_called_once_with()
+        with patch("input_battery.subprocess.Popen", return_value=self.started([], running=False)) as popen:
+            self.assertIsNone(start_server("auto", None)[1])  # one that already exited needs no stopping
+            popen.return_value.terminate.assert_not_called()
+
+    def test_a_silent_running_server_is_given_up_on_after_the_start_timeout(self):
+        never = threading.Event()
+
+        def silent():
+            never.wait(10)
+            yield from ()
+
+        process = self.started([])
+        process.stdout = silent()
+        try:
+            with patch("input_battery.subprocess.Popen", return_value=process), patch("input_battery.START_TIMEOUT", 0.2):
+                self.assertEqual(start_server("auto", None), (process, None))
+        finally:
+            never.set()
+        process.terminate.assert_called_once_with()
+
+
+class PostTests(unittest.TestCase):
+    def sent_headers(self, url):
+        connection = MagicMock()
+        connection.getresponse.return_value.__enter__.return_value = MagicMock(status=200, __iter__=lambda self: iter([b'{"done": true}']))
+        with patch("input_battery.HTTPConnection", return_value=connection):
+            result = post(url, {"prompt": "Hi", "history": []})
+        (method, path), keywords = connection.request.call_args.args[:2], connection.request.call_args.kwargs
+        self.assertEqual((method, path), ("POST", "/api/chat"))
+        return keywords["headers"], result
+
+    def test_the_session_key_is_sent_as_a_header_and_not_in_the_address(self):
+        headers, result = self.sent_headers(f"http://127.0.0.1:8123/#key={KEY}")
+        self.assertEqual(headers["X-CsoulGPT-Key"], KEY)
+        self.assertEqual(headers["Origin"], "http://127.0.0.1:8123")
+        self.assertTrue(result["done"])
+
+    def test_no_key_in_the_address_sends_no_key(self):
+        headers, _ = self.sent_headers("http://127.0.0.1:8123/")
+        self.assertNotIn("X-CsoulGPT-Key", headers)
 
 
 if __name__ == "__main__":

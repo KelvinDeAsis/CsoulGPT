@@ -194,6 +194,80 @@ else:
         fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    # Owner, SYSTEM and Administrators only, and no access inherited from the parent folder.
+    PRIVATE_FOLDER_SDDL = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    ERROR_ALREADY_EXISTS = 183
+    SDDL_REVISION_1 = 1
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD), ("lpSecurityDescriptor", wintypes.LPVOID), ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    def _create_private_directory(path):
+        """Create one folder that only its owner, SYSTEM and Administrators can use, in a single step.
+
+        Returns True when it created the folder and False when there already was one, which is left exactly as it was.
+        Raises OSError for any other failure.
+        """
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID), wintypes.PDWORD]
+        convert.restype = wintypes.BOOL
+        create = kernel32.CreateDirectoryW
+        create.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes)]
+        create.restype = wintypes.BOOL
+        free = kernel32.LocalFree
+        free.argtypes = [wintypes.LPVOID]
+        free.restype = wintypes.LPVOID
+        descriptor = wintypes.LPVOID()
+        if not convert(PRIVATE_FOLDER_SDDL, SDDL_REVISION_1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+            if create(os.fspath(path), ctypes.byref(attributes)):
+                return True
+            code = ctypes.get_last_error()
+            if code == ERROR_ALREADY_EXISTS:
+                return False
+            raise ctypes.WinError(code)
+        finally:
+            free(descriptor)
+else:
+    def _create_private_directory(path):
+        raise OSError("Private folders are only made on Windows.")
+
+
+_private_folder_warned = False
+
+
+def _make_folder(directory):
+    """Create the chats folder and any missing parents; a folder that exists is left alone.
+
+    On Windows a new chats folder is made private to this user, SYSTEM and Administrators in the same call that
+    creates it, so it is never open to anyone else, even briefly. If Windows refuses, the folder is made as
+    before and the app says so once. Other systems create it with mode 0o700.
+    """
+    global _private_folder_warned
+    if directory.is_dir():
+        return
+    if os.name == "nt":
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if _create_private_directory(directory) or directory.is_dir():
+                return
+        except OSError as error:
+            if not _private_folder_warned:
+                _private_folder_warned = True
+                print(f"Could not make the chats folder private to this user: {error}", file=sys.stderr)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 _lock_depth = 0  # how many locked() blocks this program is inside; only the thread holding LOCK changes it
 
 
@@ -216,7 +290,7 @@ def locked(directory):
                 _lock_depth -= 1
             return
         directory = Path(directory)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _make_folder(directory)
         with open(directory / LOCK_FILE, "a+b") as handle:
             _lock_file(handle)
             _lock_depth = 1
@@ -511,13 +585,16 @@ def list_chats(directory):
     return list_status(directory).chats
 
 
-def delete_chat(directory, chat_id):
+def delete_chat(directory, chat_id, *, source=None):
     """Delete one saved chat. False when there was none.
+
+    With source, only a chat made there is deleted: the browser passes "browser", so it cannot remove a terminal
+    chat. The check is made under the folder lock, on the chat as it is when it is replaced.
 
     The file is replaced, in one step, by a short note that the chat was deleted. It holds no
     text from the chat, and no save writes that id again, so a chat still open in the terminal
     or the browser stays deleted. A failed or interrupted delete leaves the chat as it was.
-    Raises ChatStoreError when the file is not a saved chat, so no other file is changed.
+    Raises ChatStoreError when the file is not a saved chat (or not one made at source), so no other file is changed.
     """
     path = _path(directory, chat_id)
     if not path.parent.is_dir():
@@ -525,11 +602,13 @@ def delete_chat(directory, chat_id):
     with locked(path.parent):
         _remove_temporaries(path.parent, required=chat_id)  # a killed save may have left the chat's text there
         try:
-            load_chat(directory, chat_id)
+            saved = load_chat(directory, chat_id)
         except ChatDeleted:
             return False
         except ChatMissing:
             return False
+        if source is not None and saved["source"] != source:
+            raise ChatStoreError(f"Saved chat {chat_id} was not made in the {source}.")
         _replace(path.parent, path, _tombstone(chat_id))
     return True
 
