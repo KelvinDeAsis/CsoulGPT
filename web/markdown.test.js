@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {parseReply} = require('./markdown.js');
 const {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES} = require('./chat.js');
+const {chatRowLabels, mergeChatRows, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail} = require('./chat.js');
 
 const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});
@@ -323,4 +324,94 @@ test('keeps very deep nesting as plain text instead of exhausting the stack', ()
   assert.ok(block.inline[0].text.endsWith('deep'));
   const list = Array.from({length: 3000}, (_, level) => ' '.repeat(level * 2) + '- item').join('\n');
   assert.doesNotThrow(() => parseReply(list));
+});
+
+const savedRow = (id, updated, source = 'browser', title = 'Same title') => ({id, title, updated, source});
+
+test('lists only browser chats, newest first with descending id for ties', () => {
+  const older = savedRow('20261215-090000-aaaaaa', '2026-12-15T09:00:00Z');
+  const sameTime = savedRow('20261216-090000-bbbbbb', '2026-12-16T09:00:00Z');
+  const newerId = savedRow('20261216-090000-cccccc', '2026-12-16T09:00:00Z');
+  const terminal = savedRow('20261217-090000-dddddd', '2026-12-17T09:00:00Z', 'terminal');
+  assert.deepEqual(mergeChatRows([older, sameTime, terminal, newerId], []), [newerId, sameTime, older]);
+});
+
+test('distinguishes matching titles by displayed date and then id suffix', () => {
+  const rows = [
+    savedRow('20261215-090000-aaaaaa', '2026-12-15T09:00:00Z'),
+    savedRow('20261216-090000-bbbbbb', '2026-12-16T09:00:00Z'),
+    savedRow('20261216-090000-cccccc', '2026-12-16T09:00:00.500Z'),
+    savedRow('20261217-090000-dddddd', '2026-12-17T09:00:00Z', 'browser', 'Unique'),
+  ];
+  const formatTime = new Intl.DateTimeFormat('en-GB', {
+    dateStyle: 'short', timeStyle: 'medium', timeZone: 'UTC',
+  });
+  assert.deepEqual([...chatRowLabels(rows, stamp => formatTime.format(new Date(stamp))).values()], [
+    'Same title · 15/12/2026, 09:00:00',
+    'Same title · 16/12/2026, 09:00:00 · bbbbbb',
+    'Same title · 16/12/2026, 09:00:00 · cccccc',
+    'Unique',
+  ]);
+});
+
+test('uses the full ids when matching titles also share a time and suffix', () => {
+  const updated = '2026-12-16T09:00:00Z';
+  const earlier = savedRow('20261215-090000-aaaaaa', updated);
+  const later = savedRow('20261216-090000-aaaaaa', updated);
+  const labels = chatRowLabels([earlier, later], () => '16/12/2026, 09:00:00');
+  assert.equal(labels.get(earlier.id), 'Same title · 16/12/2026, 09:00:00 · 20261215-090000-aaaaaa');
+  assert.equal(labels.get(later.id), 'Same title · 16/12/2026, 09:00:00 · 20261216-090000-aaaaaa');
+});
+
+test('reconstructs saved pairs with only recorded turn metadata', () => {
+  const messages = [
+    {role: 'user', content: 'Pista', turn: 'turn-1', lookup: true},
+    {role: 'assistant', content: 'Todavía', truncated: true},
+    {role: 'user', content: '继续'},
+    {role: 'assistant', content: '好的'},
+  ];
+  assert.deepEqual(reconstructSavedTurns(messages), [
+    {id: 'turn-1', prompt: 'Pista', answer: 'Todavía', historyAnswer: 'Todavía', truncated: true, lookup: true, saved: true},
+    {id: undefined, prompt: '继续', answer: '好的', historyAnswer: '好的', truncated: false, lookup: false, saved: true},
+  ]);
+});
+
+test('keeps markup literal in saved titles, prompts and parsed answers', () => {
+  const markup = '<img src=x onerror=alert(1)>';
+  const row = savedRow('20261217-090000-aaaaaa', '2026-12-17T09:00:00Z', 'browser', markup);
+  const [turn] = reconstructSavedTurns([{role: 'user', content: markup}, {role: 'assistant', content: markup}]);
+  assert.equal(chatRowLabels([row]).get(row.id), markup);
+  assert.equal(turn.prompt, markup);
+  assert.equal(turn.answer, markup);
+  assert.deepEqual(parseReply(turn.answer), [paragraph(text(markup))]);
+});
+
+test('merges a late list without replacing or dropping live chats', () => {
+  const overlap = savedRow('20261216-090000-bbbbbb', '2026-12-16T09:00:00Z');
+  const historical = savedRow('20261215-090000-aaaaaa', '2026-12-15T09:00:00Z');
+  const live = {...overlap, updated: '2026-12-17T09:00:00Z', chat: {draft: 'Keep this', busy: true}};
+  const draftOnly = {id: '20261216-120000-cccccc', updated: '2026-12-16T12:00:00Z', chat: {draft: 'Unsent'}};
+  const rows = mergeChatRows([overlap, historical], [live, draftOnly]);
+  assert.deepEqual(rows, [live, draftOnly, historical]);
+  assert.strictEqual(rows[0].chat, live.chat);
+});
+
+test('drops a pending detail after selecting another chat, reselecting, or starting fresh', () => {
+  const saved = {savedId: 'saved', readOnly: true};
+  assert.equal(isCurrentSavedSelection(3, 3, saved, 'saved'), true);
+  assert.equal(isCurrentSavedSelection(3, 4, {...saved, savedId: 'other'}, 'saved'), false);
+  assert.equal(isCurrentSavedSelection(3, 5, saved, 'saved'), false);
+  assert.equal(isCurrentSavedSelection(3, 4, {savedId: 'new'}, 'saved'), false);
+  assert.equal(isCurrentSavedSelection(3, 3, {savedId: 'saved'}, 'saved'), false);
+});
+
+test('validates saved detail identity, source and exact revision', () => {
+  const detail = {id: 'saved', source: 'browser', revision: 'aB12'.repeat(16)};
+  assert.equal(isSavedChatDetail(detail, 'saved'), true);
+  assert.equal(isSavedChatDetail(detail, 'other'), false);
+  for (const invalid of [
+    {...detail, source: 'terminal'}, {...detail, revision: 'z'.repeat(64)},
+    {...detail, revision: detail.revision + '\n'}, {...detail, revision: 'a'.repeat(63) + '\n'},
+    {...detail, revision: 0}, null,
+  ]) assert.equal(isSavedChatDetail(invalid, 'saved'), false);
 });

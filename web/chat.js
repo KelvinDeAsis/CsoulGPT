@@ -60,11 +60,105 @@ function newChatId(date = new Date()) {
   return `${time.slice(0, 10).replaceAll('-', '')}-${time.slice(11, 19).replaceAll(':', '')}-${random}`;
 }
 
-if (typeof module !== 'undefined') module.exports = {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES};
-else startChat();
+function mergeChatRows(savedRows, liveRows) {
+  const rows = new Map();
+  for (const row of savedRows) {
+    if (row?.source === 'browser' && typeof row.id === 'string' && typeof row.title === 'string') {
+      rows.set(row.id, row);
+    }
+  }
+  for (const row of liveRows) rows.set(row.id, row);
+  return [...rows.values()].sort((a, b) => {
+    const updatedA = Date.parse(a.updated) || 0;
+    const updatedB = Date.parse(b.updated) || 0;
+    return updatedB - updatedA || b.id.localeCompare(a.id);
+  });
+}
+
+const chatDateTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'short', timeStyle: 'medium'});
+const localChatTime = stamp => {
+  const time = Date.parse(stamp);
+  return Number.isFinite(time) ? chatDateTime.format(time) : 'Date unavailable';
+};
+
+function chatRowLabels(rows, formatTime = localChatTime) {
+  const byTitle = new Map();
+  for (const row of rows) {
+    const title = row.title || 'Untitled chat';
+    if (!byTitle.has(title)) byTitle.set(title, []);
+    byTitle.get(title).push(row);
+  }
+  const labels = new Map();
+  for (const [title, group] of byTitle) {
+    if (group.length === 1) {
+      labels.set(group[0].id, title);
+      continue;
+    }
+    const byDate = new Map();
+    for (const row of group) {
+      const date = formatTime(row.updated);
+      if (!byDate.has(date)) byDate.set(date, []);
+      byDate.get(date).push(row.id);
+    }
+    for (const [date, ids] of byDate) {
+      const datedTitle = `${title} · ${date}`;
+      if (ids.length === 1) {
+        labels.set(ids[0], datedTitle);
+        continue;
+      }
+      const counts = new Map();
+      for (const id of ids) {
+        const suffix = id.slice(-6);
+        counts.set(suffix, (counts.get(suffix) ?? 0) + 1);
+      }
+      for (const id of ids) {
+        const suffix = id.slice(-6);
+        labels.set(id, datedTitle + ' · ' + (counts.get(suffix) === 1 ? suffix : id));
+      }
+    }
+  }
+  return labels;
+}
+
+function reconstructSavedTurns(messages) {
+  if (!Array.isArray(messages) || messages.length % 2) throw new Error('Invalid saved messages.');
+  const turns = [];
+  for (let index = 0; index < messages.length; index += 2) {
+    const user = messages[index];
+    const assistant = messages[index + 1];
+    if (user?.role !== 'user' || assistant?.role !== 'assistant' ||
+        typeof user.content !== 'string' || typeof assistant.content !== 'string') {
+      throw new Error('Invalid saved messages.');
+    }
+    turns.push({
+      id: user.turn, prompt: user.content, answer: assistant.content, historyAnswer: assistant.content,
+      truncated: assistant.truncated === true, lookup: user.lookup === true, saved: true,
+    });
+  }
+  return turns;
+}
+
+function isCurrentSavedSelection(token, currentToken, active, id) {
+  return token === currentToken && active.readOnly === true && active.savedId === id;
+}
+
+function isSavedChatDetail(chat, id) {
+  return chat?.source === 'browser' && chat.id === id &&
+    typeof chat.revision === 'string' && chat.revision.length === 64 && /^[0-9a-f]+$/i.test(chat.revision);
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = {
+    buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES, mergeChatRows,
+    chatRowLabels, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail,
+  };
+} else startChat();
 
 function startChat() {
   const chatList = document.querySelector('#chat-list');
+  const listStatus = document.querySelector('#history-status');
+  const listRetry = document.querySelector('#history-retry');
+  const listSkipped = document.querySelector('#history-skipped');
   const thread = document.querySelector('#thread');
   const welcome = document.querySelector('#welcome');
   const scroll = document.querySelector('#scroll');
@@ -72,15 +166,24 @@ function startChat() {
   const input = document.querySelector('#message');
   const lookupButton = document.querySelector('#lookup');
   const send = document.querySelector('.send');
-  const status = document.querySelector('#status');
+  const status = document.querySelector('#status-text');
+  const detailRetry = document.querySelector('#detail-retry');
+  const readOnlyReason = document.querySelector('#read-only-reason');
   const toggle = document.querySelector('.sidebar-toggle');
 
-  const chats = [];
+  const liveChats = new Set();
+  let savedRows = [];
+  let listLoading = false;
   let active = newChat();
+  let selection = 0;
+  let openedTitle = '';
   let lookupAvailable = false;
 
   function newChat() {
-    return {turns: [], draft: '', busy: false, controller: null, savedId: newChatId(), revision: null, conflict: false};
+    return {
+      turns: [], draft: '', busy: false, controller: null, savedId: newChatId(), revision: null,
+      conflict: false, updated: new Date().toISOString(),
+    };
   }
 
   function hideSidebar() {
@@ -92,28 +195,107 @@ function startChat() {
     toggle.setAttribute('aria-expanded', String(document.body.classList.toggle('sidebar-open')));
   });
 
-  function selectChat(chat) {
+  function selectChat(chat, title = '') {
+    selection++;
     active = chat;
+    openedTitle = title;
     input.value = chat.draft;
     hideSidebar();
     render();
-    scroll.scrollTop = scroll.scrollHeight;
-    input.focus();
+    if (title || chat.readOnly) {
+      thread.focus({preventScroll: true});
+      scroll.scrollTop = chat.readOnly ? 0 : scroll.scrollHeight;
+    } else input.focus();
   }
 
   document.querySelector('.new').addEventListener('click', () => selectChat(newChat()));
 
   function renderSidebar() {
-    chatList.replaceChildren();
-    for (const chat of chats) {
+    const liveRows = [...liveChats].map(chat => ({
+      id: chat.savedId, title: chat.turns.length ? clipTitle(chat.turns[0].prompt) : 'Draft chat',
+      updated: chat.updated, chat,
+    }));
+    const rows = mergeChatRows(savedRows, liveRows);
+    const labels = chatRowLabels(rows);
+    const focusedId = document.activeElement?.dataset.chatId;
+    const buttons = document.createDocumentFragment();
+    let focusedButton;
+    for (const row of rows) {
+      const title = labels.get(row.id);
       const button = document.createElement('button');
       button.type = 'button';
-      button.textContent = clipTitle(chat.turns[0].prompt);
-      if (chat === active) button.setAttribute('aria-current', 'true');
-      button.addEventListener('click', () => selectChat(chat));
-      chatList.append(button);
+      button.dataset.chatId = row.id;
+      button.textContent = title;
+      if (row.id === active.savedId) button.setAttribute('aria-current', 'true');
+      button.addEventListener('click', () => {
+        if (row.chat) selectChat(row.chat, title);
+        else openSavedChat(row);
+      });
+      if (row.id === focusedId) focusedButton = button;
+      buttons.append(button);
+    }
+    chatList.replaceChildren(buttons);
+    if (focusedButton) focusedButton.focus({preventScroll: true});
+  }
+
+  async function loadSavedChats() {
+    if (listLoading) return;
+    listLoading = true;
+    listStatus.textContent = 'Loading saved chats…';
+    try {
+      const response = await fetch('/api/chats');
+      if (!response.ok) throw new Error();
+      const {saving, chats, problem, skipped} = await response.json();
+      if (typeof saving !== 'boolean' || !Array.isArray(chats)) throw new Error();
+      savedRows = saving && !problem ? chats : [];
+      if (!saving) listStatus.textContent = 'Saving is off, so earlier chats are not shown.';
+      else if (problem === 'unreadable') listStatus.textContent = 'The saved chats folder could not be read. Check the folder and try again.';
+      else listStatus.textContent = '';
+      listRetry.hidden = !saving || problem !== 'unreadable';
+      listSkipped.textContent = saving && skipped > 0 ? `${skipped} saved files could not be read.` : '';
+      renderSidebar();
+    } catch {
+      listStatus.textContent = 'Saved chats could not be loaded. Try again.';
+      listRetry.hidden = false;
+    } finally {
+      listLoading = false;
     }
   }
+
+  async function openSavedChat(row) {
+    const chat = {
+      savedId: row.id, turns: [], draft: '', busy: false, readOnly: true, historyStatus: 'Loading saved chat…',
+    };
+    selectChat(chat);
+    const token = selection;
+    const isCurrent = () => isCurrentSavedSelection(token, selection, active, row.id);
+    try {
+      const response = await fetch('/api/chats/' + encodeURIComponent(row.id));
+      if (!isCurrent()) return;
+      if (response.status === 404) {
+        chat.historyStatus = 'This saved chat is no longer available.';
+      } else {
+        if (!response.ok) throw new Error();
+        const saved = await response.json();
+        if (!isCurrent()) return;
+        if (!isSavedChatDetail(saved, row.id)) throw new Error();
+        chat.turns = reconstructSavedTurns(saved.messages);
+        chat.revision = saved.revision;
+        chat.language = saved.language;
+        chat.historyStatus = 'Opened chat: ' + (row.title || 'Untitled chat');
+      }
+    } catch {
+      if (!isCurrent()) return;
+      chat.historyStatus = 'This saved chat could not be read. Try again.';
+      chat.historyRetry = () => openSavedChat(row);
+    }
+    renderThread();
+    scroll.scrollTop = 0;
+    syncComposer();
+  }
+
+  listRetry.addEventListener('click', loadSavedChats);
+  detailRetry.addEventListener('click', () => active.historyRetry?.());
 
   function renderInline(node, runs) {
     for (const run of runs) {
@@ -215,8 +397,8 @@ function startChat() {
     const chat = active;
     const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
     const last = chat.turns.at(-1);
-    thread.hidden = !last;
-    welcome.hidden = Boolean(last);
+    thread.hidden = !last && !chat.readOnly && !openedTitle;
+    welcome.hidden = Boolean(last || chat.readOnly);
     thread.replaceChildren();
     for (const turn of chat.turns) {
       const user = document.createElement('div');
@@ -224,7 +406,9 @@ function startChat() {
       user.textContent = turn.prompt;
       const reply = document.createElement('article');
       reply.className = 'assistant';
-      reply.lang = 'en';
+      if (chat.readOnly) {
+        if (chat.language) reply.lang = chat.language;
+      } else reply.lang = 'en';
       reply.setAttribute('aria-label', 'CsoulGPT reply');
       const segment = turn.stream || turn.unsaved;
       const text = turn.answer + (segment ? (turn.answer ? '\n' : '') + segment : '');
@@ -247,7 +431,13 @@ function startChat() {
           note.textContent = turn.note;
           reply.append(note);
         }
-        if (!chat.conflict && turn === last && (turn.truncated || turn.stopped || turn.error)) {
+        if (chat.readOnly && turn.truncated) {
+          const note = document.createElement('p');
+          note.className = 'reply-note';
+          note.textContent = 'Reply reached the token limit.';
+          reply.append(note);
+        }
+        if (!chat.readOnly && !chat.conflict && turn === last && (turn.truncated || turn.stopped || turn.error)) {
           const retry = turn.error || !turn.answer;
           reply.append(messageAction(retry ? 'Retry' : 'Continue', () => requestReply(chat, turn)));
         }
@@ -258,17 +448,24 @@ function startChat() {
   }
 
   function syncComposer() {
+    const readOnly = active.readOnly === true;
+    input.disabled = readOnly;
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight + 1, 150) + 'px';
     const hasDraft = Boolean(active.draft.trim());
-    send.disabled = !active.busy && (!hasDraft || active.conflict);
-    lookupButton.disabled = !lookupAvailable || active.busy || !hasDraft || active.conflict;
+    send.disabled = readOnly || (!active.busy && (!hasDraft || active.conflict));
+    lookupButton.disabled = readOnly || !lookupAvailable || active.busy || !hasDraft || active.conflict;
     send.classList.toggle('stop', active.busy);
     send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
+    detailRetry.hidden = !active.historyRetry;
+    readOnlyReason.hidden = !(readOnly && active.revision);
+
     const last = active.turns.at(-1);
-    if (active.busy) status.textContent = busyStatus(last?.compacting);
-    else status.textContent = last?.error ||
+    const replyStatus = active.busy ? busyStatus(last?.compacting) : last?.error ||
       (last?.stopped ? 'Reply stopped.' : last?.truncated ? 'Reply reached the token limit.' : '');
+    const announcement = openedTitle ? 'Opened chat: ' + openedTitle : '';
+    const message = readOnly ? active.historyStatus : [announcement, replyStatus].filter(Boolean).join(' ');
+    if (status.textContent !== message) status.textContent = message;
   }
 
   function render() {
@@ -282,7 +479,8 @@ function startChat() {
   }
 
   async function requestReply(chat, turn) {
-    if (chat.busy || chat.conflict) return;
+    if (chat.readOnly || chat.busy || chat.conflict) return;
+    if (active === chat) openedTitle = '';
     chat.busy = true;
     const controller = new AbortController();
     chat.controller = controller;
@@ -351,6 +549,7 @@ function startChat() {
               turn.truncated = Boolean(event.truncated);
               if (typeof event.chat === 'string') chat.savedId = event.chat;
               if (typeof event.revision === 'string') chat.revision = event.revision;
+              chat.updated = new Date().toISOString();
               finished = true;
               break;
             }
@@ -395,12 +594,19 @@ function startChat() {
       if (active === chat) {
         render();
         input.focus();
-      }
+      } else renderSidebar();
     }
   }
 
   input.addEventListener('input', () => {
     active.draft = input.value;
+    if (!active.turns.length && active.draft && !liveChats.has(active)) {
+      liveChats.add(active);
+      active.updated = new Date().toISOString();
+      renderSidebar();
+    } else if (!active.turns.length && !active.draft && liveChats.delete(active)) {
+      renderSidebar();
+    }
     syncComposer();
   });
 
@@ -418,8 +624,9 @@ function startChat() {
 
   function sendDraft(lookup) {
     const prompt = active.draft.trim();
-    if (!prompt || active.busy || active.conflict) return;
-    if (!active.turns.length) chats.unshift(active);
+    if (!prompt || active.readOnly || active.busy || active.conflict) return;
+    liveChats.add(active);
+    active.updated = new Date().toISOString();
     const turn = {
       id: newTurnId(), prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', lookup,
     };
@@ -453,5 +660,6 @@ function startChat() {
   }
 
   render();
+  loadSavedChats();
   checkKnowledge();
 }

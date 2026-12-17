@@ -3,7 +3,7 @@
   body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: 246px minmax(0, 1fr); }
   button { font: inherit; color: inherit; border: 0; cursor: pointer; }
   button:focus-visible { outline: 2px solid #c7c7c7; outline-offset: 3px; }
-  aside { display: flex; flex-direction: column; padding: 15px 12px; background: #171717; min-width: 0; }
+  aside { display: flex; flex-direction: column; padding: 15px 12px; background: #171717; min-width: 0; max-height: 100dvh; }
   .new { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px; border-radius: 9px; text-align: left; background: transparent; font-size: 14px; }
   .new:hover { background: #252525; }
   .mark { display: grid; place-items: center; width: 25px; height: 25px; border: 1px solid #474747; border-radius: 8px; font-size: 17px; }
@@ -11,6 +11,9 @@
   .history h2 { font-size: 12px; font-weight: 600; color: #a3a3a3; margin: 0 10px 8px; }
   .history button { width: 100%; padding: 9px 10px; text-align: left; border-radius: 8px; background: transparent; font-size: 14px; }
   .history button[aria-current="true"], .history button:hover { background: #2b2b2b; }
+  .history button:focus-visible, .thread:focus-visible { outline: 2px solid #c7c7c7; outline-offset: -2px; }
+  .history-note { color: #a6a6a6; font-size: 12px; padding: 0 10px 8px; }
+  .history-note:empty { padding: 0; }
   main { height: 100dvh; min-width: 0; display: grid; grid-template-rows: 60px minmax(0, 1fr) auto; }
   header { display: flex; align-items: center; gap: 12px; padding: 0 22px; }
   h1 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -.3px; }
@@ -25,7 +28,7 @@
   .assistant blockquote { border-left: 2px solid #474747; margin: 0 0 14px; padding-left: 12px; }
   .assistant hr { width: 100%; border: 0; border-top: 1px solid #474747; margin: 0 0 14px; }
   .reply-text { white-space: pre-line; }
-  .assistant .lookup-note { color: #a6a6a6; font-size: 12px; margin: 0; }
+  .assistant :is(.lookup-note, .reply-note) { color: #a6a6a6; font-size: 12px; margin: 0; }
   .assistant ol { margin: 0 0 14px; padding-left: 22px; }
   .assistant li { padding-left: 3px; margin-bottom: 6px; }
   footer { width: min(100%, 752px); padding: 8px 20px 13px; margin: 0 auto; }
@@ -69,7 +72,9 @@
   .streaming { white-space: pre-wrap; }
   .message-action { justify-self: start; margin-top: 10px; padding: 6px 11px; border-radius: 8px; background: #303030; font-size: 13px; }
   .history { min-height: 0; overflow: auto; }
-  .history button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #chat-list button { overflow-wrap: anywhere; }
+  .history #history-retry { width: auto; margin: 0 10px 8px; background: #303030; }
+  #detail-retry { margin: 0 0 0 6px; }
   .welcome { padding-inline: 15px; }
   textarea { max-height: 150px; }
   #status { min-height: 25px; }
