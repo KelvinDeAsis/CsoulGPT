@@ -25,7 +25,7 @@ from test_compaction import FakeSummarizer, tag, words
 
 
 HISTORY = [{"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi there!"}]
-KEY = "test-session-key-0123456789"  # the session key the handler tests' server was started with
+KEY = "test-session-key-0123456789-abcdefghijklmno"  # the session key the handler tests' server was started with
 
 
 class TempDirTests(unittest.TestCase):
@@ -1935,6 +1935,15 @@ class BrowserTests(TempDirTests):
             for refused in (lookup, stream, pack, load, listing, delete, save, read):
                 refused.assert_not_called()
         self.assertEqual(self.folder_state(), before)  # no byte or modified time changed, no file made or removed
+
+    def test_a_key_of_the_wrong_shape_is_refused_before_the_compare(self):
+        with patch("browser_chat.hmac.compare_digest", return_value=True) as compare:
+            for value in ("not-the-key", KEY[:-1], KEY + "x", "a b" + KEY[3:], "=" * 43):
+                with self.subTest(value=value):
+                    self.assertEqual(self.request("GET", "/api/chats", headers={"X-CsoulGPT-Key": value})[0], 403)
+            compare.assert_not_called()
+            self.assertEqual(self.request("GET", "/api/chats", headers={"X-CsoulGPT-Key": "z" * 43})[0], 200)
+            compare.assert_called_once()  # only a key of the right shape is compared
 
     def test_the_right_key_opens_every_api_route(self):
         chat_id = self.post({"prompt": "Hello"})[-1]["chat"]

@@ -24,6 +24,9 @@ function readSessionKey(location, history, getStorage) {
   return key;
 }
 
+// Added when the page cannot reach the server at all: after a restart it listens on a new address.
+const REOPEN_HINT = ' If you closed CsoulGPT, open it again from its window.';
+
 function isConnectionError(error) {
   return /failed to fetch|networkerror|load failed|connection refused|econnrefused|fetch failed/i.test(error?.message ?? '') ||
     error?.cause?.code === 'ECONNREFUSED';
@@ -411,7 +414,7 @@ function startChat() {
     } catch (error) {
       if (response && isConnectionError(error)) await checkConnection();
       if (!apiSession.sessionLost) {
-        listStatus.textContent = 'Saved chats could not be loaded. Try again.';
+        listStatus.textContent = 'Saved chats could not be loaded. Try again.' + (isConnectionError(error) ? REOPEN_HINT : '');
         listRetry.hidden = false;
       }
     } finally {
@@ -465,11 +468,12 @@ function startChat() {
       render();
       scroll.scrollTop = recovering ? scroll.scrollHeight : 0;
       if (recovering) input.focus();
-    } catch {
+    } catch (error) {
       if (apiSession.sessionLost || !isCurrent()) return;
-      if (recovering) chat.conflict = 'This chat could not be reloaded. Try again.';
+      const hint = isConnectionError(error) ? REOPEN_HINT : '';
+      if (recovering) chat.conflict = 'This chat could not be reloaded. Try again.' + hint;
       else {
-        chat.historyStatus = 'This saved chat could not be read. Try again.';
+        chat.historyStatus = 'This saved chat could not be read. Try again.' + hint;
         chat.historyRetry = true;
       }
     } finally {
