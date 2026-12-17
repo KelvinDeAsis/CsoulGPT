@@ -6,6 +6,126 @@ const {parseReply} = require('./markdown.js');
 const {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES} = require('./chat.js');
 const {chatRowLabels, mergeChatRows, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail} = require('./chat.js');
 const {buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn, savedTurnIsBehind} = require('./chat.js');
+const {sessionKeyFromHash, readSessionKey, createApiSession} = require('./chat.js');
+
+const sessionKey = 'abcdefghijklmnopqrstuvwxyz_0123456789-ABCDE';
+
+test('extracts only a valid session key from a launch hash', () => {
+  assert.equal(sessionKeyFromHash(`#key=${sessionKey}`), sessionKey);
+  for (const hash of ['', '#tab=chat', '#key=', '#key=short', '#key=' + 'a'.repeat(101),
+    `#key=${sessionKey}%0A`, `#key=${sessionKey}%2B`, `#key=${sessionKey}&key=${sessionKey}`]) {
+    assert.equal(sessionKeyFromHash(hash), null, hash);
+  }
+});
+
+test('scrubs the launch hash before storage and reuses the key on refresh', () => {
+  const location = {hash: `#key=${sessionKey}`, pathname: '/', search: '?tab=chat'};
+  const storage = new Map();
+  const history = {
+    replaceState(state, title, url) {
+      assert.deepEqual([state, title, url], [null, '', '/?tab=chat']);
+      location.hash = '';
+    },
+  };
+  const getStorage = () => {
+    assert.equal(location.hash, '');
+    return {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)};
+  };
+  assert.equal(readSessionKey(location, history, getStorage), sessionKey);
+  assert.equal(readSessionKey(location, history, getStorage), sessionKey);
+});
+
+test('keeps the launch key for this load when session storage is blocked', () => {
+  const location = {hash: `#key=${sessionKey}`, pathname: '/', search: ''};
+  const history = {replaceState() { location.hash = ''; }};
+  const getStorage = () => { throw new Error('Storage blocked'); };
+  assert.equal(readSessionKey(location, history, getStorage), sessionKey);
+  assert.equal(location.hash, '');
+  assert.equal(readSessionKey(location, history, getStorage), null);
+});
+
+test('sends the session key with GETs and preserves caller headers and signal', async () => {
+  const signal = new AbortController().signal;
+  const headers = new Headers({'Accept': 'application/json', 'x-csoulgpt-key': 'old-key'});
+  const {apiFetch} = createApiSession(sessionKey, async (path, options) => {
+    assert.equal(path, '/api/chats');
+    assert.equal(options.headers.get('X-CsoulGPT-Key'), sessionKey);
+    assert.equal(options.headers.get('Accept'), 'application/json');
+    assert.equal(options.signal, signal);
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.cache, 'no-store');
+    return new Response('{}');
+  });
+  await apiFetch('/api/chats', {headers, signal, redirect: 'follow', cache: 'force-cache'});
+  assert.equal(headers.get('X-CsoulGPT-Key'), 'old-key');
+});
+
+test('starts expired without a key and sends no request', async () => {
+  const api = createApiSession(null, () => assert.fail('No request should be sent'));
+  assert.equal(api.sessionLost, true);
+  await assert.rejects(api.apiFetch('/api/chats'));
+});
+
+test('expires on 403 and stays expired when a pending request succeeds', async () => {
+  let finishList;
+  const loss = [];
+  const api = createApiSession(sessionKey, path => path === '/api/chats'
+    ? new Promise(resolve => { finishList = resolve; })
+    : Promise.resolve(new Response(null, {status: 403})), () => loss.push(api.sessionLost));
+  const pendingList = api.apiFetch('/api/chats');
+  const forbidden = await api.apiFetch('/api/knowledge');
+  assert.equal(forbidden.status, 403);
+  assert.equal(api.sessionLost, true);
+  finishList(new Response('{}'));
+  assert.equal((await pendingList).ok, true);
+  assert.equal(api.sessionLost, true);
+  assert.deepEqual(loss, [true]);
+});
+
+test('expires after a failed chat request and a refused knowledge check', async () => {
+  const paths = [];
+  const api = createApiSession(sessionKey, async path => {
+    paths.push(path);
+    if (path !== '/api/chats') throw new TypeError('Failed to fetch');
+    return new Response('{}');
+  });
+  await api.apiFetch('/api/chats');
+  await assert.rejects(api.apiFetch('/api/chat', {method: 'POST'}), /Failed to fetch/);
+  assert.deepEqual(paths, ['/api/chats', '/api/chat', '/api/knowledge']);
+  assert.equal(api.sessionLost, true);
+});
+
+test('a healthy follow-up after an interrupted stream keeps the session usable', async () => {
+  const paths = [];
+  const api = createApiSession(sessionKey, async path => {
+    paths.push(path);
+    if (path === '/api/chat') {
+      return new Response(new ReadableStream({start(controller) {
+        controller.error(new TypeError('network error'));
+      }}));
+    }
+    return new Response('{}');
+  });
+  const reply = await api.apiFetch('/api/chat', {method: 'POST'});
+  await assert.rejects(reply.text(), /network error/);
+  assert.equal(api.sessionLost, false);
+  await api.checkConnection();
+  assert.deepEqual(paths, ['/api/chat', '/api/knowledge']);
+  assert.equal(api.sessionLost, false);
+});
+
+test('treats the two-tab busy reply as a chat error with a usable session', async () => {
+  const busy = 'CsoulGPT is already answering in two other tabs. Wait for one to finish, then try again.';
+  const paths = [];
+  const api = createApiSession(sessionKey, async path => {
+    paths.push(path);
+    return new Response(JSON.stringify({error: busy}) + '\n');
+  });
+  const reply = await api.apiFetch('/api/chat', {method: 'POST'});
+  assert.deepEqual(JSON.parse(await reply.text()), {error: busy});
+  assert.deepEqual(paths, ['/api/chat']);
+  assert.equal(api.sessionLost, false);
+});
 
 const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});

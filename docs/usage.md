@@ -6,7 +6,9 @@ This is the full guide to the browser app and the command line. For setup, see t
 
 Start the app with `./Start-CsoulGPT.cmd` or `python .\main.py web`.
 
-The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. Reopen saved browser chats from the sidebar after a refresh or restart. In-progress replies and drafts stay in the open tab. [Saved chats](#saved-chats)
+The launcher starts the local server and opens the browser with a private key. Refreshing keeps the key, and you can reopen saved browser chats from the sidebar. After you close the server, open CsoulGPT again from its window or launcher. Other programs on your PC need the key to read chats through the app. CsoulGPT can stream up to two replies at once. Use the `chats` command to view saved terminal chats. [Saved chats](#saved-chats)
+
+In-progress replies and drafts stay in the open tab.
 
 Select **Look it up** beside Send to search the optional [offline knowledge pack](../README.md#offline-knowledge) with your draft. Enter and Send still start a normal reply. The button is disabled while a reply is running, when the draft is empty, or when the pack is unavailable. Its tooltip explains pack errors. The source note appears as plain text under the reply. Retry and Continue keep the lookup.
 
@@ -300,23 +302,23 @@ When the saved lines run out, the chat continues from the keyboard. The replay i
 
 ### Browser
 
-Select a saved browser chat in the sidebar to read it and keep chatting after a refresh or restart. View terminal chats with the `chats` command. When saving is off, the sidebar tells you earlier chats are hidden.
+Select a saved browser chat in the sidebar to read it and keep chatting. When saving is off, the sidebar tells you earlier chats are hidden.
 
 Replies are saved when they finish or when they reach the token limit with some text. **Finish this answer** sends a new follow-up for a reopened cut-off reply and keeps the original answer. **Continue** and **Retry** are available for replies generated in the current tab.
 
 If another tab changed the saved chat, **Reload this chat** loads the current saved messages and keeps your draft in the composer. **Copy my message** copies the failed prompt and draft, or selects the text for manual copying. The page waits for you to send another message. If the chat was deleted, your message and draft stay available to copy.
 
-The browser sends the saved chat's revision, history and turn ID with each message. The server checks them before replying and checks the revision again under the save lock. The local server's saved-chat `GET` endpoints check the Host header. `DELETE` checks both Host and Origin, as `POST /api/chat` does.
+The browser sends the saved chat's revision, history and turn ID with each message. The server checks them before replying and checks the revision again under the save lock. Every `/api` request must include the launch key in the `X-CsoulGPT-Key` header. The server checks Host for all requests and Origin for `DELETE` and `POST /api/chat`.
 
 | Request | Result |
 | --- | --- |
-| `GET /api/chats` | `{"saving": true, "chats": [...]}` with the same summaries as `chats list`. `saving` is `false` and the list is empty when `--no-save` is used. |
-| `GET /api/chats/<id>` | The chat data plus its current revision. 404 if there is none or saving is off. |
-| `DELETE /api/chats/<id>` | `{"deleted": true}`, or `false` if there was no such chat. 404 for a malformed id or when saving is off. |
+| `GET /api/chats` | `{"saving": true, "chats": [...]}` with summaries of saved browser chats. `saving` is `false` and the list is empty when `--no-save` is used. |
+| `GET /api/chats/<id>` | The browser chat data plus its current revision. 404 if there is no matching browser chat or saving is off. |
+| `DELETE /api/chats/<id>` | `{"deleted": true}` if a browser chat was deleted, or `false` if the chat is missing or already deleted. 404 for a terminal chat, a malformed id, or when saving is off. |
 
 ### Privacy
 
-Chat files stay on this computer. Your messages go to the configured Ollama server for each reply, including when `OLLAMA_HOST` points to another computer. On Linux and macOS the folder is created with owner-only permissions (mode 0700) and each file with mode 0600. On Windows, current Python versions also limit a newly created folder to your account, plus SYSTEM and administrators (checked with Python 3.13.7). An older Python may let it inherit the permissions of the folder it is created in. A folder that already exists keeps its permissions. The files are plain text. Delete them with `chats delete`, or by removing the folder while CsoulGPT is closed. Use `--no-save` for a chat you do not want kept.
+Chat files stay on this computer. Your messages go to the configured Ollama server for each reply, including when `OLLAMA_HOST` points to another computer. On Linux and macOS the folder is created with owner-only permissions (mode 0700) and each file with mode 0600. On Windows, CsoulGPT creates the chats folder with access for your account, SYSTEM and administrators. If Windows refuses, CsoulGPT warns once and uses the default folder permissions. A folder that already exists keeps its permissions. The files are plain text. Delete them with `chats delete`, or by removing the folder while CsoulGPT is closed. Use `--no-save` for a chat you do not want kept.
 
 ### Limits
 
