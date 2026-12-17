@@ -6,6 +6,7 @@ Standard library only. Nothing here talks to the network or to the model. A chat
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,10 @@ class ChatUnreadable(ChatStoreError, OSError):
 
 class ChatDeleted(ChatStoreError):
     """The chat was deleted, so its id is never written again."""
+
+
+class TurnConflict(ChatStoreError):
+    """A turn ID already belongs to a different or completed exchange."""
 
 
 def chats_dir(explicit=None, environ=os.environ):
@@ -113,20 +118,40 @@ def is_valid_turn_id(turn_id):
     return isinstance(turn_id, str) and TURN_ID.fullmatch(turn_id) is not None
 
 
-def add_turn(chat, prompt, reply, *, lookup=False, truncated=False, turn_id=None):
-    """Add one user message and the reply to it.
+def turn_start(chat, prompt, turn_id, *, lookup=False, partial=None):
+    """Index where the turn begins. Only the matching latest unfinished turn can be continued."""
+    messages = chat["messages"]
+    if turn_id is None:
+        return len(messages)
+    matches = [i for i in range(0, len(messages), 2) if messages[i].get("turn") == turn_id]
+    if not matches:
+        return len(messages)
+    i = len(messages) - 2
+    user, assistant = messages[i:]
+    if (
+        matches != [i] or user["content"] != prompt or bool(user.get("lookup")) != lookup
+        or not assistant.get("truncated") or partial is None
+        or not (partial == assistant["content"] or partial.startswith(assistant["content"] + "\n"))
+    ):
+        raise TurnConflict("This turn cannot replace a saved reply.")
+    return i
 
-    turn_id names a browser turn. When a user message with that id is already saved, the turn
-    was continued or restarted, so its reply is replaced instead.
-    """
+
+def revision(chat):
+    """An opaque revision of the saved data, including metadata and summaries."""
+    body = json.dumps(chat, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(body.encode("ascii")).hexdigest()
+
+
+def add_turn(chat, prompt, reply, *, lookup=False, truncated=False, turn_id=None, partial=None):
+    """Append an exchange or extend the matching latest saved truncated reply."""
+    index = turn_start(chat, prompt, turn_id, lookup=lookup, partial=partial)
     stamp = now()
     messages = chat["messages"]
-    for i in range(len(messages) - 2, -1, -2):
-        if turn_id is not None and messages[i].get("turn") == turn_id and messages[i + 1].get("role") == "assistant":
-            # A lookup reply continued without its excerpts was still a lookup.
-            messages[i].update(lookup=bool(messages[i].get("lookup")) or lookup)
-            messages[i + 1].update(content=reply, time=stamp, truncated=truncated)
-            break
+    if index < len(messages):
+        if not reply.startswith(partial + "\n"):
+            raise TurnConflict("A continuation must preserve its partial reply.")
+        messages[index + 1].update(content=reply, time=stamp, truncated=truncated)
     else:
         user = {"role": "user", "content": prompt, "time": stamp, "lookup": lookup}
         if turn_id is not None:

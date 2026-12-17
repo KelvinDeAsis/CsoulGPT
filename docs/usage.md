@@ -16,7 +16,7 @@ Finished replies format Markdown headings, nested lists, list continuation lines
 
 “Say that again”, “repítelo”, and “再说一遍” return the previous reply word for word without calling Ollama. A request like “Say that again but shorter” goes to Ollama. To count Unicode letters in the last reply, ask “How many letters does it have?”, “How many letters does your last reply have?”, “¿Cuántas letras tiene tu última respuesta?”, “¿Cuántas letras hay en tu última respuesta?”, or “你上一条回复有多少个字母？”. Spaces, digits, and punctuation are excluded. A Chinese request about characters (多少个字) goes to Ollama.
 
-The browser sends only the newest complete exchanges that fit within 900 KiB of serialized request data, and tells the server how many older messages it left out (`history_offset`) so saved summaries stay matched to the right messages. A prompt and partial reply may exceed that budget with no history. If the request without history exceeds 1,000,000 bytes, the browser shows “That message is too long. Shorten it and try again.” Chat titles use up to 46 whole characters in current browsers, keeping emoji together.
+The browser sends only the newest acknowledged exchanges that fit within 900 KiB of serialized request data. It tells the server how many older messages it left out (`history_offset`) so that the server can verify the suffix and match saved summaries. A prompt and partial reply may exceed that budget with no history. If the request without history exceeds 1,000,000 bytes, the browser shows “That message is too long. Shorten it and try again.” Chat titles use up to 46 whole characters in current browsers, keeping emoji together.
 
 While a reply streams, Send changes to Stop. Select Stop to keep the text received so far, then Continue to resume. If the reply was still empty, select Retry. The server checks for a browser disconnect before each Ollama request, while waiting for Ollama’s first output and on every streamed line, including reasoning, and closes the Ollama connection when it detects Stop. In earlier December 4 reasoning tests with an abort at 2 s, Ollama’s request time fell from 12.34–12.52 s to 2.02–2.06 s, with the GPU idle within 0.6 s of the abort. A browser Stop click at 2.02 s ended the Ollama request in 2.01 s and showed “Reply stopped.” with Retry.
 
@@ -38,7 +38,7 @@ Add `--no-compact` to `chat` or `web` to turn this off. The model then sees only
 
 In the browser and terminal, CsoulGPT recognizes introductions such as “im kelvin”, “I'm Ana Luisa”, “call me Jo”, and “my name is José”. It reads your own messages in the current chat. A new chat, a page refresh, or `/reset` starts with no name.
 
-The latest clear statement wins. “Actually call me Kel” sets a new name, and “it's Kel, not Kelvin” replaces Kelvin if that is the current name. “Make that Jo” updates a name you just gave. “My name isn't Jo” or “don't call me Jo” withdraws Jo. The model prompt tells the model to use the current name and ignore replaced or withdrawn names even if an older summary or pinned note contains them.
+The latest clear statement wins. “Actually call me Kel” sets a new name, and “it's Kel, not Kelvin” replaces Kelvin if that is the current name. “Make that Jo” updates a name you just gave. “My name isn't Jo” or “don't call me Jo” withdraws Jo. A name in an email pasted after “Please proofread this email” belongs to the email. The model gets an explicit override for any replaced or withdrawn name still present in the messages, pinned notes or summaries it receives. When no withdrawn name is still present and no current name is known, the note says the user's name is unknown without spelling out the old name. The history remains readable.
 
 The name check skips moods, places, jobs, hypotheticals, other people, questions, quotes, pasted examples, code, and text supplied for translation. It recognizes Unicode names and uses fixed patterns, so some phrasings can be missed.
 
@@ -156,7 +156,7 @@ python .\main.py chat
 - `https://host` (port 443 by default) or `https://host:port`
 - IPv6 addresses, such as `::1` or `[::1]:11434`
 
-The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `127.0.0.1` and `::1`. CsoulGPT is stricter than Ollama. It rejects URL paths, port 0, and invalid ports instead of falling back to a default, and it also rejects credentials, query strings, and fragments. If the value is invalid, the chatbot stops with an error that names `OLLAMA_HOST`.
+The unspecified addresses `0.0.0.0` and `::` connect to the local machine, as `127.0.0.1` and `::1`. CsoulGPT rejects URL paths, port 0, invalid ports, credentials, query strings and fragments. If the value is invalid, the chatbot names `OLLAMA_HOST` and explains the reason without printing the value.
 
 `OLLAMA_HOST` changes only where CsoulGPT sends requests to Ollama. The browser app still listens only on `127.0.0.1`.
 
@@ -230,7 +230,7 @@ The file is named `<id>.json`. The id is the UTC start time plus six random hex 
 }
 ```
 
-Each user message keeps whether it was a lookup. The chat's `language` is always `en`, kept so that older versions of the app can still open the file. Chats saved before replies became English only may hold another value there, and a `language` on each user message. The app still reads them, `chats show` prints the chat-level value, and nothing else uses them. It never writes a message-level `language` and never changes an old file. A user message from the browser also has a `turn` id, so a reply that is continued or restarted replaces the saved one instead of adding another. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list. A long chat can also hold a `summaries` list (see [Long chats](#long-chats)). A damaged entry in it is ignored and never stops the chat from loading.
+Each user message keeps whether it was a lookup. The chat's `language` is always `en`, kept so that older versions of the app can still open the file. Chats saved before replies became English only may hold another value there, and a `language` on each user message. The app still reads them, and `chats show` prints the chat-level value. New user messages omit `language`. New browser messages carry a `turn` ID. Older exchanges without one can still be read and kept as history. `source` is `terminal` or `browser`. `replay_of` is the id of the chat a replay came from, or `null`. The app writes the file to a temporary name and then moves it into place, so a crash does not leave a half-written file. It reads only files whose `format` is `csoulgpt-chat` and whose `version` is 1. A file it cannot read is left out of the list. A long chat can also hold a `summaries` list (see [Long chats](#long-chats)). A damaged entry in it is ignored and never stops the chat from loading.
 
 ### Where they live
 
@@ -300,21 +300,23 @@ When the saved lines run out, the chat continues from the keyboard. The replay i
 
 ### Browser
 
-Each browser chat gets one file. The page makes the chat id when the chat starts and sends it with every message, so a chat's turns go into the same file even if a reply's last event never arrives. In the rare case that the id is already taken or its file is damaged, the server picks another and sends it back with the finished reply. If that one reply's last event is lost, the next message starts another file. **New chat** starts a new file. Replies are saved when they finish, or when they stop at the token limit with some text. Each message the page sends also carries a turn id. When a cut-off reply is continued, the saved reply for that turn is replaced, so the file matches the page.
+Each browser chat gets one file. The page sends a new chat ID with a null revision, then sends the opaque revision received with each successful save. The server checks the chat's source, revision, history suffix and turn ID before using the history. It checks the revision again under the save lock. A missing or mismatched saved reply blocks further writes from that page's chat and leaves its visible text available to copy. This can also happen if a reply was saved just before its last event was lost. Select **New chat** to keep chatting.
+
+Replies are saved when they finish, or when they reach the token limit with some text. **Continue** can extend the latest matching saved reply that reached the limit, keeping its existing text. **Retry** can submit a turn that failed or stopped before it saved. A new prompt uses previously acknowledged exchanges. A stop or write error can leave visible text that has yet to become part of the saved conversation.
 
 The local server has three endpoints for saved chats. They are only for the local page. The two `GET` requests check the Host header, as the page's other `GET` requests do. `DELETE` checks both Host and Origin, as `POST /api/chat` does.
 
 | Request | Result |
 | --- | --- |
 | `GET /api/chats` | `{"saving": true, "chats": [...]}` with the same summaries as `chats list`. `saving` is `false` and the list is empty when `--no-save` is used. |
-| `GET /api/chats/<id>` | The whole chat file. 404 if there is none or saving is off. |
+| `GET /api/chats/<id>` | The chat data plus its current revision. 404 if there is none or saving is off. |
 | `DELETE /api/chats/<id>` | `{"deleted": true}`, or `false` if there was no such chat. 404 for a malformed id or when saving is off. |
 
 The page has no history panel yet.
 
 ### Privacy
 
-Chat files stay on this computer. The app sends them nowhere. Your messages still go to the Ollama server for each reply, as they always have, so if `OLLAMA_HOST` points to another computer the text goes there too. On Linux and macOS the folder is created with owner-only permissions (mode 0700) and each file with mode 0600. On Windows, current Python versions also limit a newly created folder to your account, plus SYSTEM and administrators (checked with Python 3.13.7). An older Python may let it inherit the permissions of the folder it is created in. A folder that already exists keeps its permissions. The files are plain text and are not encrypted. Delete them with `chats delete`, or by removing the folder while CsoulGPT is closed (a chat still open would be saved again when it goes on), and use `--no-save` for a chat you do not want kept.
+Chat files stay on this computer. Your messages go to the configured Ollama server for each reply, including when `OLLAMA_HOST` points to another computer. On Linux and macOS the folder is created with owner-only permissions (mode 0700) and each file with mode 0600. On Windows, current Python versions also limit a newly created folder to your account, plus SYSTEM and administrators (checked with Python 3.13.7). An older Python may let it inherit the permissions of the folder it is created in. A folder that already exists keeps its permissions. The files are plain text. Delete them with `chats delete`, or by removing the folder while CsoulGPT is closed. Use `--no-save` for a chat you do not want kept.
 
 ### Limits
 
@@ -323,5 +325,5 @@ Chat files stay on this computer. The app sends them nowhere. Your messages stil
 - A chat deleted while it is still open is not saved again. The terminal says so once; type `/reset` to start a new saved chat. In the browser, select **New chat**. Saves and deletes take turns through a lock file, `chats/.lock`, so this also holds when the terminal, the browser and the `chats` command run at once. A delete that fails or is interrupted leaves the chat as it was. A save that is killed halfway can leave a `<id>.<random>.tmp` file; a later save removes it once no program has it open. A delete removes that chat's leftovers too, and if another program has one open, the delete fails and leaves the chat as it was, so you can try again.
 - `chats delete` and `DELETE /api/chats/<id>` refuse a file that is not a saved chat, even when its name looks like one.
 - The app has no search inside chats, no renaming, no export and no encryption.
-- If you press Stop in the instant a reply is being written to disk (including a brief Windows retry), the stopped reply may still be saved. Continuing that reply replaces it.
-- If a save fails, the chat goes on. The app prints one warning, `Could not save this chat: ...`, to stderr. In the terminal the chat stays in memory, and the next save that works writes all of it. In the browser the version of the turn whose save failed is left out of the file (for a continued or restarted reply, the file keeps the earlier version), and later turns are saved as usual; keeping it to write later could put an older reply back over a newer one.
+- If you press Stop just as the reply is being written to disk, the reply may already have been saved. The next request can report a conflict because the page did not receive the new revision.
+- If a save fails, the app prints one warning to stderr. In the terminal the chat stays in memory and the next successful save writes all of it. In the browser the error appears with the unsaved text. Retry can finish the turn once the folder is writable and the saved revision still matches.

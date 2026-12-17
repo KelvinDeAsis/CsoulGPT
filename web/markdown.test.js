@@ -229,6 +229,9 @@ test('includes the saved chat id only when there is one', () => {
   assert.equal(JSON.parse(buildRequestBody(request)).chat, undefined);
   assert.equal(JSON.parse(buildRequestBody({...request, chat: null})).chat, undefined);
   assert.equal(JSON.parse(buildRequestBody({...request, chat: '20261213-101500-abc123'})).chat, '20261213-101500-abc123');
+  assert.equal(JSON.parse(buildRequestBody({...request, chat: '20261213-101500-abc123'})).revision, null);
+  const revision = 'a'.repeat(64);
+  assert.equal(JSON.parse(buildRequestBody({...request, chat: '20261213-101500-abc123', revision})).revision, revision);
 });
 
 test('makes saved chat ids in the server\'s format', () => {

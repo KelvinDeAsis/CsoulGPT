@@ -30,6 +30,11 @@ ASSETS = {
 }
 LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 CHATS_PATH = "/api/chats"
+REVISION = re.compile(r"[0-9a-f]{64}")
+
+
+class ChatConflict(ChatError):
+    """The page cannot prove that its chat matches the saved one."""
 
 
 def without_lone_surrogates(text):
@@ -40,9 +45,8 @@ def without_lone_surrogates(text):
 class Turn(NamedTuple):
     """What a request asked for, as far as saving it goes.
 
-    partial is the cut-off reply being continued, if any. turn_id names the page's turn, so a
-    continued or restarted turn replaces its saved reply instead of adding another. summaries are the
-    compaction entries (plain dicts) this request used that the saved chat may not hold yet.
+    partial is the cut-off reply being continued, if any. revision is the saved state the page
+    based its request on, or None for a new chat. summaries are pending compaction entries.
     """
 
     chat: str | None
@@ -50,6 +54,7 @@ class Turn(NamedTuple):
     prompt: str
     lookup: bool
     partial: str | None
+    revision: str | None
     summaries: tuple = ()
 
 
@@ -136,7 +141,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         except chat_store.ChatStoreError:
             self.send_error(404)
             return
-        self.send_json(saved)
+        self.send_json({**saved, "revision": chat_store.revision(saved)})
 
     def do_DELETE(self):
         host = self.local_host()
@@ -157,36 +162,36 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         self.send_json({"deleted": deleted})
 
-    def save_turn(self, turn, reply, truncated):
-        """Save a finished turn in its chat and return the done event's chat field ({} when nothing was saved).
-
-        reply is the whole reply; for a continuation, the text sent before it plus the new text.
-        A failure is reported once on stderr and does not stop the reply. That turn is then not
-        in the file: keeping it in memory to write later could put an older reply back over a
-        newer one, or a deleted chat back on disk.
-        """
+    def checked_chat(self, turn):
+        """Read the same state that the page read, or verify a fresh ID is unused."""
         directory = self.saving_to()
-        if directory is None or self.client_gone():
+        if directory is None or turn.chat is None:
+            return None
+        try:
+            saved = chat_store.load_chat(directory, turn.chat)
+        except chat_store.ChatMissing:
+            if turn.revision is None:
+                return None
+        except chat_store.ChatUnreadable as error:
+            raise ChatError("Could not read the saved chat. Check that the chat folder is available, then try again.") from error
+        except chat_store.ChatStoreError:
+            pass
+        else:
+            if saved["source"] == "browser" and turn.revision == chat_store.revision(saved):
+                return saved
+        raise ChatConflict("This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting.")
+
+    def save_turn(self, turn, reply, truncated):
+        """Save a finished turn against the checked revision and return the new revision."""
+        directory = self.saving_to()
+        if directory is None or turn.chat is None or self.client_gone():
             return {}  # saving is off, or the page stopped this request and never got the reply
         try:
             # Held from load to save, so another program saving or deleting this chat waits.
             with chat_store.locked(directory):
                 if self.client_gone():  # the page stopped it while this waited for the folder
                     return {}
-                saved = None
-                if turn.chat:
-                    try:
-                        saved = chat_store.load_chat(directory, turn.chat)
-                        if saved["source"] != "browser":  # the page's new id is a terminal chat's: never mix them
-                            saved = None
-                    except chat_store.ChatMissing:
-                        pass  # the page's own new id: the chat starts with this turn
-                    except chat_store.ChatDeleted:
-                        return {}  # deleted while the page still had it open: its turns are not saved again
-                    except chat_store.ChatUnreadable:
-                        raise  # it may be deleted: fail this save rather than start another chat
-                    except chat_store.ChatStoreError:
-                        pass  # damaged: leave that file alone and start another
+                saved = self.checked_chat(turn)
                 new = saved is None
                 if new:
                     settings = {name: getattr(self.args, name, None) for name in ("temperature", "max_tokens", "think")}
@@ -195,49 +200,19 @@ class ChatHandler(BaseHTTPRequestHandler):
                     )
                 chat_store.add_turn(
                     saved, turn.prompt, reply, lookup=turn.lookup, truncated=truncated,
-                    turn_id=turn.turn_id,
+                    turn_id=turn.turn_id, partial=turn.partial,
                 )
-                # Only summaries that still describe the saved messages at their positions: the chat may have
-                # been continued or restarted since. The messages themselves are never changed.
+                # Save only summaries that still describe the messages at their recorded positions.
                 chat_store.add_summaries(saved, compaction.matching_entries(saved["messages"], turn.summaries))
-                chat_store.save_chat(directory, saved, new=new)
-                return {"chat": saved["id"]}
-        except chat_store.ChatDeleted:
-            return {}
+                chat_store.save_chat(directory, saved, written=not new)
+                return {"chat": saved["id"], "revision": chat_store.revision(saved)}
+        except (chat_store.ChatDeleted, chat_store.TurnConflict) as error:
+            raise ChatConflict("This turn could not be saved because the chat changed. Start a new chat to keep chatting.") from error
         except (OSError, ValueError) as error:
             if not getattr(self.args, "save_warned", False):
                 self.args.save_warned = True
                 print(f"Could not save this chat: {error}", file=sys.stderr)
-            return {"chat": turn.chat} if turn.chat else {}
-
-    def stored_summaries(self, chat_id, history, offset):
-        """The summaries the saved browser chat holds that match both its messages and this page's history.
-
-        Another tab may have moved the saved chat on, so a summary is used only when the messages it shares with
-        the page's history (from offset on) are the same in both; none when the chat is unavailable.
-        """
-        directory = self.saving_to()
-        if directory is None or not chat_id:
-            return []
-        try:
-            saved = chat_store.load_chat(directory, chat_id)
-        except (chat_store.ChatStoreError, OSError):
-            return []
-        if saved["source"] != "browser":
-            return []
-        messages = saved["messages"]
-
-        def same(start, end):  # absolute message indices
-            return [(m["role"], m["content"]) for m in messages[start:end]] == [
-                (m["role"], m["content"]) for m in history[start - offset:end - offset]
-            ]
-
-        return [
-            summary for summary in compaction.stored_summaries(saved, self.args.model, chat_store.valid_summaries)
-            if summary.end * 2 <= offset or (
-                summary.end * 2 <= offset + len(history) and same(max(summary.start * 2, offset), summary.end * 2)
-            )
-        ]
+            raise ChatError("Could not save this reply. Try again when the chat folder is writable.") from error
 
     def read_request(self, on_status=None):
         """Return (answer, messages, previous, sources, without_excerpts, turn).
@@ -267,6 +242,9 @@ class ChatHandler(BaseHTTPRequestHandler):
             raise ValueError
         turn_id = request.get("turn")
         if turn_id is not None and not chat_store.is_valid_turn_id(turn_id):
+            raise ValueError
+        revision = request.get("revision")
+        if revision is not None and (not isinstance(revision, str) or not REVISION.fullmatch(revision)):
             raise ValueError
         offset = request.get("history_offset", 0)
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or offset % 2:
@@ -299,7 +277,21 @@ class ChatHandler(BaseHTTPRequestHandler):
             incomplete = without_lone_surrogates(incomplete)
         # A lookup may rightly repeat an earlier answer to the same question, so it is not checked for repeats.
         previous = history[-1]["content"] if incomplete is None and history and not looking else None
-        turn = Turn(chat_id, turn_id, prompt, looking or was_lookup, incomplete)
+        turn = Turn(chat_id, turn_id, prompt, looking or was_lookup, incomplete, revision)
+        saved = None
+        if self.saving_to() is not None and chat_id is not None:
+            if "revision" not in request or turn_id is None:
+                raise ChatConflict("Refresh CsoulGPT before sending from this page.")
+            saved = self.checked_chat(turn)
+            expected = []
+            if saved is not None:
+                try:
+                    end = chat_store.turn_start(saved, prompt, turn_id, lookup=turn.lookup, partial=incomplete)
+                except chat_store.TurnConflict as error:
+                    raise ChatConflict("This turn no longer matches the saved reply. Start a new chat to keep chatting.") from error
+                expected = [{"role": m["role"], "content": m["content"]} for m in saved["messages"][:end]]
+            if offset + len(history) != len(expected) or history != expected[offset:]:
+                raise ChatConflict("This page's messages do not match the saved chat. Start a new chat to keep chatting.")
         if incomplete is None and not looking:
             # The user's words in this page's chat, and no other: a different chat starts with an empty history.
             # With older messages left out of the history, the name may be among them, so "unknown" is not claimed.
@@ -311,7 +303,10 @@ class ChatHandler(BaseHTTPRequestHandler):
         memory = None
         if history and getattr(self.args, "compact", False):
             memory = compaction.prepare(
-                history, offset, args=self.args, store_summaries=self.stored_summaries(chat_id, history, offset),
+                history, offset, args=self.args, store_summaries=(
+                    compaction.stored_summaries(saved, self.args.model, chat_store.valid_summaries) if saved else ()
+                ),
+                cache_scope=("browser", self.saving_to(), chat_id or object()),
                 cancelled=self.client_gone, on_status=on_status,
             )
             if memory is not None:
@@ -375,21 +370,23 @@ class ChatHandler(BaseHTTPRequestHandler):
                     self.args, messages, cancelled=self.client_gone, previous=previous, on_retry=on_retry,
                     without_excerpts=without_excerpts,
                 )
-                with closing(reply):
-                    for chunk in reply:
-                        has_text = has_text or bool(chunk.strip())
-                        chunks.append(chunk)
-                        event(text=chunk)
+                truncated = False
+                try:
+                    with closing(reply):
+                        for chunk in reply:
+                            has_text = has_text or bool(chunk.strip())
+                            chunks.append(chunk)
+                            event(text=chunk)
+                except ReplyTruncated:
+                    truncated = True
                 if not has_text:
-                    raise ChatError(EMPTY_REPLY)
-                event(done=True, **self.save_turn(turn, whole_reply(), False))
+                    raise ChatError(NO_TEXT_LIMIT if truncated else EMPTY_REPLY)
+                saved = self.save_turn(turn, whole_reply(), truncated)
+                event(done=True, **({"truncated": True} if truncated else {}), **saved)
             except ReplyCancelled:
                 pass  # the browser stopped the reply, so there is nothing to tell it
-            except ReplyTruncated:
-                if has_text:
-                    event(done=True, truncated=True, **self.save_turn(turn, whole_reply(), True))
-                else:
-                    event(error=NO_TEXT_LIMIT)
+            except ChatConflict as error:
+                event(error=str(error), conflict=True)
             except ChatError as error:
                 event(error=str(error))
             except (KeyError, TypeError, ValueError):

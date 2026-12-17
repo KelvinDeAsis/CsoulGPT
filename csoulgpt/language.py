@@ -726,15 +726,22 @@ _INSTRUCTION = (
     r"|grammar[ \t-]?check|spell[ \t-]?check)"
 )
 _INSTRUCTED = re.compile(rf"\b{_INSTRUCTION}\b", re.IGNORECASE)
+_REVIEW_PASTE = re.compile(
+    r"\b(?:rate|grade|score|assess|evaluate|critique|review|proofread|edit|check)\s+"
+    r"(?:(?:this|my|the|following)\s+){1,2}"
+    r"(?:email|message|letter|text|draft|essay|paragraph|sentence|translation|passage)\b",
+    re.IGNORECASE,
+)
 
 
 def _introduces_paste(line):
-    """Whether a line introduces text to work on, on the lines that follow: an instruction, and a colon at the end.
+    """Whether a line introduces material for a task on the lines that follow.
 
     Two steps, because one pattern for both backtracked over a long line once per instruction in it (45 s for a
     pasted line of 20,000 "translate this into Spanish").
     """
-    return line.rstrip(" \t")[-1:] in (":", "：") and _INSTRUCTED.search(line) is not None
+    ending = line.rstrip(" \t")[-1:]
+    return (ending in (":", "：") and _INSTRUCTED.search(line) is not None) or _REVIEW_PASTE.search(line) is not None
 
 
 _ANOTHER_PERSON = re.compile(
@@ -778,7 +785,8 @@ def _sentence_statements(sentence, masked, pretending):
     if pretending or (question and _QUESTION.match(sentence)):
         return
     # A game, or text to rework, runs to the end of the sentence.
-    reworked = [found.start() for found in (_HYPOTHETICAL.search(sentence), _INSTRUCTED.search(sentence)) if found]
+    reworked = [found.start() for pattern in (_HYPOTHETICAL, _INSTRUCTED, _REVIEW_PASTE)
+                if (found := pattern.search(sentence))]
     reworked = min(reworked, default=len(sentence))
 
     def clause(start):
@@ -968,6 +976,16 @@ def _situation(prompt):
     """Return ("introduce" | "compound" | None) for the latest message, when the name note has more to say about it."""
     if not prompt:
         return None
+    if any(delimiter in prompt for delimiter in ("\n", "\r", ":", "：")):
+        lines = []
+        for line, pasted in _lines(prompt):
+            if pasted or _BLOCKQUOTE.match(line):
+                continue
+            if _introduces_paste(line):
+                lines.append(re.split(r"[:：]", line, maxsplit=1)[0])
+                break
+            lines.append(line)
+        prompt = "\n".join(lines)
     if _INTRODUCTION.search(prompt):
         return "introduce"
     if "?" in prompt and _ABOUT_NAME.search(prompt) and _MORE_THAN_ONE.search(prompt.strip()):
@@ -975,7 +993,7 @@ def _situation(prompt):
     return None
 
 
-def name_note(name, earlier=(), prompt=None):
+def name_note(name, earlier=(), prompt=None, *, withdrawn=False):
     """Return the system-prompt sentences that tell the model the user's name, or None when there is nothing to say.
 
     earlier are names the user gave before that they have since replaced or withdrawn. A record of older messages
@@ -985,7 +1003,7 @@ def name_note(name, earlier=(), prompt=None):
     situation = _situation(prompt)
     earlier = _recent(earlier)
     if name is None:
-        if not earlier:
+        if not earlier and not withdrawn:
             return None
         many = len(earlier) > 1
         note = (
@@ -993,6 +1011,8 @@ def name_note(name, earlier=(), prompt=None):
             "so you don't know their name. "
             f"Ignore {'them' if many else 'it'} wherever {'they appear' if many else 'it appears'} in earlier messages or notes, "
             f"and do not use {'them' if many else 'it'} for the user."
+        ) if earlier else (
+            "The user withdrew their earlier name, so you don't know their name. Ignore names they withdrew."
         )
         if situation == "compound":
             note += " If asked about their name, say you don't know it, and still answer every part of the message."

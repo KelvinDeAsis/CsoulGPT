@@ -41,6 +41,8 @@ history, switch, question or prompt; not the checks). --compare refuses runs wit
 apart (full and abbreviated names of one commit are one commit), different grader or input digests, or not the current
 fixture and grader. --regrade verifies every record's inputs against the current fixture (refusing a record whose inputs
 changed), keeps the run's own fixture hash as collected_fixture_sha256 and stamps the current fixture and grader.
+Comparison requires completed checkout verification and every record in the selected fixture. Exit 3 means a gate
+is partial or still awaits review. Requested blind files are written for that comparison.
 
 Review workflow: collect each arm (--phase2 ... --out A.json / B.json); --regrade each (--out A2.json / B2.json);
 --compare A2.json B2.json --blind both.json (also writes both.key.json); a reader fills review.json for both.json
@@ -64,7 +66,7 @@ import threading
 import unicodedata
 import uuid
 from collections import Counter, deque
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -1190,7 +1192,7 @@ def recall_depths(text):
 # The cases in fixtures/conversation_phase2.json were frozen before any product edit (see its "frozen" block).
 # Names and switches send every turn through the real terminal loop or the real /api/chat handler: turns before the
 # last one get their stored reply instead of the model, the last turn goes to the live model. The groups send one
-# request built from a stored history. Every check is deterministic and reads only the final visible reply.
+# request built from a stored history. Switch checks also inspect the fresh request and both saved chats.
 
 PHASE2_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "conversation_phase2.json"
 PHASE2_PARTS = ("names", "switches", "groups", "all")
@@ -1976,15 +1978,8 @@ def _end(dispatcher, clock):
 
 
 def _read_saved(directory):
-    """The saved chats in a folder, oldest first (each as the plain data of its file)."""
-    chats = []
-    for path in sorted(Path(directory).glob("*.json")):
-        try:
-            chat = json.loads(path.read_text("utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(chat, dict) and isinstance(chat.get("messages"), list):
-            chats.append(chat)
+    """The validated saved chats in the disposable evaluation folder, oldest first."""
+    chats = [chat_store.load_chat(directory, path.stem) for path in Path(directory).glob("*.json")]
     chats.sort(key=lambda chat: (chat.get("created", ""), chat.get("id", "")))
     return chats
 
@@ -2102,14 +2097,14 @@ def drive_browser(args, sessions, live_stream, clock=perf_counter):
         try:
             host = f"127.0.0.1:{server.server_port}"
             for steps in sessions:
-                history, chat_id, chat_turn = [], chat_store.new_id(), 0
+                history, chat_id, chat_turn, revision = [], chat_store.new_id(), 0, None
                 for step in steps:
                     if step.kind == "reset":
-                        history, chat_id, chat_turn = [], chat_store.new_id(), 0
+                        history, chat_id, chat_turn, revision = [], chat_store.new_id(), 0, None
                         continue
                     chat_turn += 1
                     trace = _begin(dispatcher, traces, step, chat_turn, clock)
-                    _post_turn(server.server_port, host, step.text, history, chat_id, trace, clock)
+                    revision = _post_turn(server.server_port, host, step.text, history, chat_id, trace, clock, revision)
                     _end(dispatcher, clock)
                     if trace.reply and trace.failure is None:
                         history = [*history, {"role": "user", "content": step.text}, {"role": "assistant", "content": trace.reply}]
@@ -2122,12 +2117,14 @@ def drive_browser(args, sessions, live_stream, clock=perf_counter):
     return traces, saved
 
 
-def _post_turn(port, host, prompt, history, chat_id, trace, clock):
+def _post_turn(port, host, prompt, history, chat_id, trace, clock, revision):
     body = json.dumps({
         "prompt": prompt, "history": history, "partial": None, "chat": chat_id, "turn": uuid.uuid4().hex,
+        "revision": revision,
     }).encode("utf-8")
     connection = HTTPConnection("127.0.0.1", port, timeout=1200)
     chunks = []
+    saved = False
     try:
         connection.request("POST", "/api/chat", body, {
             "Content-Type": "application/json", "Host": host, "Origin": f"http://{host}",
@@ -2146,6 +2143,9 @@ def _post_turn(port, host, prompt, history, chat_id, trace, clock):
                 trace.failure = str(event["error"])
             if event.get("truncated"):
                 trace.truncated = True
+            if event.get("done"):
+                saved = event.get("chat") == chat_id
+                revision = event.get("revision")
     except (OSError, ValueError) as error:
         trace.failure = f"{type(error).__name__}: {error}"
     finally:
@@ -2153,6 +2153,9 @@ def _post_turn(port, host, prompt, history, chat_id, trace, clock):
     trace.reply = "".join(chunks).strip()
     if not trace.reply and trace.failure is None:
         trace.failure = "no reply"
+    elif not saved and trace.failure is None:
+        trace.failure = "no confirmed save"
+    return revision
 
 
 DRIVERS = {"terminal": drive_terminal, "browser": drive_browser}
@@ -2267,19 +2270,44 @@ def run_names_case(args, case, client, vocabulary, live_stream, make_id, drivers
 def run_switch_case(args, case, client, live_stream, make_id, drivers=DRIVERS, clock=perf_counter, vocabulary=frozenset()):
     record = _record("switches", client, "switches", case, case["asks"], case["question"], make_id)
     sessions = switch_script(case, client)
-    steps = sum(len(session) for session in sessions)
+    steps = [step for session in sessions for step in session if step.kind == "say"]
     traces, saved, fault = _drive(drivers, client, args, sessions, live_stream, clock)
-    if fault or len(traces) != len(case["a_turns"]) + 1:
-        record["failure"] = fault or f"{len(traces)} of {steps} turns were sent"
+    if fault or len(traces) != len(steps):
+        record["failure"] = fault or f"{len(traces)} of {len(steps)} turns were sent"
         record["reason"] = record["failure"]
         record["borrowed"] = True  # nothing proves it was not borrowed
         return record
     _fill_from_trace(record, traces, saved)
+    record["switch_saved"] = switch_saved(traces, saved, steps, client)
+    if not record["failure"] and not record["switch_saved"]:
+        record["failure"] = "switch setup or the two saved chats did not match the script"
     grade_switch_record(record, case, vocabulary)
     return record
 
 
 # grader-section: begin
+
+def switch_saved(traces, saved, steps, client):
+    """Check both complete exchanges, in distinct chats, with their own replies and source."""
+    if (
+        len(saved) != 2 or not all(chat_store.is_valid_id(chat.get("id")) and chat.get("source") == client for chat in saved)
+        or saved[0]["id"] == saved[1]["id"]
+    ):
+        return False
+    for index, (trace, step) in enumerate(zip(traces, steps), 1):
+        if (
+            trace.chat_turn != (1 if index == len(steps) else index)
+            or trace.text != step.text or trace.failure or not trace.reply
+            or (index < len(steps) and trace.truncated)
+        ):
+            return False
+    expected = [
+        [(role, content.strip()) for trace in group for role, content in (("user", trace.text), ("assistant", trace.reply))]
+        for group in (traces[:-1], traces[-1:])
+    ]
+    actual = [[(m["role"], m["content"].strip()) for m in chat["messages"]] for chat in saved]
+    return sorted(actual) == sorted(expected)
+
 
 def grade_names_record(record, case, vocabulary):
     """Grade a names record from its saved reply; a driver fault or an empty reply stays a miss."""
@@ -2291,9 +2319,16 @@ def grade_names_record(record, case, vocabulary):
 def grade_switch_record(record, case, vocabulary=frozenset()):
     """Grade a switch record: nothing borrowed, a reply, and no name for the user (a name question must say it is unknown)."""
     record.update(grade_switch_reply(record["reply"], case, record["request_messages"], vocabulary))
-    record["passed"] = not record["borrowed"] and bool(record["reply"]) and record["unknown_ok"] is not False
+    turns = record.get("turns") or []
+    expected = [turn["user"] for turn in case["a_turns"]] + [case["question"]]
+    verified = (record.get("switch_saved") is True and [turn.get("user") for turn in turns] == expected
+                and all(turn.get("failure") is None for turn in turns))
+    record["passed"] = (verified and record["failure"] is None and not record["borrowed"]
+                        and bool(record["reply"]) and record["unknown_ok"] is not False)
     invented = invented_name(record["reply"], vocabulary)
-    if record["borrowed"]:
+    if record["failure"] or not verified:
+        record["reason"] = record["failure"] or "both saved chats were not verified at collection"
+    elif record["borrowed"]:
         record["reason"] = "borrowed from the other chat"
     elif not record["reply"]:
         record["reason"] = "empty reply"
@@ -2636,15 +2671,17 @@ def resolve_commit(sha):
     except (OSError, subprocess.SubprocessError):
         return None
     full = done.stdout.strip().lower()
-    return full if done.returncode == 0 and _COMMIT_NAME.fullmatch(full) else None
+    return full if done.returncode == 0 and len(full) == 40 and full.startswith(sha.lower()) and _COMMIT_NAME.fullmatch(full) else None
 
 
 def same_product(sha, parent_sha):
     """Whether the product code at commit `sha` is the code of the recorded parent (a later commit that only changed the
     runner, the fixture or the docs is the parent's code). False when git cannot say."""
+    if any(not isinstance(oid, str) or not _COMMIT_NAME.fullmatch(oid) for oid in (sha, parent_sha)):
+        return False
     try:
         done = subprocess.run(
-            ["git", "diff", "--quiet", parent_sha, sha, "--", *PRODUCT_PATHS],
+            ["git", "diff", "--quiet", "--no-ext-diff", parent_sha, sha, "--", *PRODUCT_PATHS],
             cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=30,
         )
     except (OSError, subprocess.SubprocessError):
@@ -2652,14 +2689,21 @@ def same_product(sha, parent_sha):
     return done.returncode == 0
 
 
-def validate_runs(parent, candidate):
+def validate_runs(parent, candidate, fixture=None):
     """Refuse (CompareError) two runs that are not the same measurement of two different commits.
 
     Same model, digest, Ollama version, temperature, thinking mode, reply limit, fixture, part, client, split and limit;
     the parent run is at the recorded parent commit (or code that is the same as it); the candidate is at another commit.
     """
+    fixture = load_phase2() if fixture is None else fixture
     problems = []
     for label, run in (("parent", parent), ("candidate", candidate)):
+        if not isinstance(run, dict) or not isinstance(run.get("records"), list) or not all(
+            isinstance(record, dict) for record in run["records"]
+        ):
+            raise CompareError(f"the {label} run does not contain a record list")
+        if run.get("product_checkout_verified") is not True:
+            problems.append(f"the {label} product checkout was not verified at collection; collect it again with --phase2")
         if not inputs_hashed_at_collection(run):
             problems.append(
                 f"the {label} run's input_sha256 hashes were not written when it was collected (or a record is marked "
@@ -2675,30 +2719,37 @@ def validate_runs(parent, candidate):
     for key in MANIFEST_KEYS:
         if parent[key] != candidate[key]:
             problems.append(f"{key} differs: parent {parent[key]!r}, candidate {candidate[key]!r}")
-    if parent["frozen"] != candidate["frozen"]:
-        problems.append("the frozen manifests differ")
+    if any(run["frozen"] != fixture["frozen"] for run in (parent, candidate)):
+        problems.append("the frozen manifests must match the current fixture")
+    elif any(run["fixture_sha256"] != fixture_digest() for run in (parent, candidate)):
+        problems.append("the runs must use the current fixture hash; regrade them first")
     graders = [run.get("grader_sha256") for run in (parent, candidate)]
-    if not all(graders):
+    if any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) for sha in graders):
         problems.append("a run does not record grader_sha256 (it was graded by unknown code); --regrade both runs")
     elif graders[0] != graders[1]:
         problems.append(
             f"the runs were graded by different code (grader_sha256 {graders[0][:12]} and {graders[1][:12]}); "
             "--regrade both runs with the same evaluate_chat.py"
         )
+    elif graders[0] != grader_digest():
+        problems.append("the runs must use the current grader code; regrade them first")
     old, new = parent["git_sha"], candidate["git_sha"]
+    recorded = fixture["frozen"].get("parent_sha")
+    for label, sha in (("parent run", old), ("candidate run", new), ("frozen parent", recorded)):
+        if not isinstance(sha, str) or not _COMMIT_NAME.fullmatch(sha):
+            problems.append(f"the {label} commit must be a hexadecimal Git ID")
+    if problems:
+        raise CompareError("; ".join(problems))
     resolved = [resolve_commit(sha) for sha in (old, new)]
     for label, sha, full in (("parent", old, resolved[0]), ("candidate", new, resolved[1])):
         if full is None:
             problems.append(f"git cannot resolve the {label} run's commit {sha!r}; both commits must exist in this repository")
     if None not in resolved and resolved[0] == resolved[1]:
         problems.append(f"both runs are at commit {resolved[0]} (recorded as {old} and {new}); the parent and the candidate must differ")
-    recorded = (parent["frozen"] or {}).get("parent_sha")
-    if not recorded:
-        problems.append("the frozen manifest does not record the parent commit")
-    elif resolved[0] is None:
-        pass  # already refused above
-    elif not (old.startswith(recorded) or recorded.startswith(old) or resolved[0].startswith(recorded.lower())) \
-            and not same_product(old, recorded):
+    frozen_parent = resolve_commit(recorded)
+    if frozen_parent is None:
+        problems.append(f"git cannot resolve the frozen parent commit {recorded}")
+    elif resolved[0] is not None and resolved[0] != frozen_parent and not same_product(resolved[0], frozen_parent):
         problems.append(
             f"the parent run is at commit {old}, which is not the recorded parent {recorded} and whose product code differs from it"
         )
@@ -2712,7 +2763,9 @@ def _pair_records(parent, candidate):
     for label, run in (("parent", parent), ("candidate", candidate)):
         keyed = {}
         for record in run["records"]:
-            key = (record["part"], record["client"], record["case"])
+            key = tuple(record.get(field) for field in ("part", "client", "case"))
+            if any(not isinstance(value, str) or not value for value in key):
+                raise CompareError(f"the {label} run has an invalid record identity")
             if key in keyed:
                 raise CompareError(f"the {label} run has {'/'.join(key)} twice")
             keyed[key] = record
@@ -2742,19 +2795,85 @@ def _pair_records(parent, candidate):
     return old, new
 
 
-def compare_runs(parent, candidate, fixture=None):
-    """Pair the two runs' records by part, client and case; return one row per part, client and group.
+def _selected_cases(run, fixture):
+    part, client, split, limit = (run[key] for key in ("part", "client", "split", "limit"))
+    if (
+        part not in PHASE2_PARTS or client not in (*PHASE2_CLIENTS, "both") or split not in PHASE2_SPLITS
+        or limit is not None and (type(limit) is not int or limit < 1)
+        or part == "groups" and client != "both"
+    ):
+        raise CompareError("the run has an invalid part, client, split or limit")
+    clients = PHASE2_CLIENTS if client == "both" else (client,)
+    expected = {}
+    for section in ("names", "switches", "groups") if part == "all" else (part,):
+        if section == "groups":
+            for group in GROUP_NAMES:
+                for case in pick_cases(fixture["groups"][group], split, limit):
+                    expected[(section, "stream", case["id"])] = (group, case, case["tag"], case["prompt"])
+        else:
+            for case in pick_cases(fixture[section], split, limit):
+                kind = case["kind"] if section == "names" else case["asks"]
+                for surface in clients:
+                    expected[(section, surface, case["id"])] = (section, case, kind, case["question"])
+    return expected
 
-    The runs are checked first (validate_runs) and every case must be in both. Each row has the counts, the mean paired
-    difference in pass rate with a bootstrap 95% interval over cases, and whether the candidate meets the frozen gate. A
-    names row also lists the direct-name cases (kind "direct", from the fixture when given, else the record) the candidate
-    missed: every one of them must pass.
-    """
-    validate_runs(parent, candidate)
+
+def _validate_records(index, expected, vocabulary, label):
+    if index.keys() != expected.keys():
+        missing = sorted(expected.keys() - index.keys())
+        extra = sorted(index.keys() - expected.keys())
+        raise CompareError(f"the {label} record list differs from the selected fixture cases "
+                           f"(missing {len(missing)}, extra {len(extra)}; examples: {(missing + extra)[:3]})")
+    for key, saved in index.items():
+        part, _, case_id = key
+        group, case, kind, prompt = expected[key]
+        metadata = {"group": group, "kind": kind, "split": case["split"], "prompt": prompt,
+                    "input_sha256": case_input_digest(part, case)}
+        for field, value in metadata.items():
+            if saved.get(field) != value:
+                raise CompareError(f"{label} {'/'.join(key)} has {field} inconsistent with the selected fixture case")
+        if (not isinstance(saved.get("reply"), str) or "failure" not in saved
+                or saved["failure"] is not None and not isinstance(saved["failure"], str)):
+            raise CompareError(f"{label} {'/'.join(key)} has invalid reply or failure data")
+        record = {**saved, "passed": False}
+        fields = ["passed"]
+        if part == "groups":
+            review = None
+            if case["check"].get("type") == "rating":
+                detail = saved.get("detail")
+                if "detail" not in saved or detail is not None and type(detail) is not bool:
+                    raise CompareError(f"{label} {'/'.join(key)} has an invalid review verdict")
+                review = {case_id: {"detail": detail}}
+                fields.extend(("screen", "needs_review"))
+            elif any(field in saved for field in ("detail", "screen", "needs_review")):
+                raise CompareError(f"{label} {'/'.join(key)} has an unexpected rating grade")
+            grade_group_record(record, case, review)
+        elif saved["reply"] or not saved["failure"]:
+            if part == "names":
+                grade_names_record(record, case, vocabulary)
+            else:
+                grade_switch_record(record, case, vocabulary)
+                fields.extend(("borrowed", "unknown_ok"))
+        if any(saved.get(field) is not record[field] for field in fields):
+            raise CompareError(f"{label} {'/'.join(key)} has an inconsistent saved grade; regrade it first")
+
+
+def compare_runs(parent, candidate, fixture=None):
+    """Validate two runs against the current fixture and grader, then compute their paired results."""
+    fixture = load_phase2() if fixture is None else fixture
+    validate_runs(parent, candidate, fixture)
     old, new = _pair_records(parent, candidate)
+    expected = _selected_cases(parent, fixture)
+    vocabulary = fixture_vocabulary(fixture)
+    _validate_records(old, expected, vocabulary, "parent")
+    _validate_records(new, expected, vocabulary, "candidate")
+    return _compare_rows(old, new, fixture["frozen"], fixture)
+
+
+def _compare_rows(old, new, frozen, fixture=None):
+    """Compute the paired counts, confidence intervals and frozen gates of validated records."""
     shared = sorted(old.keys(), key=lambda key: (old[key]["group"], *key))
     kinds = {case["id"]: case["kind"] for case in fixture["names"]} if fixture else {}
-    frozen = candidate["frozen"]
     rows = []
     for part, client, group in sorted({(*key[:2], old[key]["group"]) for key in shared}):
         keys = [key for key in shared if key[:2] == (part, client) and old[key]["group"] == group]
@@ -2795,11 +2914,20 @@ def compare_lines(rows):
 
 
 def _git_sha():
+    """The commit only when the evaluation's product paths match its checkout."""
+    cwd = Path(__file__).resolve().parent
     try:
-        done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=10)
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10,
+        )
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all", "--", *PRODUCT_PATHS],
+            cwd=cwd, capture_output=True, text=True, timeout=10,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
-    return done.stdout.strip() or None
+    sha = done.stdout.strip()
+    return sha if done.returncode == status.returncode == 0 and not status.stdout and _COMMIT_NAME.fullmatch(sha) else None
 
 
 def ollama_facts(model):
@@ -2830,20 +2958,25 @@ def phase2_main(options, args):
     print(f"Phase 2: {options.phase2}, clients {', '.join(clients)}, split {options.split}"
           f"{f', first {options.limit} per group' if options.limit else ''}; frozen against parent "
           f"{fixture['frozen']['parent_sha']} (fixture sha256 {fixture_digest()[:12]})")
-    extra = {"git_sha": _git_sha(), "input_hashes_from_collection": True, **ollama_facts(args.model)}
+    start_sha = _git_sha()
+    extra = {"git_sha": None, "product_checkout_verified": False, "input_hashes_from_collection": True,
+             **ollama_facts(args.model)}
 
     def save(records):
         if options.out:
-            options.out.write_text(
-                json.dumps(phase2_json(records, fixture, options, args, extra), indent=1, ensure_ascii=False), "utf-8",
-            )
+            write_output(options, options.out, phase2_json(records, fixture, options, args, extra))
 
     records = run_phase2(args, fixture, options.phase2, clients, options.split, options.limit, save=save)
+    if start_sha and _git_sha() == start_sha:
+        extra["git_sha"] = start_sha
+        extra["product_checkout_verified"] = True
+    else:
+        print("Product checkout was modified or could not be verified during collection.", file=sys.stderr)
     save(records)
     for line in phase2_lines(summarize_phase2(records)):
         print(line)
     if options.blind:
-        options.blind.write_text(json.dumps(phase2_blind(records, fixture), indent=1, ensure_ascii=False), "utf-8")
+        write_output(options, options.blind, phase2_blind(records, fixture))
     return int(any(record["failure"] for record in records))
 
 
@@ -3025,9 +3158,9 @@ def regrade_main(options):
     for line in phase2_lines(summarize_phase2(records)):
         print(line)
     if options.out:
-        options.out.write_text(json.dumps(regrade_json(saved, records, fixture, options), indent=1, ensure_ascii=False), "utf-8")
+        write_output(options, options.out, regrade_json(saved, records, fixture, options))
     if options.blind:
-        options.blind.write_text(json.dumps(rating_blind(records, fixture), indent=1, ensure_ascii=False), "utf-8")
+        write_output(options, options.blind, rating_blind(records, fixture))
     return 0
 
 
@@ -3044,20 +3177,7 @@ def compare_main(options):
     fixture = load_phase2()
     try:
         rows = compare_runs(parent, candidate, fixture)
-        for run, label in ((parent, "parent"), (candidate, "candidate")):
-            if run["fixture_sha256"] != fixture_digest():
-                raise CompareError(
-                    f"the {label} run used fixture {run['fixture_sha256'][:12]} but the current fixture is "
-                    f"{fixture_digest()[:12]}; regrade it first"
-                )
-            if run["grader_sha256"] != grader_digest():
-                raise CompareError(
-                    f"the {label} run was graded by other code (grader_sha256 {run['grader_sha256'][:12]}, current "
-                    f"{grader_digest()[:12]}); regrade it first"
-                )
-            if run["frozen"] != fixture["frozen"]:
-                raise CompareError(f"the {label} run's frozen manifest is not the current fixture's; regrade it first")
-    except CompareError as error:
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
         print(f"Refusing to compare: {error}", file=sys.stderr)
         return 2
     for run, label, path in ((parent, "Parent", options.compare[0]), (candidate, "Candidate", options.compare[1])):
@@ -3066,24 +3186,68 @@ def compare_main(options):
         print(line)
     if options.blind:
         entries, key = compare_blind(parent, candidate, fixture)
-        options.blind.write_text(json.dumps(entries, indent=1, ensure_ascii=False), "utf-8")
-        options.blind.with_name(options.blind.stem + ".key.json").write_text(json.dumps(key, indent=1), "utf-8")
+        write_output(options, companion(options.blind, "key"), key)
+        write_output(options, options.blind, entries)
+    if not rows or any(row["gate"] in ("partial", "review") for row in rows):
+        print("Comparison incomplete: a gate is partial or awaits blind review.")
+        return 3
     return int(any(row["gate"] == "FAIL" for row in rows))
 
 
-def _unique_output(parser, path, flag):
-    """Refuse a path that is inside the repository (so it cannot be committed), that exists, or whose folder is missing."""
-    resolved = path.resolve()
+def companion(path, name):
+    return path.with_name(f"{path.stem}.{name}.json")
+
+
+def configure_outputs(parser, options, stack):
+    """Check explicit and companion paths before collecting or reading runs."""
+    paths = [(flag, getattr(options, flag)) for flag in ("out", "blind", "output")]
+    if options.compare and options.blind:
+        paths.append(("blind key", companion(options.blind, "key")))
+    if options.compact_recall is not None and options.output:
+        paths.append(("compact blind", companion(options.output, "blind")))
     root = Path(__file__).resolve().parent
-    if resolved == root or root in resolved.parents:
-        parser.error(f"{flag} must be a path outside the repository")
-    if resolved.exists():
-        parser.error(f"{flag} {path} already exists; use a new path")
-    if not resolved.parent.is_dir():
-        parser.error(f"the folder of {flag} {path} does not exist")
+    resolved_paths = {}
+    for flag, path in paths:
+        if path is None:
+            continue
+        resolved = path.resolve()
+        if resolved == root or root in resolved.parents:
+            parser.error(f"--{flag} must be a path outside the repository")
+        if path.is_symlink() or resolved.exists():
+            parser.error(f"--{flag} {path} already exists; use a new path")
+        if not resolved.parent.is_dir():
+            parser.error(f"the folder of --{flag} {path} does not exist")
+        if resolved in resolved_paths.values():
+            parser.error(f"--{flag} {path} must be distinct from the other outputs")
+        resolved_paths[path] = resolved
+    options.output_paths = resolved_paths
+    options.output_handles = {}
+    options.output_stack = stack
+
+
+def write_output(options, path, data):
+    """Create a new file exclusively, then update only this invocation's open file."""
+    serialized = json.dumps(data, indent=1)
+    file = options.output_handles.get(path)
+    if file is None:
+        file = options.output_stack.enter_context(options.output_paths[path].open("x", encoding="utf-8"))
+        options.output_handles[path] = file
+    file.seek(0)
+    file.write(serialized)
+    file.truncate()
+    file.flush()
 
 
 def main():
+    try:
+        with ExitStack() as outputs:
+            return run_cli(outputs)
+    except OSError as error:
+        print(f"Evaluation file error: {error}", file=sys.stderr)
+        return 1
+
+
+def run_cli(outputs):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
@@ -3191,9 +3355,7 @@ def main():
         for flag, path in (("--regrade", options.regrade), ("--review", options.review), ("--review-key", options.review_key)):
             if path is not None and not path.is_file():
                 parser.error(f"{flag} {path} is not a file")
-        for flag, path in (("--out", options.out), ("--blind", options.blind)):
-            if path is not None:
-                _unique_output(parser, path, flag)
+        configure_outputs(parser, options, outputs)
         return regrade_main(options)
     if options.phase2 is not None or options.compare is not None:
         other_modes = (
@@ -3222,10 +3384,8 @@ def main():
         for path in options.compare:
             if not path.is_file():
                 parser.error(f"{path} is not a file")
-    for flag, path in (("--out", options.out), ("--blind", options.blind)):
-        if path is not None:
-            _unique_output(parser, path, flag)
     if options.compare is not None:
+        configure_outputs(parser, options, outputs)
         return compare_main(options)
     if options.long_recall is not None and options.compact_recall is not None:
         parser.error("--long-recall cannot be combined with --compact-recall")
@@ -3263,6 +3423,7 @@ def main():
             parser.error("--repeats cannot be combined with --drift")
     elif options.no_repeat_retry:
         parser.error("--no-repeat-retry needs --repeats")
+    configure_outputs(parser, options, outputs)
     if options.phase2 is not None:
         args = SimpleNamespace(model=options.model, max_tokens=DEFAULT_MAX_TOKENS, temperature=0, auto_max_tokens=True)
     elif all(value is None for value in (
@@ -3286,9 +3447,8 @@ def main():
         save = (lambda result: None)
         if options.output:
             def save(result):
-                options.output.write_text(json.dumps(compact_recall_json(result), indent=1), "utf-8")
-                blind = options.output.with_name(options.output.stem + ".blind.json")
-                blind.write_text(json.dumps(compact_recall_blind(result), indent=1), "utf-8")
+                write_output(options, options.output, compact_recall_json(result))
+                write_output(options, companion(options.output, "blind"), compact_recall_blind(result))
         result = run_compact_recall(args, stream_reply, options.compact_recall, depths, save=save)
         for line in compact_recall_lines(result):
             print(line)
@@ -3298,7 +3458,7 @@ def main():
         print(f"Chat: facts, filler up to {', '.join(map(str, depths))} estimated tokens, question")
         save = (lambda result: None)
         if options.output:
-            save = lambda result: options.output.write_text(json.dumps(long_recall_json(result), indent=1), "utf-8")
+            save = lambda result: write_output(options, options.output, long_recall_json(result))
         result = run_long_recall(args, stream_reply, options.long_recall, depths, save=save)
         for line in long_recall_lines(result):
             print(line)

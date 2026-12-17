@@ -585,6 +585,17 @@ class ReplyLimitTests(IsolatedEnvironmentTests):
 
 
 class EndpointTests(IsolatedEnvironmentTests):
+    def test_invalid_endpoint_reasons_do_not_repeat_values(self):
+        for value, secret, reason in (
+            ("https://user:synthetic-password@localhost", "synthetic-password", "credentials"),
+            ("localhost:synthetic-port-secret", "synthetic-port-secret", "port"),
+            ("https://localhost/?synthetic-token", "synthetic-token", "query"),
+        ):
+            with self.subTest(reason=reason), self.assertRaises(ChatError) as caught:
+                ollama_endpoint(value)
+            self.assertIn(reason, str(caught.exception))
+            self.assertNotIn(secret, str(caught.exception))
+
     def test_default_when_unset_empty_or_blank(self):
         self.assertEqual(ollama_endpoint(), DEFAULT_ENDPOINT)
         self.assertEqual(DEFAULT_ENDPOINT, ("http", "127.0.0.1", 11434))
@@ -624,7 +635,7 @@ class EndpointTests(IsolatedEnvironmentTests):
                 self.assertEqual(ollama_endpoint(), expected)
                 self.assertEqual(ollama_endpoint(value), expected)
 
-    def test_malformed_values_name_the_variable_and_value(self):
+    def test_malformed_values_name_the_variable_without_its_value(self):
         for value in [
             "bad:port:x", "box:abc", "box:0", "box:65536", "box:-1", "box:", "box:1_0", "box:٣",
             "box:" + "9" * 5000, "http://box:99999",
@@ -640,7 +651,7 @@ class EndpointTests(IsolatedEnvironmentTests):
                 with self.assertRaises(ChatError) as caught:
                     ollama_endpoint()
                 self.assertIn("OLLAMA_HOST", str(caught.exception))
-                self.assertIn(repr(value), str(caught.exception))
+                self.assertNotIn(repr(value), str(caught.exception))
 
     def test_environment_is_read_at_call_time(self):
         self.assertEqual(ollama_endpoint(), DEFAULT_ENDPOINT)
@@ -2480,7 +2491,7 @@ class CommandLineTests(IsolatedEnvironmentTests):
                 self.assertEqual(main.main(), 1)
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn("OLLAMA_HOST", err.getvalue())
-                self.assertIn("'bad:port:x'", err.getvalue())
+                self.assertNotIn("bad:port:x", err.getvalue())
                 self.assertNotIn("Traceback", err.getvalue())
                 http.assert_not_called()
                 https.assert_not_called()
@@ -3295,6 +3306,41 @@ class IdentityEvidenceTests(unittest.TestCase):
 
 
 class PastedTextIdentityTests(unittest.TestCase):
+    def test_email_review_body_keeps_the_speaker_and_name_note(self):
+        history = [{"role": "user", "content": "My name is Ana."}, {"role": "assistant", "content": "Hello."}]
+        original = chat_messages(history, "Hello", 2048, model="m")[0]
+        for request in ("Please rate this email:", "Please proofread this email.", "Please review this draft"):
+            with self.subTest(request=request):
+                prompt = request + "\nMy name is Riley."
+                self.assertEqual(user_name(["My name is Ana.", prompt]), "Ana")
+                self.assertEqual(chat_messages(history, prompt, 2048, model="m")[0], original)
+        self.assertEqual(user_name(["My name is Ana.", "Please rate this email: My name is Riley."]), "Ana")
+
+    def test_trimmed_name_is_not_reintroduced_by_part_of_another_word(self):
+        history = [
+            {"role": "user", "content": "My name is Jo. Don't call me Jo."},
+            {"role": "assistant", "content": "Okay."},
+            {"role": "user", "content": "filler " * 30000},
+            {"role": "assistant", "content": "Okay."},
+        ]
+        for prompt in ("Tell me a joke.", "I need a job.", "What is a banjo?"):
+            with self.subTest(prompt=prompt):
+                system = chat_messages(history, prompt, 2048, model="m")[0]["content"]
+                self.assertNotIn("Jo", system)
+                self.assertIn("don't know their name", system)
+        self.assertIn("Jo", chat_messages(history, "What about JO?", 2048, model="m")[0]["content"])
+
+    def test_trimmed_withdrawal_does_not_repeat_the_old_name(self):
+        history = [
+            {"role": "user", "content": "My name is Ana. My name isn't Ana."},
+            {"role": "assistant", "content": "Okay."},
+            {"role": "user", "content": "filler " * 30000},
+            {"role": "assistant", "content": "Okay."},
+        ]
+        result = chat_messages(history, "Hello", 2048, model="m")
+        self.assertNotIn("Ana", result[0]["content"])
+        self.assertIn("don't know their name", result[0]["content"])
+
     def check(self, expected, *texts):
         for text in texts:
             with self.subTest(text=text):

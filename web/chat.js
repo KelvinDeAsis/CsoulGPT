@@ -18,12 +18,15 @@ const titleSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter
 // Server MAX_REQUEST_BYTES is 1 MiB; the rest of the body (prompt, partial) fits in the slack.
 const HISTORY_CAP_BYTES = 900 * 1024;
 
-function buildRequestBody({prompt, history, partial, lookup, chat, turnId, wasLookup}) {
+function buildRequestBody({prompt, history, partial, lookup, chat, turnId, wasLookup, revision}) {
   const request = {prompt, history: [], partial};
   if (lookup === true) request.lookup = true;
   else if (wasLookup === true) request.was_lookup = true;  // saved as a lookup, though sent without excerpts
-  if (typeof chat === 'string') request.chat = chat;  // the saved chat this turn belongs to
-  if (typeof turnId === 'string') request.turn = turnId;  // a continued or restarted turn replaces its saved reply
+  if (typeof chat === 'string') {
+    request.chat = chat;
+    request.revision = revision ?? null;  // null asserts that the id is new
+  }
+  if (typeof turnId === 'string') request.turn = turnId;
   const emptyBody = JSON.stringify(request);
   const encoder = new TextEncoder();
   let size = encoder.encode(emptyBody).length;
@@ -77,7 +80,7 @@ function startChat() {
   let lookupAvailable = false;
 
   function newChat() {
-    return {turns: [], draft: '', busy: false, controller: null, savedId: newChatId()};
+    return {turns: [], draft: '', busy: false, controller: null, savedId: newChatId(), revision: null, conflict: false};
   }
 
   function hideSidebar() {
@@ -223,7 +226,8 @@ function startChat() {
       reply.className = 'assistant';
       reply.lang = 'en';
       reply.setAttribute('aria-label', 'CsoulGPT reply');
-      const text = turn.answer + (turn.stream ? (turn.answer ? '\n' : '') + turn.stream : '');
+      const segment = turn.stream || turn.unsaved;
+      const text = turn.answer + (segment ? (turn.answer ? '\n' : '') + segment : '');
       if (chat.busy && turn === last) {
         const streaming = document.createElement('p');
         streaming.className = 'streaming';
@@ -243,7 +247,7 @@ function startChat() {
           note.textContent = turn.note;
           reply.append(note);
         }
-        if (turn === last && (turn.truncated || turn.stopped || turn.error)) {
+        if (!chat.conflict && turn === last && (turn.truncated || turn.stopped || turn.error)) {
           const retry = turn.error || !turn.answer;
           reply.append(messageAction(retry ? 'Retry' : 'Continue', () => requestReply(chat, turn)));
         }
@@ -257,8 +261,8 @@ function startChat() {
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight + 1, 150) + 'px';
     const hasDraft = Boolean(active.draft.trim());
-    send.disabled = !active.busy && !hasDraft;
-    lookupButton.disabled = !lookupAvailable || active.busy || !hasDraft;
+    send.disabled = !active.busy && (!hasDraft || active.conflict);
+    lookupButton.disabled = !lookupAvailable || active.busy || !hasDraft || active.conflict;
     send.classList.toggle('stop', active.busy);
     send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
     const last = active.turns.at(-1);
@@ -278,7 +282,7 @@ function startChat() {
   }
 
   async function requestReply(chat, turn) {
-    if (chat.busy) return;
+    if (chat.busy || chat.conflict) return;
     chat.busy = true;
     const controller = new AbortController();
     chat.controller = controller;
@@ -296,16 +300,17 @@ function startChat() {
     scroll.scrollTop = scroll.scrollHeight;
 
     const history = chat.turns.slice(0, -1)
-      .filter(item => item.answer)
+      .filter(item => item.historyAnswer)
       .flatMap(item => [
         {role: 'user', content: item.prompt},
-        {role: 'assistant', content: item.answer},
+        {role: 'assistant', content: item.historyAnswer},
       ]);
     try {
       // A reply that was retried without excerpts continues without them too.
       const lookup = turn.lookup && !(turn.answer && turn.withoutExcerpts);
       const body = buildRequestBody({
-        prompt: turn.prompt, history, partial: turn.answer || null, lookup, chat: chat.savedId, turnId: turn.id, wasLookup: Boolean(turn.lookup),
+        prompt: turn.prompt, history, partial: turn.answer || null, lookup, chat: chat.savedId,
+        turnId: turn.id, wasLookup: Boolean(turn.lookup), revision: chat.revision,
       });
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -328,7 +333,10 @@ function startChat() {
           for (const line of lines) {
             const event = JSON.parse(line);
             if (!event) continue;
-            if (event.error) throw new Error(event.error);
+            if (event.error) {
+              chat.conflict = event.conflict === true;
+              throw new Error(event.error);
+            }
             if (event.status === 'compacting') {
               turn.compacting = true;
               if (active === chat) syncComposer();
@@ -338,8 +346,11 @@ function startChat() {
               const segment = turn.stream.trim();
               if (!segment) throw new Error('The model returned no answer. Try again.');
               appendSegment(turn, segment);
+              turn.historyAnswer = turn.answer;
+              turn.unsaved = '';
               turn.truncated = Boolean(event.truncated);
               if (typeof event.chat === 'string') chat.savedId = event.chat;
+              if (typeof event.revision === 'string') chat.revision = event.revision;
               finished = true;
               break;
             }
@@ -367,8 +378,13 @@ function startChat() {
     } catch (error) {
       if (controller.signal.aborted) {
         turn.stopped = true;
-        appendSegment(turn, turn.stream.trim());
+        const segment = turn.stream.trim();
+        if (segment) {
+          appendSegment(turn, segment);
+          turn.unsaved = '';
+        }
       } else {
+        if (turn.stream.trim()) turn.unsaved = turn.stream.trim();
         turn.error = error.message === 'Failed to fetch' ? 'Could not connect to CsoulGPT. Try again.' : error.message;
       }
     } finally {
@@ -402,7 +418,7 @@ function startChat() {
 
   function sendDraft(lookup) {
     const prompt = active.draft.trim();
-    if (!prompt || active.busy) return;
+    if (!prompt || active.busy || active.conflict) return;
     if (!active.turns.length) chats.unshift(active);
     const turn = {
       id: newTurnId(), prompt, answer: '', stream: '', truncated: false, stopped: false, error: '', lookup,
