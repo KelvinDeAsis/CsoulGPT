@@ -166,10 +166,16 @@ function isSavedCutoff(turn, last) {
   return turn === last && turn?.saved === true && turn.truncated === true;
 }
 
-function captureConflict(turn, draft) {
+// Keeps everything the page holds that the saved chat does not: the failed prompt, the whole unsaved answer
+// (text kept from a stopped reply as well as text still streaming), and any earlier recovered exchange.
+function captureConflict(turn, draft, previous = null) {
+  const answer = [turn.answer, turn.stream.trim() || turn.unsaved].filter(Boolean).join('\n');
+  const join = (first, second) => (first && first !== second ? `${first}\n\n${second}` : second);
   return {
     conflict: 'This chat changed or is no longer available, possibly in another tab.',
-    recovery: {prompt: turn.prompt, answer: turn.stream.trim() || turn.unsaved || '', draft},
+    recovery: {
+      prompt: join(previous?.prompt, turn.prompt), answer: join(previous?.answer, answer), draft,
+    },
     copyStatus: '', copyText: '',
   };
 }
@@ -179,6 +185,14 @@ function restoreSavedChat(saved) {
     turns: reconstructSavedTurns(saved.messages), revision: saved.revision, language: saved.language,
     updated: saved.updated, readOnly: false, conflict: '', historyRetry: false, historyStatus: '',
   };
+}
+
+// True when the saved chat holds this turn but another turn was saved after it, so this page is behind.
+function savedTurnIsBehind(saved, turn) {
+  if (!turn.id) return false;
+  const turns = reconstructSavedTurns(saved.messages);
+  const at = turns.findIndex(item => item.id === turn.id && item.prompt === turn.prompt);
+  return at >= 0 && at < turns.length - 1;
 }
 
 function matchingSavedTurn(saved, turn, revision) {
@@ -192,7 +206,7 @@ if (typeof module !== 'undefined') {
   module.exports = {
     buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES, mergeChatRows,
     chatRowLabels, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail,
-    buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn,
+    buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn, savedTurnIsBehind,
   };
 } else startChat();
 
@@ -507,9 +521,8 @@ function startChat() {
       user.textContent = turn.prompt;
       const reply = document.createElement('article');
       reply.className = 'assistant';
-      if (turn.saved) {
-        if (chat.language) reply.lang = chat.language;
-      } else reply.lang = 'en';
+      // A saved reply carries no language label: older chats hold other languages and the label would be wrong.
+      if (!turn.saved) reply.lang = 'en';
       reply.setAttribute('aria-label', 'CsoulGPT reply');
       const segment = turn.stream || turn.unsaved;
       const text = turn.answer + (segment ? (turn.answer ? '\n' : '') + segment : '');
@@ -688,7 +701,7 @@ function startChat() {
       }
       if (!finished) throw new Error('The reply was interrupted. Try again.');
     } catch (error) {
-      if (conflicted) Object.assign(chat, captureConflict(turn, chat.draft));
+      if (conflicted) Object.assign(chat, captureConflict(turn, chat.draft, chat.recovery));
       if (checkSave && savingEnabled && chat.savedId && turn.id) {
         turn.reconciling = true;
         if (active === chat) syncComposer();
@@ -703,7 +716,10 @@ function startChat() {
             chat.updated = saved.updated;
             return;
           }
-          if (!saved) turn.saveUnconfirmed = 'The save could not be confirmed.';
+          if (saved && savedTurnIsBehind(saved, turn)) {
+            // Saved, then another tab added more: this page cannot continue, so keep its text and offer Reload.
+            Object.assign(chat, captureConflict(turn, chat.draft, chat.recovery));
+          } else if (!saved) turn.saveUnconfirmed = 'The save could not be confirmed.';
         } catch {
           turn.saveUnconfirmed = 'The save could not be confirmed.';
         } finally {

@@ -5,7 +5,7 @@ const test = require('node:test');
 const {parseReply} = require('./markdown.js');
 const {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES} = require('./chat.js');
 const {chatRowLabels, mergeChatRows, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail} = require('./chat.js');
-const {buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn} = require('./chat.js');
+const {buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn, savedTurnIsBehind} = require('./chat.js');
 
 const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});
@@ -469,4 +469,23 @@ test('reconciles only a newly saved latest pair with the same turn id and prompt
   assert.equal(matchingSavedTurn(saved, {...turn, id: 'wrong'}, previousRevision), undefined);
   assert.equal(matchingSavedTurn(saved, {...turn, prompt: 'wrong'}, previousRevision), undefined);
   assert.equal(matchingSavedTurn({...saved, messages: [...saved.messages, ...exchange('later')]}, turn, previousRevision), undefined);
+});
+
+test('a turn saved and then followed by another tab is behind, not retryable', () => {
+  const turn = {id: 'live-id', prompt: 'latest'};
+  const saved = {messages: [...exchange('old'), ...exchange('latest'), ...exchange('later')]};
+  saved.messages[2].turn = turn.id;
+  assert.equal(savedTurnIsBehind(saved, turn), true);
+  assert.equal(savedTurnIsBehind({messages: saved.messages.slice(0, 4)}, turn), false);
+  assert.equal(savedTurnIsBehind(saved, {...turn, id: 'other'}), false);
+  assert.equal(savedTurnIsBehind(saved, {...turn, id: undefined}), false);
+});
+
+test('a conflict keeps a stopped answer and an earlier recovered exchange', () => {
+  const stopped = {prompt: 'second', answer: 'kept part', stream: '', unsaved: 'tail'};
+  const first = captureConflict({prompt: 'first', answer: '', stream: '', unsaved: 'one'}, 'd');
+  const again = captureConflict(stopped, 'd2', first.recovery);
+  assert.equal(again.recovery.answer, 'one\n\nkept part\ntail');
+  assert.equal(again.recovery.prompt, 'first\n\nsecond');
+  assert.equal(again.recovery.draft, 'd2');
 });
