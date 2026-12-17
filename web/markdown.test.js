@@ -5,6 +5,7 @@ const test = require('node:test');
 const {parseReply} = require('./markdown.js');
 const {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES} = require('./chat.js');
 const {chatRowLabels, mergeChatRows, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail} = require('./chat.js');
+const {buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn} = require('./chat.js');
 
 const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});
@@ -396,13 +397,11 @@ test('merges a late list without replacing or dropping live chats', () => {
   assert.strictEqual(rows[0].chat, live.chat);
 });
 
-test('drops a pending detail after selecting another chat, reselecting, or starting fresh', () => {
-  const saved = {savedId: 'saved', readOnly: true};
-  assert.equal(isCurrentSavedSelection(3, 3, saved, 'saved'), true);
-  assert.equal(isCurrentSavedSelection(3, 4, {...saved, savedId: 'other'}, 'saved'), false);
-  assert.equal(isCurrentSavedSelection(3, 5, saved, 'saved'), false);
-  assert.equal(isCurrentSavedSelection(3, 4, {savedId: 'new'}, 'saved'), false);
-  assert.equal(isCurrentSavedSelection(3, 3, {savedId: 'saved'}, 'saved'), false);
+test('drops a pending open or reload after selecting another chat or reselecting', () => {
+  const saved = {savedId: 'saved'};
+  assert.equal(isCurrentSavedSelection(3, 3, saved, saved), true);
+  assert.equal(isCurrentSavedSelection(3, 3, {...saved}, saved), false);
+  assert.equal(isCurrentSavedSelection(3, 5, saved, saved), false);
 });
 
 test('validates saved detail identity, source and exact revision', () => {
@@ -414,4 +413,60 @@ test('validates saved detail identity, source and exact revision', () => {
     {...detail, revision: detail.revision + '\n'}, {...detail, revision: 'a'.repeat(63) + '\n'},
     {...detail, revision: 0}, null,
   ]) assert.equal(isSavedChatDetail(invalid, 'saved'), false);
+});
+
+test('builds a resumed append with its revision and the capped saved history', () => {
+  const saved = {
+    revision: 'a'.repeat(64),
+    messages: [...exchange('😀'.repeat(235000)), ...exchange('latest')],
+  };
+  const turn = {id: 'fresh-id', prompt: 'Continue your previous answer.', answer: ''};
+  const chat = {...restoreSavedChat(saved), savedId: 'saved', turns: [...reconstructSavedTurns(saved.messages), turn]};
+  assert.deepEqual(JSON.parse(buildTurnRequest(chat, turn)), {
+    prompt: turn.prompt, history: exchange('latest'), history_offset: 2, partial: null,
+    chat: 'saved', revision: saved.revision, turn: 'fresh-id',
+  });
+});
+
+test('includes even a blank saved reply and excludes unacknowledged turns from history', () => {
+  const blank = [{role: 'user', content: 'old'}, {role: 'assistant', content: ''}];
+  const turn = {id: 'fresh-id', prompt: 'next'};
+  const chat = {turns: [...reconstructSavedTurns(blank), {prompt: 'interrupted', answer: 'unsaved'}, turn]};
+  assert.deepEqual(JSON.parse(buildTurnRequest(chat, turn)).history, blank);
+});
+
+test('offers a finish follow-up only for the last saved cut-off reply', () => {
+  const cutOff = {saved: true, truncated: true};
+  assert.equal(isSavedCutoff(cutOff, cutOff), true);
+  assert.equal(isSavedCutoff(cutOff, {...cutOff}), false);
+  for (const turn of [{saved: true, truncated: false}, {truncated: true}]) {
+    assert.equal(isSavedCutoff(turn, turn), false);
+  }
+});
+
+test('captures conflict text independently and restores saved turns without overwriting the draft', () => {
+  const failed = {prompt: 'Failed prompt', stream: 'Unsaved answer'};
+  const conflict = captureConflict(failed, 'Later draft');
+  assert.ok(conflict.conflict);
+  assert.deepEqual(conflict.recovery, {prompt: 'Failed prompt', answer: 'Unsaved answer', draft: 'Later draft'});
+  const saved = {messages: exchange('committed'), revision: 'b'.repeat(64), language: 'en', updated: '2026-12-17T01:00:00Z'};
+  const chat = {turns: [failed], draft: 'Later draft', ...conflict, ...restoreSavedChat(saved)};
+  assert.equal(chat.conflict, '');
+  assert.equal(chat.revision, saved.revision);
+  assert.equal(chat.turns[0].prompt, 'committed');
+  assert.equal(chat.draft, 'Later draft');
+  assert.strictEqual(chat.recovery, conflict.recovery);
+});
+
+test('reconciles only a newly saved latest pair with the same turn id and prompt', () => {
+  const turn = {id: 'live-id', prompt: 'latest', historyAnswer: 'old cutoff'};
+  const saved = {revision: 'b'.repeat(64), messages: [...exchange('old'), ...exchange('latest')]};
+  saved.messages[2].turn = turn.id;
+  const previousRevision = 'a'.repeat(64);
+  assert.equal(matchingSavedTurn(saved, turn, previousRevision).answer, 'answer');
+  assert.equal(matchingSavedTurn(saved, turn, saved.revision), undefined);
+  assert.equal(matchingSavedTurn(saved, {...turn, id: undefined}, previousRevision), undefined);
+  assert.equal(matchingSavedTurn(saved, {...turn, id: 'wrong'}, previousRevision), undefined);
+  assert.equal(matchingSavedTurn(saved, {...turn, prompt: 'wrong'}, previousRevision), undefined);
+  assert.equal(matchingSavedTurn({...saved, messages: [...saved.messages, ...exchange('later')]}, turn, previousRevision), undefined);
 });

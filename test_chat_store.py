@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -2053,6 +2054,466 @@ class BrowserTests(TempDirTests):
         with patch("browser_chat.lookup", return_value=[]):
             events = self.post({"prompt": "what's my name?", "history": self.NAMED, "lookup": True}, chunks=("Model reply",))
         self.assertIn({"text": "Model reply"}, events)
+
+
+OLD_SPANISH = "¿Cuál es la capital de España? Respóndeme en español, por favor."
+OLD_CHINESE = "请用中文介绍一下长城。"
+RESUME_ID = "20250102-030405-abcdef"
+
+
+class ResumeTests(TempDirTests):
+    """Reopening a saved browser chat and sending the next turn, against the real handler with a fake model."""
+
+    HOST = BrowserTests.HOST
+    args = BrowserTests.args
+    request = BrowserTests.request
+    page_history = staticmethod(BrowserTests.page_history)
+
+    # An older file: no turn ids, no lookup flags, a message language, and fields this app does not know.
+    OLD = [
+        {"role": "user", "content": OLD_SPANISH, "time": "2025-01-02T03:04:05Z", "language": "es", "nota": {"ñ": ["á", 1]}},
+        {"role": "assistant", "content": "La capital de España es Madrid. ¡Con mucho gusto!", "time": "2025-01-02T03:04:09Z", "language": "es"},
+        {"role": "user", "content": OLD_CHINESE, "time": "2025-01-02T03:05:00Z", "lookup": True, "turn": "old-turn-2", "language": "zh"},
+        {"role": "assistant", "content": "长城是中国古代的军事防御工程。", "time": "2025-01-02T03:05:30Z", "truncated": False, "language": "zh", "extra": 7},
+    ]
+
+    def path(self, chat_id=RESUME_ID):
+        return self.dir / f"{chat_id}.json"
+
+    def write_raw(self, chat):
+        """Write a chat file the way this app does, without going through the store."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.path(chat["id"]), "w", encoding="utf-8", newline="\n") as file:
+            json.dump(chat, file, ensure_ascii=False, indent=1)
+        return chat["id"]
+
+    def seed(self, chat_id=RESUME_ID, messages=None, **fields):
+        chat = {
+            "format": chat_store.FORMAT, "version": 1, "id": chat_id, "title": OLD_SPANISH[:20], "created": "2025-01-02T03:04:05Z",
+            "updated": "2025-01-02T03:05:30Z", "source": "browser", "model": "old-model", "language": "es",
+            "settings": {"temperature": 0.7}, "replay_of": None,
+            "messages": json.loads(json.dumps(self.OLD if messages is None else messages)), "x_future": {"keep": ["me"]},
+        }
+        chat.update(fields)
+        return self.write_raw(chat)
+
+    def bytes_of(self, chat_id=RESUME_ID):
+        return self.path(chat_id).read_bytes()
+
+    def detail(self, chat_id=RESUME_ID):
+        status, _, body = self.request("GET", f"/api/chats/{chat_id}")
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def payload(self, detail, prompt, turn, **extra):
+        return {
+            "prompt": prompt, "chat": detail["id"], "turn": turn, "revision": detail["revision"],
+            "history": self.page_history(detail), **extra,
+        }
+
+    def send(self, payload, chunks=("ok",), error=None, args=None, hook=None):
+        """Post a chat request and return (events, the messages that went to the model, one list per call)."""
+        calls = []
+
+        def stream(_args, messages, **__):
+            calls.append(messages)
+            if hook:
+                hook()
+            yield from chunks
+            if error:
+                raise error
+
+        with patch("browser_chat.stream_reply", side_effect=stream):
+            status, _, content = self.request("POST", "/api/chat", payload, args)
+        self.assertEqual(status, 200)
+        return [json.loads(line) for line in content.splitlines()], calls
+
+    def assert_refused(self, events, calls, *private):
+        """A conflict that reached no model, streamed no text and carried none of the chat's words."""
+        self.assertEqual(calls, [])
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0].get("conflict"))
+        self.assertEqual(set(events[0]), {"error", "conflict"})
+        for text in private:
+            self.assertNotIn(text, json.dumps(events, ensure_ascii=False))
+
+    def assert_readable(self, chat_id=RESUME_ID):
+        saved = chat_store.load_chat(self.dir, chat_id)  # the v1 reader accepts it
+        self.assertEqual((saved["format"], saved["version"]), (chat_store.FORMAT, 1))
+        self.assertEqual(self.files().count(f"{chat_id}.json"), 1)
+        self.assertFalse([name for name in self.files() if name.endswith(".tmp")])
+        return saved
+
+    def test_reopening_and_appending_keeps_every_old_message_and_its_metadata(self):
+        self.seed()
+        before = self.bytes_of()
+        detail = self.detail()
+        self.assertEqual(self.bytes_of(), before)  # reading is not writing
+        self.assertEqual(detail["revision"], chat_store.revision(chat_store.load_chat(self.dir, RESUME_ID)))
+        old = json.loads(json.dumps(self.OLD))
+        events, calls = self.send(self.payload(detail, "Ahora cuéntame algo más en inglés.", "new-1"))
+        self.assertEqual(len(calls), 1)
+        saved = self.assert_readable()
+        self.assertEqual(saved["messages"][:4], old)  # every field, known or not
+        text = self.path().read_text(encoding="utf-8")
+        listing = json.dumps({"m": old}, ensure_ascii=False, indent=1)
+        self.assertIn(listing[len('{\n "m": '):-len("\n ]\n}")], text)  # the old messages' own text, character for character
+        self.assertEqual([(m["role"], m["content"]) for m in saved["messages"][4:]], [("user", "Ahora cuéntame algo más en inglés."), ("assistant", "ok")])
+        self.assertEqual(saved["messages"][4]["turn"], "new-1")
+        self.assertEqual(len(saved["messages"]), 6)
+        self.assertEqual(events[-1], {"done": True, "chat": RESUME_ID, "revision": chat_store.revision(saved)})
+        others = {key: value for key, value in saved.items() if key not in ("messages", "updated")}
+        expected = json.loads(before.decode("utf-8"))
+        self.assertEqual(others, {key: value for key, value in expected.items() if key not in ("messages", "updated")})
+        # The next turn rides on the revision the done event gave, with no new read, and is appended once.
+        second = {
+            "prompt": "Gracias.", "chat": RESUME_ID, "turn": "new-2", "revision": events[-1]["revision"],
+            "history": self.page_history(saved),
+        }
+        again, _ = self.send(second)
+        self.assertTrue(again[-1]["done"])
+        saved = self.assert_readable()
+        self.assertEqual([m["content"] for m in saved["messages"][4:]], ["Ahora cuéntame algo más en inglés.", "ok", "Gracias.", "ok"])
+        self.assertEqual(saved["messages"][:4], old)
+
+    def test_two_chats_with_the_same_title_never_touch_each_other(self):
+        other = "20250102-030405-fedcba"
+        self.seed()
+        self.seed(other, messages=[
+            self.OLD[0], {**self.OLD[1], "content": "Otra respuesta, otro archivo."}, *self.OLD[2:],
+        ], title=OLD_SPANISH[:20])
+        self.assertEqual(self.detail()["title"], self.detail(other)["title"])
+        first_a, first_b = self.bytes_of(), self.bytes_of(other)
+        events, _ = self.send(self.payload(self.detail(), "Solo para A.", "a-1"))
+        self.assertTrue(events[-1]["done"])
+        self.assertEqual(self.bytes_of(other), first_b)
+        self.assertNotEqual(self.bytes_of(), first_a)
+        after_a = self.bytes_of()
+        events, _ = self.send(self.payload(self.detail(other), "Solo para B.", "b-1"))
+        self.assertTrue(events[-1]["done"])
+        self.assertEqual(self.bytes_of(), after_a)
+        self.assertEqual([m["content"] for m in self.assert_readable(other)["messages"][4:]], ["Solo para B.", "ok"])
+        # One chat's history and revision never unlock the other chat.
+        a, b = self.detail(), self.detail(other)
+        after_b = self.bytes_of(other)
+        for sent in (
+            {**self.payload(a, "Cruzado", "x-1"), "chat": other},
+            {**self.payload(b, "Cruzado", "x-2"), "chat": RESUME_ID},
+            {**self.payload(a, "Cruzado", "x-3"), "chat": other, "revision": b["revision"]},
+        ):
+            with self.subTest(sent=sent["turn"]):
+                events, calls = self.send(sent)
+                self.assert_refused(events, calls, "Otra respuesta", "Solo para A", "Solo para B")
+        self.assertEqual((self.bytes_of(), self.bytes_of(other)), (after_a, after_b))
+
+    def test_a_stale_revision_conflicts_with_no_write_no_model_call_and_no_context(self):
+        self.seed()
+        stale = self.detail()
+        tab = chat_store.load_chat(self.dir, RESUME_ID)
+        chat_store.add_turn(tab, "Otra pestaña", "Respuesta de la otra pestaña.", turn_id="tab-2")
+        chat_store.save_chat(self.dir, tab)
+        before = self.bytes_of()
+        for prompt in ("Hola de nuevo.", "what's my name?", "How many letters?"):  # the last two are answered without the model
+            with self.subTest(prompt=prompt):
+                events, calls = self.send(self.payload(stale, prompt, f"s-{len(prompt)}"))
+                self.assert_refused(events, calls, "Otra pestaña", "Respuesta de la otra", "Madrid", "长城")
+        events, calls = self.send(self.payload(stale, "Con compactación.", "s-c"), args=self.args(compact=True))
+        self.assert_refused(events, calls, "Madrid")
+        self.assertEqual(self.bytes_of(), before)
+        # After reading again, the same page can send.
+        fresh = self.detail()
+        self.assertTrue(self.send(self.payload(fresh, "Hola de nuevo.", "s-ok"))[0][-1]["done"])
+
+    def test_a_revision_alone_catches_a_change_the_pages_history_cannot_show(self):
+        self.seed()
+        stale = self.detail()
+        changed = json.loads(self.bytes_of())
+        changed["title"] = "Renamed elsewhere"
+        changed["messages"][1]["time"] = "2025-02-02T00:00:00Z"
+        self.write_raw(changed)
+        before = self.bytes_of()
+        events, calls = self.send(self.payload(stale, "Mismos mensajes.", "rev-1"))  # its history still matches the messages
+        self.assert_refused(events, calls, "Madrid")
+        self.assertEqual(self.bytes_of(), before)
+
+    def test_a_deleted_or_missing_chat_conflicts_and_is_not_recreated(self):
+        self.seed()
+        detail = self.detail()
+        status, _, content = self.request("DELETE", f"/api/chats/{RESUME_ID}")
+        self.assertEqual((status, json.loads(content)), (200, {"deleted": True}))
+        tombstone = self.bytes_of()
+        events, calls = self.send(self.payload(detail, "¿Sigues ahí?", "d-1"))
+        self.assert_refused(events, calls, "Madrid")
+        self.assertEqual(self.bytes_of(), tombstone)
+        self.assertEqual(self.files(), [f"{RESUME_ID}.json"])
+        # A page that believes the chat is new does not bring a deleted id back either.
+        events, calls = self.send({"prompt": "¿Sigues ahí?", "chat": RESUME_ID, "turn": "d-2", "revision": None, "history": []})
+        self.assert_refused(events, calls)
+        self.assertEqual(self.bytes_of(), tombstone)
+        # A file removed by hand: conflict, and it stays gone.
+        gone = "20250102-030405-111111"
+        self.seed(gone)
+        detail = self.detail(gone)
+        self.path(gone).unlink()
+        events, calls = self.send(self.payload(detail, "¿Sigues ahí?", "d-3"))
+        self.assert_refused(events, calls, "Madrid")
+        self.assertEqual(self.files(), [f"{RESUME_ID}.json"])
+
+    def test_a_chat_deleted_or_removed_while_the_reply_streams_is_not_recreated(self):
+        for how in ("deleted", "removed"):
+            with self.subTest(how=how):
+                chat_id = {"deleted": "20250102-030405-222222", "removed": "20250102-030405-333333"}[how]
+                self.seed(chat_id)
+
+                def lose_the_chat():
+                    if how == "deleted":
+                        chat_store.delete_chat(self.dir, chat_id)
+                    else:
+                        self.path(chat_id).unlink()
+
+                events, calls = self.send(self.payload(self.detail(chat_id), "Una más.", f"g-{how}"), hook=lose_the_chat)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(events[-1].get("conflict"))
+                self.assertFalse([e for e in events if "done" in e])
+                if how == "deleted":
+                    self.assertEqual(json.loads(self.bytes_of(chat_id)), {"format": chat_store.FORMAT, "version": 1, "id": chat_id, "deleted": True})
+                else:
+                    self.assertNotIn(f"{chat_id}.json", self.files())
+
+    def test_a_turn_id_that_was_already_saved_never_makes_a_second_pair(self):
+        self.seed()
+        detail = self.detail()
+        first = self.payload(detail, "Primera.", "dup-1")
+        events, _ = self.send(first)
+        self.assertTrue(events[-1]["done"])
+        saved = self.assert_readable()
+        after = self.bytes_of()
+        # The same request again, with the revision it was built on.
+        events, calls = self.send(first)
+        self.assert_refused(events, calls, "Madrid")
+        # The same turn and prompt after the page read the chat again: the turn is complete, not replaceable.
+        fresh = self.detail()
+        events, calls = self.send(self.payload(fresh, "Primera.", "dup-1"))
+        self.assert_refused(events, calls)
+        events, calls = self.send(self.payload(fresh, "Otra cosa.", "dup-1"))
+        self.assert_refused(events, calls)
+        # A turn id from an older exchange, reused with a new prompt, or with its own prompt.
+        for turn, prompt in (("old-turn-2", "Un mensaje nuevo."), ("old-turn-2", OLD_CHINESE), ("dup-1", OLD_SPANISH)):
+            with self.subTest(turn=turn, prompt=prompt[:6]):
+                events, calls = self.send(self.payload(fresh, prompt, turn))
+                self.assert_refused(events, calls)
+        self.assertEqual(self.bytes_of(), after)
+        self.assertEqual(len(saved["messages"]), 6)
+
+    def test_two_sends_of_one_turn_at_once_save_one_pair(self):
+        self.seed()
+        sent = self.payload(self.detail(), "Doble clic.", "twice")
+        racing = []
+        events, calls = self.send(sent, hook=lambda: racing.append(self.send(sent, chunks=("second",))))
+        self.assertEqual(len(calls), 1)
+        inner_events, inner_calls = racing[0]
+        self.assertEqual(len(inner_calls), 1)  # both read the same revision, so both generated
+        self.assertTrue(inner_events[-1].get("done"))
+        self.assertTrue(events[-1].get("conflict"))  # the slower one finds the chat changed, and saves nothing
+        saved = self.assert_readable()
+        self.assertEqual([m["content"] for m in saved["messages"][4:]], ["Doble clic.", "second"])
+        self.assertEqual([m.get("turn") for m in saved["messages"][::2]].count("twice"), 1)
+
+    def test_a_lost_acknowledgment_conflicts_and_the_reloaded_chat_continues(self):
+        self.seed()
+        page = self.detail()
+        events, _ = self.send(self.payload(page, "Se pierde el aviso.", "lost-1"))
+        self.assertTrue(events[-1]["done"])  # saved, but the page never saw this event
+        saved_bytes = self.bytes_of()
+        saved = chat_store.load_chat(self.dir, RESUME_ID)
+        self.assertNotEqual(chat_store.revision(saved), page["revision"])
+        # The page retries the same turn with the revision and history it still holds.
+        events, calls = self.send(self.payload(page, "Se pierde el aviso.", "lost-1"))
+        self.assert_refused(events, calls)
+        # The page's history matches the file, but the revision is the old one.
+        events, calls = self.send({**self.payload(page, "Se pierde el aviso.", "lost-1"), "history": self.page_history(saved)})
+        self.assert_refused(events, calls)
+        self.assertEqual(self.bytes_of(), saved_bytes)
+        # It reads the chat again, sees the reply, and sends the next turn.
+        reread = self.detail()
+        self.assertEqual(reread["messages"][-2]["content"], "Se pierde el aviso.")
+        events, _ = self.send(self.payload(reread, "Y ahora la siguiente.", "lost-2"))
+        self.assertTrue(events[-1]["done"])
+        contents = [m["content"] for m in self.assert_readable()["messages"][4:]]
+        self.assertEqual(contents, ["Se pierde el aviso.", "ok", "Y ahora la siguiente.", "ok"])
+
+    def test_a_saved_cut_off_reply_is_finished_by_a_new_turn_and_never_replaced(self):
+        chat_id = "20250102-030405-444444"
+        cut = {"prompt": "请讲一个长故事。", "chat": chat_id, "turn": "cut-1", "revision": None, "history": []}
+        events, _ = self.send(cut, chunks=("很久以前，", "有一座山"), error=ReplyTruncated("limit"))
+        self.assertTrue(events[-1]["truncated"])
+        original = chat_store.load_chat(self.dir, chat_id)["messages"]
+        self.assertEqual(original[1], {**original[1], "content": "很久以前，有一座山", "truncated": True})
+        before = self.bytes_of(chat_id)
+        page = self.detail(chat_id)  # reopened later
+        # Replacing it by its historical id without a continuation, or with the wrong one, is refused.
+        replacing = [
+            self.payload(page, "请讲一个长故事。", "cut-1"),
+            {**self.payload(page, "请讲一个长故事。", "cut-1"), "history": []},
+            self.payload(page, "请讲一个长故事。", "cut-1", partial="完全不同的开头"),
+            {**self.payload(page, "请讲一个长故事。", "cut-1", partial="很久以前，有一座山"), "history": self.page_history(page)},
+            self.payload(page, "另一个问题。", "cut-1", partial="很久以前，有一座山"),
+        ]
+        for i, sent in enumerate(replacing):
+            with self.subTest(attempt=i):
+                events, calls = self.send(sent)
+                self.assert_refused(events, calls)
+        self.assertEqual(self.bytes_of(chat_id), before)
+        # A follow-up with a fresh id is a new pair after it.
+        events, calls = self.send(self.payload(page, "请继续。", "cut-2"), chunks=("后来，",))
+        self.assertEqual(len(calls), 1)
+        saved = self.assert_readable(chat_id)
+        self.assertEqual(saved["messages"][:2], original)
+        self.assertTrue(saved["messages"][1]["truncated"])
+        self.assertEqual([(m["content"], m.get("truncated")) for m in saved["messages"][2:]], [("请继续。", None), ("后来，", False)])
+        # The old turn is no longer the latest, so even a matching continuation cannot replace it.
+        later = self.detail(chat_id)
+        events, calls = self.send(self.payload(later, "请讲一个长故事。", "cut-1", partial="很久以前，有一座山"))
+        self.assert_refused(events, calls)
+        self.assertEqual(self.assert_readable(chat_id)["messages"][:2], original)
+
+    def test_history_that_differs_from_the_saved_messages_conflicts_before_any_model_call(self):
+        self.seed()
+        page = self.detail()
+        full = self.page_history(page)
+        edited = [dict(m) for m in full]
+        edited[3] = {**edited[3], "content": "长城是中国古代的军事防御工程！"}
+        before = self.bytes_of()
+        wrong = {
+            "edited": {"history": edited},
+            "dropped pair": {"history": full[:-2]},
+            "extra pair": {"history": [*full, {"role": "user", "content": "Fantasma"}, {"role": "assistant", "content": "Eco"}]},
+            "empty": {"history": []},
+            "offset of a full history": {"history": full, "history_offset": 2},
+            "offset past the end": {"history": full[2:], "history_offset": 4},
+            "offset with edited tail": {"history": [full[2], {**full[3], "content": "otra"}], "history_offset": 2},
+            "offset with the head": {"history": full[:2], "history_offset": 2},
+            "name shortcut over a different history": {
+                "prompt": "what's my name?", "history": [{"role": "user", "content": "My name is Riley."}, {"role": "assistant", "content": "ok"}],
+            },
+        }
+        for name, change in wrong.items():
+            with self.subTest(name):
+                events, calls = self.send({**self.payload(page, "Hola.", "h-1"), **change})
+                self.assert_refused(events, calls, "Madrid", "长城")
+        for bad in (1, 3, -2, True, "2", 2.0):  # not a whole number of exchanges
+            with self.subTest(offset=bad):
+                events, calls = self.send({**self.payload(page, "Hola.", "h-2"), "history": full[2:], "history_offset": bad})
+                self.assertEqual(calls, [])
+                self.assertEqual([list(e) for e in events], [["error"]])
+        self.assertEqual(self.bytes_of(), before)
+
+    def test_an_offset_history_that_matches_the_saved_tail_is_accepted(self):
+        self.seed()
+        page = self.detail()
+        events, calls = self.send({**self.payload(page, "Hola.", "o-1"), "history": self.page_history(page)[2:], "history_offset": 2})
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(events[-1]["done"])
+        saved = self.assert_readable()
+        self.assertEqual(saved["messages"][:4], json.loads(json.dumps(self.OLD)))
+        self.assertEqual([m["content"] for m in saved["messages"][4:]], ["Hola.", "ok"])
+
+    def test_a_terminal_or_sourceless_chat_is_not_resumed_as_a_browser_chat(self):
+        private = "palabras privadas de la terminal"
+        cases = {}
+        cases["terminal"] = self.seed("20250102-030405-555555", source="terminal", title=private)
+        cases["sourceless"] = self.seed("20250102-030405-666666", title=private)
+        raw = json.loads(self.bytes_of(cases["sourceless"]))
+        del raw["source"]
+        self.write_raw(raw)
+        cases["empty source"] = self.seed("20250102-030405-777777", source="", title=private)
+        for name, chat_id in cases.items():
+            with self.subTest(name):
+                before = self.bytes_of(chat_id)
+                raw = json.loads(before)
+                right = {
+                    "prompt": "Sigue.", "chat": chat_id, "turn": f"t-{name[:3]}", "revision": chat_store.revision(raw),
+                    "history": [{"role": m["role"], "content": m["content"]} for m in raw["messages"]],
+                }
+                events, calls = self.send(right)  # even a correct hash and history do not unlock it
+                self.assert_refused(events, calls, "Madrid", private)
+                events, calls = self.send({**right, "revision": None, "history": []})
+                self.assert_refused(events, calls, "Madrid", private)
+                self.assertEqual(self.bytes_of(chat_id), before)
+        self.assertEqual(len(self.files()), 3)
+
+    def test_a_failed_write_after_streamed_text_reports_an_error_and_changes_nothing(self):
+        self.seed()
+        page = self.detail()
+        before = self.bytes_of()
+        sent = self.payload(page, "Esto no se guarda.", "fail-1")
+        breakers = {
+            "replace": patch("chat_store.os.replace", side_effect=OSError("disk full")),
+            "save": patch("chat_store.save_chat", side_effect=OSError("disk full")),
+        }
+        for name, breaker in breakers.items():
+            with self.subTest(name), redirect_stderr(io.StringIO()), breaker:
+                events, calls = self.send(sent, chunks=("Texto ", "ya enviado."))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual([e["text"] for e in events[:-1]], ["Texto ", "ya enviado."])
+                self.assertEqual(set(events[-1]), {"error"})
+                self.assertNotIn("Madrid", json.dumps(events, ensure_ascii=False))
+                self.assertEqual(self.bytes_of(), before)
+                self.assertEqual(self.files(), [f"{RESUME_ID}.json"])  # no half file left beside it
+        # Nothing was held back: the same request, once the folder works, is saved once.
+        events, _ = self.send(sent)
+        self.assertTrue(events[-1]["done"])
+        saved = self.assert_readable()
+        self.assertEqual([m["content"] for m in saved["messages"][4:]], ["Esto no se guarda.", "ok"])
+
+    def test_resumed_chats_stay_readable_by_the_v1_reader_and_in_english(self):
+        # A chat this server made, reopened and continued several times.
+        chat_id = "20250102-030405-888888"
+        events, _ = self.send({"prompt": "Hello", "chat": chat_id, "turn": "r-0", "revision": None, "history": []})
+        for n in range(1, 4):
+            page = self.detail(chat_id)
+            events, _ = self.send(self.payload(page, f"Turn {n}", f"r-{n}"), chunks=(f"Reply {n}",))
+            self.assertTrue(events[-1]["done"])
+        saved = self.assert_readable(chat_id)
+        self.assertEqual((saved["language"], saved["source"], len(saved["messages"])), ("en", "browser", 8))
+        known = {"role", "content", "time", "turn", "lookup", "truncated"}
+        self.assertTrue(all(set(m) <= known and "language" not in m for m in saved["messages"]))
+        self.assertEqual(
+            set(saved), {"format", "version", "id", "title", "created", "updated", "source", "model", "language", "settings", "replay_of", "messages"},
+        )
+        self.assertEqual(events[-1]["revision"], chat_store.revision(saved))
+        # An older Spanish chat keeps the language it was saved with and its extra fields, and is still one v1 file.
+        self.seed()
+        self.send(self.payload(self.detail(), "Hola.", "r-es"))
+        old = self.assert_readable()
+        self.assertEqual((old["language"], old["x_future"]), ("es", {"keep": ["me"]}))
+        self.assertEqual(old["version"], 1)
+        self.assertEqual(sorted(self.files()), [f"{chat_id}.json", f"{RESUME_ID}.json"])
+
+    def test_the_folder_lock_is_free_while_a_resumed_turn_generates_and_another_tab_can_save(self):
+        self.seed()
+        outcome = []
+
+        def other_tab():
+            def save():
+                with chat_store.locked(self.dir):
+                    tab = chat_store.load_chat(self.dir, RESUME_ID)
+                    chat_store.add_turn(tab, "Otra pestaña", "Respuesta de la otra pestaña.", turn_id="tab-9")
+                    chat_store.save_chat(self.dir, tab)
+                outcome.append("saved")
+
+            thread = threading.Thread(target=save, daemon=True)
+            thread.start()
+            thread.join(10)
+            outcome.append("free" if not thread.is_alive() else "held")
+
+        events, calls = self.send(self.payload(self.detail(), "Mientras tanto.", "lock-1"), hook=other_tab)
+        self.assertEqual(outcome, ["saved", "free"])  # the lock was not held while the reply streamed
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(events[-1].get("conflict"))  # this reply was built on a revision the other tab changed
+        saved = self.assert_readable()
+        self.assertEqual([m["content"] for m in saved["messages"][4:]], ["Otra pestaña", "Respuesta de la otra pestaña."])
+        self.assertEqual(saved["messages"][:4], json.loads(json.dumps(self.OLD)))
 
 
 class CommandLineTests(TempDirTests):

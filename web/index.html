@@ -30,12 +30,21 @@
       <div class="welcome" id="welcome">How can I help?</div>
     </div>
     <footer>
+      <section class="conflict-panel" id="conflict-panel" aria-label="Chat recovery" hidden>
+        <button class="message-action" id="reload-chat" type="button">Reload this chat</button>
+        <button class="message-action" id="copy-message" type="button">Copy my message</button>
+        <textarea id="copy-text" rows="3" aria-label="Message and draft to copy" readonly hidden></textarea>
+        <details id="unsaved-exchange" hidden>
+          <summary>Unsaved exchange</summary>
+          <p id="unsaved-prompt"></p>
+          <p id="unsaved-answer"></p>
+        </details>
+      </section>
       <form class="composer" id="composer">
         <textarea rows="1" maxlength="30000" id="message" aria-label="Message CsoulGPT" placeholder="Message CsoulGPT"></textarea>
         <button class="lookup" id="lookup" type="button" title="Checking offline lookup availability" disabled>Look it up</button>
         <button class="send" type="submit" aria-label="Send message" disabled><span aria-hidden="true">↑</span></button>
       </form>
-      <div class="note" id="read-only-reason" hidden>Resuming saved chats is coming next.</div>
       <div class="note" id="status" role="status">
         <span id="status-text"></span>
         <button class="message-action" id="detail-retry" type="button" hidden>Retry</button>

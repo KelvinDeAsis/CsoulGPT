@@ -6,7 +6,7 @@ This is the full guide to the browser app and the command line. For setup, see t
 
 Start the app with `./Start-CsoulGPT.cmd` or `python .\main.py web`.
 
-The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. The chat list in the sidebar belongs to the open tab and is cleared when it is refreshed or closed. Finished replies are also saved to disk unless the app was started with `--no-save`; see [Saved chats](#saved-chats).
+The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. Reopen saved browser chats from the sidebar after a refresh or restart. In-progress replies and drafts stay in the open tab. [Saved chats](#saved-chats)
 
 Select **Look it up** beside Send to search the optional [offline knowledge pack](../README.md#offline-knowledge) with your draft. Enter and Send still start a normal reply. The button is disabled while a reply is running, when the draft is empty, or when the pack is unavailable. Its tooltip explains pack errors. The source note appears as plain text under the reply. Retry and Continue keep the lookup.
 
@@ -234,7 +234,7 @@ Each user message keeps whether it was a lookup. The chat's `language` is always
 
 ### Where they live
 
-Chats go in the `chats` folder next to the app. Git ignores it. To use another folder, set `CSOULGPT_CHATS` or pass `--chats PATH` to `chat`, `web` or `chats`. The flag wins over the variable.
+Each installation uses its own `chats` folder next to the app by default. Git ignores it. To use another folder, set `CSOULGPT_CHATS` or pass `--chats PATH` to `chat`, `web` or `chats`. The flag wins over the variable.
 
 ```powershell
 $env:CSOULGPT_CHATS = "D:\my-chats"
@@ -300,19 +300,19 @@ When the saved lines run out, the chat continues from the keyboard. The replay i
 
 ### Browser
 
-Each browser chat gets one file. The page sends a new chat ID with a null revision, then sends the opaque revision received with each successful save. The server checks the chat's source, revision, history suffix and turn ID before using the history. It checks the revision again under the save lock. A missing or mismatched saved reply blocks further writes from that page's chat and leaves its visible text available to copy. This can also happen if a reply was saved just before its last event was lost. Select **New chat** to keep chatting.
+Select a saved browser chat in the sidebar to read it and keep chatting after a refresh or restart. View terminal chats with the `chats` command. When saving is off, the sidebar tells you earlier chats are hidden.
 
-Replies are saved when they finish, or when they reach the token limit with some text. **Continue** can extend the latest matching saved reply that reached the limit, keeping its existing text. **Retry** can submit a turn that failed or stopped before it saved. A new prompt uses previously acknowledged exchanges. A stop or write error can leave visible text that has yet to become part of the saved conversation.
+Replies are saved when they finish or when they reach the token limit with some text. **Finish this answer** sends a new follow-up for a reopened cut-off reply and keeps the original answer. **Continue** and **Retry** are available for replies generated in the current tab.
 
-The local server has three endpoints for saved chats. They are only for the local page. The two `GET` requests check the Host header, as the page's other `GET` requests do. `DELETE` checks both Host and Origin, as `POST /api/chat` does.
+If another tab changed the saved chat, **Reload this chat** loads the current saved messages and keeps your draft in the composer. **Copy my message** copies the failed prompt and draft, or selects the text for manual copying. The page waits for you to send another message. If the chat was deleted, your message and draft stay available to copy.
+
+The browser sends the saved chat's revision, history and turn ID with each message. The server checks them before replying and checks the revision again under the save lock. The local server's saved-chat `GET` endpoints check the Host header. `DELETE` checks both Host and Origin, as `POST /api/chat` does.
 
 | Request | Result |
 | --- | --- |
 | `GET /api/chats` | `{"saving": true, "chats": [...]}` with the same summaries as `chats list`. `saving` is `false` and the list is empty when `--no-save` is used. |
 | `GET /api/chats/<id>` | The chat data plus its current revision. 404 if there is none or saving is off. |
 | `DELETE /api/chats/<id>` | `{"deleted": true}`, or `false` if there was no such chat. 404 for a malformed id or when saving is off. |
-
-The page has no history panel yet.
 
 ### Privacy
 
@@ -325,5 +325,5 @@ Chat files stay on this computer. Your messages go to the configured Ollama serv
 - A chat deleted while it is still open is not saved again. The terminal says so once; type `/reset` to start a new saved chat. In the browser, select **New chat**. Saves and deletes take turns through a lock file, `chats/.lock`, so this also holds when the terminal, the browser and the `chats` command run at once. A delete that fails or is interrupted leaves the chat as it was. A save that is killed halfway can leave a `<id>.<random>.tmp` file; a later save removes it once no program has it open. A delete removes that chat's leftovers too, and if another program has one open, the delete fails and leaves the chat as it was, so you can try again.
 - `chats delete` and `DELETE /api/chats/<id>` refuse a file that is not a saved chat, even when its name looks like one.
 - The app has no search inside chats, no renaming, no export and no encryption.
-- If you press Stop just as the reply is being written to disk, the reply may already have been saved. The next request can report a conflict because the page did not receive the new revision.
+- If a stream ends before the last event arrives, the page checks the saved chat for that reply before offering another attempt.
 - If a save fails, the app prints one warning to stderr. In the terminal the chat stays in memory and the next successful save writes all of it. In the browser the error appears with the unsaved text. Retry can finish the turn once the folder is writable and the saved revision still matches.
