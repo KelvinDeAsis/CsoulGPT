@@ -48,6 +48,8 @@ def chat(args):
     # With compaction, the whole conversation is kept and older messages are summarized when they no longer fit;
     # without it (--no-compact), what was sent is what is kept, as before.
     compact = getattr(args, "compact", False)
+    # Summaries made in memory belong to this conversation only: a new chat, /reset or replay never reuses them.
+    cache_scope = object()
 
     def read_line(label):  # saved chat lines first, then the keyboard
         line = next(replay, None)
@@ -87,6 +89,7 @@ def chat(args):
             elif prompt == "/reset":
                 history.clear()
                 pending, trimmed = None, False
+                cache_scope = object()
                 if recorder:
                     recorder.start_over()
                 print("Conversation reset.")
@@ -141,6 +144,7 @@ def chat(args):
                 saved = recorder.chat if recorder is not None and recorder.chat is not None else None
                 memory = compaction.prepare(
                     history, 0, args=args, on_status=lambda status: print(COMPACTING_NOTICE, flush=True),
+                    cache_scope=cache_scope,
                     store_summaries=compaction.stored_summaries(saved, args.model, chat_store.valid_summaries) if saved else (),
                 )
             if passages is None:

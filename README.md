@@ -140,8 +140,10 @@ In the browser, select **Look it up** beside Send. In the terminal, type `/looku
 Terminal and browser chats are saved as small JSON files in `chats/` next to the app. Git ignores the folder, and the files never leave the computer.
 
 - Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records whether it was a lookup.
-- The browser checks that the conversation still matches the saved chat before using its history or writing a reply. After a conflict, the page keeps the visible text and **New chat** starts a fresh thread.
-- Use `CSOULGPT_CHATS` or `--chats PATH` to keep them elsewhere. `--no-save` turns saving off for a session.
+- Reopen and continue browser chats from the sidebar after a refresh or restart. Terminal chats are available through the CLI.
+- **Finish this answer** sends a follow-up from a reopened cut-off reply and keeps the original answer in the chat.
+- If the saved chat changed, use **Copy my message** to recover your prompt and draft. **Reload this chat** loads the saved messages and keeps your draft in the composer.
+- Each installation uses its own chat folder by default. Use `CSOULGPT_CHATS` or `--chats PATH` to choose a folder. `--no-save` turns saving off for a session.
 - One-shot `--prompt` and `--stdin` runs never save.
 - In a long chat, summaries of older messages go in a separate `summaries` field. The messages are never changed. `--no-compact` turns summarizing off; see [Long chats](docs/usage.md#long-chats).
 - `python -B main.py chats list`, `chats show <id>` and `chats delete <id>` manage them. `python -B main.py chat --replay <id>` sends a saved chat's messages again.

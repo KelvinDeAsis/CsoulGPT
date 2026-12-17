@@ -1,6 +1,6 @@
 # PR 3 · Reopen saved browser conversations
 
-Status: Draft · Scope size: balanced proposal · `feat/browser-history` · after PR 2 sync
+Status: Built (PR 36, awaiting merge) · Scope size: balanced proposal · `feat/browser-history` · after PR 2 sync
 
 ## For Kelvin's approval (plain language)
 
@@ -36,9 +36,11 @@ Test corrupted siblings, invalid summaries, missing storage, unreadable folder v
 
 | # | Slice and file owners | Done check | Status | Commit |
 |---|---|---|---|---|
-| 1 | A · `browser_chat.py`, `chat_store.py`, `main.py`, `csoulgpt/terminal.py`, `csoulgpt/compaction.py`, `test_compaction.py`, `test_chat_store.py`, `test_local_chat.py`. B · `web/chat.js`, `web/index.html`, `web/chat.css`, `web/markdown.test.js` | Seeded read-only sidebar and detail survive restart, opt-out, failed reads and rapid switching. Cache isolation passes before enabling resume | todo | — |
-| 2 | A and B · same respective files. B and lead · common docs and delivery | Safe resume, truncation, conflict recovery and stored-prefix assertions pass in both installations' isolated launch tests | todo | — |
+| 1 | A · `browser_chat.py`, `chat_store.py`, `main.py`, `csoulgpt/terminal.py`, `csoulgpt/compaction.py`, `test_compaction.py`, `test_chat_store.py`, `test_local_chat.py`. B · `web/chat.js`, `web/index.html`, `web/chat.css`, `web/markdown.test.js` | Seeded read-only sidebar and detail survive restart, opt-out, failed reads and rapid switching. Cache isolation passes before enabling resume | done | 52c33cd, a1eb454 |
+| 2 | A and B · same respective files. B and lead · common docs and delivery | Safe resume, truncation, conflict recovery and stored-prefix assertions pass in both installations' isolated launch tests | done | 21cf954 |
 
 ## Revisions
 
 2026-12-15 · Visibility, restored partials and conflict behavior await approval.
+
+2026-12-17 · Built at the recommended choices with the advisor's changes (see decisions.md). Audit round 1 and 2 findings fixed; the saved-reply language label is omitted rather than guessed.

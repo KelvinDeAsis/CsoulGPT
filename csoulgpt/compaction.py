@@ -569,14 +569,21 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     number) that come before it in the whole chat. Returns None when args.compact is false. store_summaries are
     the Summary objects a saved chat holds. cancelled is asked before each model call; once it is true,
     nothing is cached and ReplyCancelled is raised. on_status("compacting") is called once, before the first
-    wait for a summary. cache_scope separates in-memory entries without changing their on-disk keys.
+    wait for a summary. cache_scope separates in-memory entries without changing their on-disk keys: one
+    chat or session passes one scope object, and its entries are never seen under another. Without a
+    compaction_cache on args, a call with no scope gets a scope of its own, so it reuses nothing.
     A summary the model cannot make (Ollama unreachable) is skipped without caching, so the turn goes on
     without it; the reply's own request reports the problem.
     """
     if not getattr(args, "compact", False):
         return None
     cache = getattr(args, "compaction_cache", None)
-    cache = DEFAULT_CACHE if cache is None else cache
+    if cache is None:
+        # The shared cache is only for callers that name their own scope. With none, this call gets a scope
+        # nobody else can name, so identical chunks of two chats or sessions never hand each other a summary.
+        cache = DEFAULT_CACHE
+        if cache_scope is None:
+            cache_scope = object()
     summarizer = summarizer or getattr(args, "summarizer", None) or ollama_summarizer
     model = args.model
     base = offset // 2

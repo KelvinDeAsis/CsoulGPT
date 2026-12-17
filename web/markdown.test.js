@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {parseReply} = require('./markdown.js');
 const {buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES} = require('./chat.js');
+const {chatRowLabels, mergeChatRows, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail} = require('./chat.js');
+const {buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn, savedTurnIsBehind} = require('./chat.js');
 
 const text = text => ({type: 'text', text});
 const code = text => ({type: 'code', text});
@@ -323,4 +325,177 @@ test('keeps very deep nesting as plain text instead of exhausting the stack', ()
   assert.ok(block.inline[0].text.endsWith('deep'));
   const list = Array.from({length: 3000}, (_, level) => ' '.repeat(level * 2) + '- item').join('\n');
   assert.doesNotThrow(() => parseReply(list));
+});
+
+const savedRow = (id, updated, source = 'browser', title = 'Same title') => ({id, title, updated, source});
+
+test('lists only browser chats, newest first with descending id for ties', () => {
+  const older = savedRow('20261215-090000-aaaaaa', '2026-12-15T09:00:00Z');
+  const sameTime = savedRow('20261216-090000-bbbbbb', '2026-12-16T09:00:00Z');
+  const newerId = savedRow('20261216-090000-cccccc', '2026-12-16T09:00:00Z');
+  const terminal = savedRow('20261217-090000-dddddd', '2026-12-17T09:00:00Z', 'terminal');
+  assert.deepEqual(mergeChatRows([older, sameTime, terminal, newerId], []), [newerId, sameTime, older]);
+});
+
+test('distinguishes matching titles by displayed date and then id suffix', () => {
+  const rows = [
+    savedRow('20261215-090000-aaaaaa', '2026-12-15T09:00:00Z'),
+    savedRow('20261216-090000-bbbbbb', '2026-12-16T09:00:00Z'),
+    savedRow('20261216-090000-cccccc', '2026-12-16T09:00:00.500Z'),
+    savedRow('20261217-090000-dddddd', '2026-12-17T09:00:00Z', 'browser', 'Unique'),
+  ];
+  const formatTime = new Intl.DateTimeFormat('en-GB', {
+    dateStyle: 'short', timeStyle: 'medium', timeZone: 'UTC',
+  });
+  assert.deepEqual([...chatRowLabels(rows, stamp => formatTime.format(new Date(stamp))).values()], [
+    'Same title · 15/12/2026, 09:00:00',
+    'Same title · 16/12/2026, 09:00:00 · bbbbbb',
+    'Same title · 16/12/2026, 09:00:00 · cccccc',
+    'Unique',
+  ]);
+});
+
+test('uses the full ids when matching titles also share a time and suffix', () => {
+  const updated = '2026-12-16T09:00:00Z';
+  const earlier = savedRow('20261215-090000-aaaaaa', updated);
+  const later = savedRow('20261216-090000-aaaaaa', updated);
+  const labels = chatRowLabels([earlier, later], () => '16/12/2026, 09:00:00');
+  assert.equal(labels.get(earlier.id), 'Same title · 16/12/2026, 09:00:00 · 20261215-090000-aaaaaa');
+  assert.equal(labels.get(later.id), 'Same title · 16/12/2026, 09:00:00 · 20261216-090000-aaaaaa');
+});
+
+test('reconstructs saved pairs with only recorded turn metadata', () => {
+  const messages = [
+    {role: 'user', content: 'Pista', turn: 'turn-1', lookup: true},
+    {role: 'assistant', content: 'Todavía', truncated: true},
+    {role: 'user', content: '继续'},
+    {role: 'assistant', content: '好的'},
+  ];
+  assert.deepEqual(reconstructSavedTurns(messages), [
+    {id: 'turn-1', prompt: 'Pista', answer: 'Todavía', historyAnswer: 'Todavía', truncated: true, lookup: true, saved: true},
+    {id: undefined, prompt: '继续', answer: '好的', historyAnswer: '好的', truncated: false, lookup: false, saved: true},
+  ]);
+});
+
+test('keeps markup literal in saved titles, prompts and parsed answers', () => {
+  const markup = '<img src=x onerror=alert(1)>';
+  const row = savedRow('20261217-090000-aaaaaa', '2026-12-17T09:00:00Z', 'browser', markup);
+  const [turn] = reconstructSavedTurns([{role: 'user', content: markup}, {role: 'assistant', content: markup}]);
+  assert.equal(chatRowLabels([row]).get(row.id), markup);
+  assert.equal(turn.prompt, markup);
+  assert.equal(turn.answer, markup);
+  assert.deepEqual(parseReply(turn.answer), [paragraph(text(markup))]);
+});
+
+test('merges a late list without replacing or dropping live chats', () => {
+  const overlap = savedRow('20261216-090000-bbbbbb', '2026-12-16T09:00:00Z');
+  const historical = savedRow('20261215-090000-aaaaaa', '2026-12-15T09:00:00Z');
+  const live = {...overlap, updated: '2026-12-17T09:00:00Z', chat: {draft: 'Keep this', busy: true}};
+  const draftOnly = {id: '20261216-120000-cccccc', updated: '2026-12-16T12:00:00Z', chat: {draft: 'Unsent'}};
+  const rows = mergeChatRows([overlap, historical], [live, draftOnly]);
+  assert.deepEqual(rows, [live, draftOnly, historical]);
+  assert.strictEqual(rows[0].chat, live.chat);
+});
+
+test('drops a pending open or reload after selecting another chat or reselecting', () => {
+  const saved = {savedId: 'saved'};
+  assert.equal(isCurrentSavedSelection(3, 3, saved, saved), true);
+  assert.equal(isCurrentSavedSelection(3, 3, {...saved}, saved), false);
+  assert.equal(isCurrentSavedSelection(3, 5, saved, saved), false);
+});
+
+test('validates saved detail identity, source and exact revision', () => {
+  const detail = {id: 'saved', source: 'browser', revision: 'aB12'.repeat(16)};
+  assert.equal(isSavedChatDetail(detail, 'saved'), true);
+  assert.equal(isSavedChatDetail(detail, 'other'), false);
+  for (const invalid of [
+    {...detail, source: 'terminal'}, {...detail, revision: 'z'.repeat(64)},
+    {...detail, revision: detail.revision + '\n'}, {...detail, revision: 'a'.repeat(63) + '\n'},
+    {...detail, revision: 0}, null,
+  ]) assert.equal(isSavedChatDetail(invalid, 'saved'), false);
+});
+
+test('builds a resumed append with its revision and the capped saved history', () => {
+  const saved = {
+    revision: 'a'.repeat(64),
+    messages: [...exchange('😀'.repeat(235000)), ...exchange('latest')],
+  };
+  const turn = {id: 'fresh-id', prompt: 'Continue your previous answer.', answer: ''};
+  const chat = {...restoreSavedChat(saved), savedId: 'saved', turns: [...reconstructSavedTurns(saved.messages), turn]};
+  assert.deepEqual(JSON.parse(buildTurnRequest(chat, turn)), {
+    prompt: turn.prompt, history: exchange('latest'), history_offset: 2, partial: null,
+    chat: 'saved', revision: saved.revision, turn: 'fresh-id',
+  });
+});
+
+test('includes even a blank saved reply and excludes unacknowledged turns from history', () => {
+  const blank = [{role: 'user', content: 'old'}, {role: 'assistant', content: ''}];
+  const turn = {id: 'fresh-id', prompt: 'next'};
+  const chat = {turns: [...reconstructSavedTurns(blank), {prompt: 'interrupted', answer: 'unsaved'}, turn]};
+  assert.deepEqual(JSON.parse(buildTurnRequest(chat, turn)).history, blank);
+});
+
+test('offers a finish follow-up only for the last saved cut-off reply', () => {
+  const cutOff = {saved: true, truncated: true};
+  assert.equal(isSavedCutoff(cutOff, cutOff), true);
+  assert.equal(isSavedCutoff(cutOff, {...cutOff}), false);
+  for (const turn of [{saved: true, truncated: false}, {truncated: true}]) {
+    assert.equal(isSavedCutoff(turn, turn), false);
+  }
+});
+
+test('captures conflict text independently and restores saved turns without overwriting the draft', () => {
+  const failed = {prompt: 'Failed prompt', stream: 'Unsaved answer'};
+  const conflict = captureConflict(failed, 'Later draft');
+  assert.ok(conflict.conflict);
+  assert.deepEqual(conflict.recovery, {prompt: 'Failed prompt', answer: 'Unsaved answer', draft: 'Later draft'});
+  const saved = {messages: exchange('committed'), revision: 'b'.repeat(64), language: 'en', updated: '2026-12-17T01:00:00Z'};
+  const chat = {turns: [failed], draft: 'Later draft', ...conflict, ...restoreSavedChat(saved)};
+  assert.equal(chat.conflict, '');
+  assert.equal(chat.revision, saved.revision);
+  assert.equal(chat.turns[0].prompt, 'committed');
+  assert.equal(chat.draft, 'Later draft');
+  assert.strictEqual(chat.recovery, conflict.recovery);
+});
+
+test('reconciles only a newly saved latest pair with the same turn id and prompt', () => {
+  const turn = {id: 'live-id', prompt: 'latest', historyAnswer: 'old cutoff'};
+  const saved = {revision: 'b'.repeat(64), messages: [...exchange('old'), ...exchange('latest')]};
+  saved.messages[2].turn = turn.id;
+  const previousRevision = 'a'.repeat(64);
+  assert.equal(matchingSavedTurn(saved, turn, previousRevision).answer, 'answer');
+  assert.equal(matchingSavedTurn(saved, turn, saved.revision), undefined);
+  assert.equal(matchingSavedTurn(saved, {...turn, id: undefined}, previousRevision), undefined);
+  assert.equal(matchingSavedTurn(saved, {...turn, id: 'wrong'}, previousRevision), undefined);
+  assert.equal(matchingSavedTurn(saved, {...turn, prompt: 'wrong'}, previousRevision), undefined);
+  assert.equal(matchingSavedTurn({...saved, messages: [...saved.messages, ...exchange('later')]}, turn, previousRevision), undefined);
+});
+
+test('a turn saved and then followed by another tab is behind, not retryable', () => {
+  const turn = {id: 'live-id', prompt: 'latest'};
+  const saved = {messages: [...exchange('old'), ...exchange('latest'), ...exchange('later')]};
+  saved.messages[2].turn = turn.id;
+  assert.equal(savedTurnIsBehind(saved, turn), true);
+  assert.equal(savedTurnIsBehind({messages: saved.messages.slice(0, 4)}, turn), false);
+  assert.equal(savedTurnIsBehind(saved, {...turn, id: 'other'}), false);
+  assert.equal(savedTurnIsBehind(saved, {...turn, id: undefined}), false);
+});
+
+test('a conflict keeps a stopped answer and an earlier recovered exchange', () => {
+  const stopped = {prompt: 'second', answer: 'kept part', stream: '', unsaved: 'tail'};
+  const first = captureConflict({prompt: 'first', answer: '', stream: '', unsaved: 'one'}, 'd');
+  const again = captureConflict(stopped, 'd2', first.recovery);
+  assert.equal(again.recovery.answer, 'one\n\nkept part\ntail');
+  assert.equal(again.recovery.prompt, 'first\n\nsecond');
+  assert.equal(again.recovery.draft, 'd2');
+});
+
+test('a conflict also keeps an earlier stopped turn and does not repeat recovered text', () => {
+  const stopped = {prompt: 'one', answer: 'cut', stream: '', unsaved: ''};
+  const failed = {prompt: 'two', answer: '', stream: 'live', unsaved: ''};
+  const first = captureConflict(failed, 'd', null, [stopped, failed]);
+  assert.equal(first.recovery.prompt, 'one\n\ntwo');
+  assert.equal(first.recovery.answer, 'cut\n\nlive');
+  const again = captureConflict(failed, 'd', first.recovery, [stopped, failed]);
+  assert.deepEqual(again.recovery, first.recovery);
 });

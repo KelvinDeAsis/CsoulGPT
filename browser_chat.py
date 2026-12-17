@@ -131,13 +131,21 @@ class ChatHandler(BaseHTTPRequestHandler):
     def get_chats(self):
         directory = self.saving_to()
         if self.path == CHATS_PATH:
-            self.send_json({"saving": directory is not None, "chats": chat_store.list_chats(directory) if directory else []})
+            # Every saved chat, whatever its source: the page chooses which to show. problem is None or
+            # "unreadable" (the folder exists but cannot be listed); skipped counts files that are not usable chats.
+            listing = chat_store.list_status(directory) if directory is not None else chat_store.Listing([], None, 0)
+            self.send_json({
+                "saving": directory is not None, "chats": listing.chats, "problem": listing.problem, "skipped": listing.skipped,
+            })
             return
         chat_id = self.chat_id_in_path()
         try:
             if chat_id is None:
                 raise chat_store.ChatStoreError
             saved = chat_store.load_chat(directory, chat_id)
+        except chat_store.ChatUnreadable:
+            self.send_error(503)  # the file exists but cannot be read now: the page offers Retry
+            return
         except chat_store.ChatStoreError:
             self.send_error(404)
             return
