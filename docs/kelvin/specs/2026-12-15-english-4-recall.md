@@ -33,7 +33,7 @@ Freeze 10 each of quotations, corrected facts, paraphrased questions and decisio
 
 | # | Slice and file owners | Done check | Status | Commit |
 |---|---|---|---|---|
-| 0 | B · `fixtures/recall_phase4.json`, `evaluate_chat.py` (recall driver and grader only), `test_evaluate_chat.py` | Probes, controls, grading and thresholds frozen against parent `bd666a5` before product edits | in progress | — |
+| 0 | B · `fixtures/recall_phase4.json`, `evaluate_chat.py` (recall driver and grader only), `test_evaluate_chat.py` | Probes, controls, grading and thresholds frozen against parent `bd666a5` before product edits | done | 49fffb9 |
 | 1 | A · `csoulgpt/recall.py` (new), `csoulgpt/compaction.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `test_compaction.py`, `test_local_chat.py` | Bounded session recall works through terminal, respects corrections, control mode and budgets | todo | — |
 | 2 | A · same core, `browser_chat.py`, `chat_store.py`, `test_chat_store.py`. B · `web/chat.js`, `web/markdown.test.js` | Saved context and exact selection work together after restart and stale-tab recovery | todo | — |
 | 3 | A · `evaluate_chat.py`, `test_evaluate_chat.py`. B and lead · common docs and delivery | Locked and new paired gates pass, including the independent masked review | todo | — |
