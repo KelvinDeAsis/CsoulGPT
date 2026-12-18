@@ -1071,8 +1071,12 @@ def run_compact_recall(
                             "spans": stats.spans, "tokens": stats.tokens, "ms": round(stats.milliseconds, 3),
                             "fact_sent": any(_mentions(pattern, message["content"])
                                              for message in messages if _is_recall_message(message)),
+                            "dispatched": False,
                         }
                     answer = "".join(stream(options, messages, previous=history[-1]["content"])).strip()
+                    if attempt in record.recall:
+                        # Built is not sent: only a request the model answered counts as having carried the quote.
+                        record.recall[attempt]["dispatched"] = True
                     if not answer:
                         raise ChatError(EMPTY_REPLY)
                     return answer, started_reply - began, clock() - started_reply, memory, messages
