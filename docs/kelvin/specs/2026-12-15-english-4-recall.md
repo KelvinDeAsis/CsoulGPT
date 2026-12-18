@@ -1,6 +1,6 @@
 # PR 4 · Evidence from earlier in the same chat
 
-Status: Draft · Scope size: balanced proposal · `feat/same-chat-recall` · after PR 3 sync
+Status: Approved via advisor review (go with changes) · Scope size: balanced · `feat/recall` · after PR 38–40
 
 ## For Kelvin's approval (plain language)
 
@@ -33,10 +33,13 @@ Freeze 10 each of quotations, corrected facts, paraphrased questions and decisio
 
 | # | Slice and file owners | Done check | Status | Commit |
 |---|---|---|---|---|
-| 1 | A · `csoulgpt/compaction.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `test_compaction.py`, `test_local_chat.py` | Bounded session recall works through terminal, respects corrections, control mode and budgets | todo | — |
+| 0 | B · `fixtures/recall_phase4.json`, `evaluate_chat.py` (recall driver and grader only), `test_evaluate_chat.py` | Probes, controls, grading and thresholds frozen against parent `bd666a5` before product edits | in progress | — |
+| 1 | A · `csoulgpt/recall.py` (new), `csoulgpt/compaction.py`, `csoulgpt/prompts.py`, `csoulgpt/terminal.py`, `test_compaction.py`, `test_local_chat.py` | Bounded session recall works through terminal, respects corrections, control mode and budgets | todo | — |
 | 2 | A · same core, `browser_chat.py`, `chat_store.py`, `test_chat_store.py`. B · `web/chat.js`, `web/markdown.test.js` | Saved context and exact selection work together after restart and stale-tab recovery | todo | — |
 | 3 | A · `evaluate_chat.py`, `test_evaluate_chat.py`. B and lead · common docs and delivery | Locked and new paired gates pass, including the independent masked review | todo | — |
 
 ## Revisions
 
 2026-12-15 · Retrieval budget, controls and added thresholds await approval.
+
+2026-12-18 · Approved through the advisor review at the recommended choices with its changes (see decisions.md): new `recall.py`, disk prefix for recall only, recall cost reserved before older optional exchanges, subject-based corrections, both OFF arms, slice 0 freezes the probes first.
