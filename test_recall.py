@@ -1,6 +1,7 @@
 """Tests for exact recall of earlier messages: what is selected, how it is cut, and how it is shown."""
 
 import json
+import time
 import unittest
 
 from csoulgpt.errors import ReplyCancelled
@@ -621,6 +622,189 @@ class BoundTests(unittest.TestCase):
     def test_a_miss_still_reports_the_scan(self):
         found = recall("Where does my sister live?", chat(*filler(5)))
         self.assertEqual((found.stats.spans, found.stats.scanned), (0, 10))
+
+
+class OwnerTests(unittest.TestCase):
+    """A claim about someone else's thing is another subject: it neither answers for "my" nor replaces my claim."""
+
+    COLLAR = "What color is my cat's collar?"
+    RED = "My cat's collar color is red."
+    BLUE = "My neighbor's cat's collar color is blue."
+
+    def test_a_neighbors_claim_does_not_replace_mine_or_answer_for_me(self):
+        messages = chat(self.RED, "Nice.", self.BLUE, "Cool.", *filler(5))
+        self.assertEqual(shown(recall(self.COLLAR, messages)), [(0, self.RED)])
+        self.assertEqual(shown(recall(self.COLLAR, chat(self.BLUE, "Cool.", self.RED, "Nice.", *filler(5)))), [(2, self.RED)])
+
+    def test_only_the_neighbors_claim_is_no_answer_for_my_cat(self):
+        self.assertEqual(shown(recall(self.COLLAR, chat(self.BLUE, "Cool.", *filler(5)))), [])
+
+    def test_the_neighbors_claim_answers_a_question_about_the_neighbors_cat(self):
+        messages = chat(self.RED, "Nice.", self.BLUE, "Cool.", *filler(5))
+        found = recall("What color is my neighbor's cat's collar?", messages)
+        self.assertEqual(shown(found), [(2, self.BLUE)])
+
+    def test_the_same_owner_still_replaces(self):
+        messages = chat(self.RED, "Nice.", "My cat's collar color is green now.", "Cool.", *filler(5))
+        self.assertEqual([index for index, _ in shown(recall(self.COLLAR, messages))], [2])
+
+    def test_a_visible_claim_about_another_owner_leaves_my_claim_quoted(self):
+        hidden = chat(self.RED, "Nice.", *filler(3))
+        for text in (self.BLUE, "Her cat's collar color is blue."):
+            with self.subTest(text=text):
+                found = recall_after(self.COLLAR, hidden, chat(text, "Cool."))
+                self.assertEqual(shown(found), [(0, self.RED)])
+        found = recall_after(self.COLLAR, hidden, chat("My cat's collar color is blue.", "Cool."))
+        self.assertEqual(shown(found), [])  # the same owner: the request shows the replacement itself
+
+    def test_a_wording_request_does_not_mark_another_owners_claim_as_a_replacement(self):
+        messages = chat(self.RED, "Nice.", self.BLUE, "Cool.", *filler(5))
+        found = recall("What exactly did I say about my cat's collar color, word for word?", messages)
+        self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, None)])
+
+
+class ShortReplyTests(unittest.TestCase):
+    """Short corrections and withdrawals are held to the same safeguards as full sentences."""
+
+    COLLAR = "What color is my cat's collar?"
+    RED = "My cat's collar color is red."
+
+    def test_a_hypothetical_short_reply_is_not_a_correction(self):
+        for reply in ("Actually, imagine blue.", "Actually, suppose blue.", "Well, what if blue.", "Actually, pretend it is blue."):
+            with self.subTest(reply=reply):
+                found = recall(self.COLLAR, chat(self.RED, "Nice.", reply, "Okay.", *filler(3)))
+                self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, None)])
+                found = recall_after(self.COLLAR, chat(self.RED, "Nice."), chat(reply, "Okay."))
+                self.assertEqual(shown(found), [(0, self.RED)])
+                self.assertEqual(found.spans[0].replaced_by, None)
+
+    def test_a_quoted_or_asked_withdrawal_does_not_withdraw(self):
+        for text in (
+            'He said "Forget my cat\'s collar color" yesterday.',
+            'He said "Forget my cat\'s collar color."',
+            'The sign read: "Never mind my cat\'s collar color."',
+            "> Forget my cat's collar color.",
+            "Should I forget my cat's collar color?",
+            "Translate this into French:\nForget my cat's collar color.",
+            "```\nForget my cat's collar color.\n```",
+        ):
+            with self.subTest(text=text):
+                hidden = chat(self.RED, "Nice.", text, "Okay.", *filler(3))
+                self.assertEqual(shown(recall(self.COLLAR, hidden)), [(0, self.RED)])
+                self.assertEqual(shown(recall_after(self.COLLAR, chat(self.RED, "Nice."), chat(text, "Okay."))), [(0, self.RED)])
+
+    def test_a_plain_withdrawal_still_withdraws(self):
+        hidden = chat(self.RED, "Nice.", "Forget my cat's collar color.", "Okay.", *filler(3))
+        self.assertEqual([index for index, _ in shown(recall(self.COLLAR, hidden))], [2])
+        self.assertEqual(shown(recall_after(self.COLLAR, chat(self.RED, "Nice."), chat("Forget my cat's collar color.", "Okay."))), [])
+
+    def test_a_chain_of_short_corrections_resolves_to_the_last(self):
+        hidden = chat(self.RED, "Nice.", "Actually, blue.", "Ok.", "No, green.", "Ok.", *filler(3))
+        found = recall(self.COLLAR, hidden)
+        self.assertEqual([(span.index, span.text, span.replaced_by) for span in found.spans], [(0, self.RED, 4), (4, "No, green.", None)])
+        wording = recall("What exactly did I say about my cat's collar color, word for word?", hidden)
+        self.assertEqual(wording.spans[0].replaced_by, 4)
+        self.assertNotIn("Actually, blue.", [span.text for span in wording.spans if span.replaced_by is None])
+
+    def test_a_chain_in_the_visible_part_drops_the_claim_and_a_wording_request_names_the_last(self):
+        hidden = chat(self.RED, "Nice.")
+        visible = chat("Actually, blue.", "Ok.", "No, green.", "Ok.")
+        self.assertEqual(shown(recall_after(self.COLLAR, hidden, visible)), [])
+        found = recall_after("What exactly did I say about my cat's collar color, word for word?", hidden, visible)
+        self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, 4)])
+
+
+class NameCorrectionTests(unittest.TestCase):
+    ASKED = "What is my name?"
+
+    def test_an_elliptical_name_correction_is_quoted(self):
+        messages = chat("My name is Adele.", "Nice to meet you.", "Actually, Sofia.", "Hello Sofia.", *filler(5))
+        found = recall(self.ASKED, messages)
+        self.assertEqual(shown(found), [(2, "Actually, Sofia.")])
+
+    def test_a_chain_of_name_corrections_quotes_the_last(self):
+        messages = chat("My name is Adele.", "Hi.", "Actually, Sofia.", "Hi.", "Actually, Maria.", "Hi Maria.", *filler(5))
+        self.assertEqual(shown(recall(self.ASKED, messages)), [(4, "Actually, Maria.")])
+
+    def test_a_wording_request_quotes_the_old_name_marked_as_replaced(self):
+        messages = chat("My name is Adele.", "Nice to meet you.", "Actually, Sofia.", "Hello Sofia.", *filler(5))
+        found = recall("What exactly did I say my name was, word for word?", messages)
+        self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, 2), (2, None)])
+
+    def test_a_correction_that_is_not_after_a_name_is_not_a_name(self):
+        messages = chat("My name is Adele.", "Hi.", "I like tea.", "Ok.", "Actually, Sofia.", "Hi.", *filler(5))
+        self.assertEqual([index for index, _ in shown(recall(self.ASKED, messages))], [0])
+
+
+class ClipTests(unittest.TestCase):
+    def long_sentence(self, tail):
+        return "Well " + "so, " * 400 + tail
+
+    def test_a_long_sentence_is_cut_around_the_matched_words(self):
+        found = recall("What was the lantern password?", chat(self.long_sentence("and then the lantern password was Harbor"), "Ok.", *filler(5)))
+        self.assertEqual(len(found.spans), 1)
+        self.assertIn("lantern password was Harbor", found.spans[0].text)
+        message = json.loads(found.render().get("content").splitlines()[1])
+        self.assertIn("lantern password was Harbor", message["text"])
+
+    def test_a_smaller_limit_keeps_the_matched_words_or_drops_the_span(self):
+        found = recall("What was the lantern password?", chat(self.long_sentence("and then the lantern password was Harbor"), "Ok.", *filler(5)))
+        for limit in (250, 150, 100, 60):
+            with self.subTest(limit=limit):
+                message = found.render(limit)
+                if message is not None:
+                    text = json.loads(message["content"].splitlines()[1])["text"]
+                    self.assertIn("lantern", text)
+                    self.assertIn("password", text)
+
+    def test_matched_words_too_far_apart_to_keep_together_drop_the_span(self):
+        text = "The lantern is old " + "and so on, " * 600 + "the password is Harbor"
+        found = recall("What was the lantern password?", chat(text, "Ok.", *filler(5)))
+        for span in found.spans:
+            self.assertIn("lantern", span.text)
+            self.assertIn("password", span.text)
+
+
+class LinearTimeTests(unittest.TestCase):
+    ASKED = "Where is the lantern password 4417?"
+    SHAPES = {
+        "bangs": lambda size: "!" * size,
+        "dot-letter": lambda size: ".a" * (size // 2),
+        "letter-question": lambda size: "a?" * (size // 2),
+        "sentences": lambda size: "x. " * (size // 3),
+        "mixed-runs": lambda size: "...!!!???… " * (size // 11),
+        "unspaced-runs": lambda size: "...!!!???…a" * (size // 11),
+        "long-runs-then-letter": lambda size: ("!" * 100_000 + "a") * (size // 100_001),
+        "long-dot-runs-then-letter": lambda size: ("." * 50_000 + "b") * (size // 50_001),
+    }
+
+    def test_a_large_punctuation_heavy_message_is_read_in_a_small_time(self):
+        for name, make in self.SHAPES.items():
+            with self.subTest(shape=name):
+                text = make(2_000_000) + " The lantern password was 4417."
+                started = time.perf_counter()
+                found = recall(self.ASKED, chat(text, "Ok.", *filler(2)))
+                elapsed = time.perf_counter() - started
+                self.assertLess(elapsed, 8.0, f"{name} took {elapsed:.1f}s")
+                self.assertIsNotNone(found.stats)
+
+    def test_cancelling_stops_the_read_of_a_large_message_promptly(self):
+        for name in ("bangs", "sentences", "mixed-runs"):
+            with self.subTest(shape=name):
+                text = self.SHAPES[name](3_500_000) + " The lantern password was 4417."
+                started = time.perf_counter()
+                stopped_after = 0.05
+                with self.assertRaises(ReplyCancelled):
+                    recall(self.ASKED, chat(text, "Ok.", *filler(2)), cancelled=lambda: time.perf_counter() - started > stopped_after)
+                self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_cancelling_stops_the_correction_resolution_of_large_messages(self):
+        text = ("Forget my lantern password. " + "!" * 500_000 + " ") * 3
+        hidden = chat("The lantern password was 4417.", "Ok.", text, "Ok.", *filler(2))
+        started = time.perf_counter()
+        with self.assertRaises(ReplyCancelled):
+            recall(self.ASKED, hidden, cancelled=lambda: time.perf_counter() - started > 0.02)
+        self.assertLess(time.perf_counter() - started, 2.0)
 
 
 if __name__ == "__main__":
