@@ -275,15 +275,15 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
                 first, left, again = _keep_exchanges(history, first, bound, left, again)
             return quoted, first, left, again
 
-        # A correction or withdrawal settles a hidden claim only when the request sends it word for word, and a message
-        # the request does not send is read as hidden. Start from the most the request could send if nothing were
-        # quoted; if the quote takes room that pushes an exchange out, read the claims again against what is left. The
-        # request carries a quote only with exactly the suffix that quote was worked out against: when the quotes do
-        # not settle within RECALL_PASSES, it carries none.
-        sent_from = settle(None)[1]
+        # What a message the request does not send says is read as hidden. Start from the most the request could send
+        # if nothing were quoted; if the quote takes room that pushes an exchange out, read again what is hidden now.
+        # The request carries a quote only with exactly the suffix that quote was worked out against: when the quotes
+        # do not settle within RECALL_PASSES, it carries none. With nothing hidden there is nothing to read, and the
+        # request is the one without a quote.
         result = settle(None)
+        sent_from = result[1]
         attempts, accepted = [], None
-        for _ in range(RECALL_PASSES):
+        for _ in range(RECALL_PASSES if memory.hides(sent_from) else 0):
             found = memory.recall(history, prompt, visible=[m["content"] for m in [*taken[3], *history[sent_from:]]], start=sent_from)
             attempts.append(found)
             attempt = settle(found, sent_from)

@@ -429,15 +429,17 @@ class Compaction:
         summary, one the page left out, or, whatever compaction did, one the token budget leaves out of a request."""
         return self.recalling
 
+    def hides(self, start):
+        """Whether any original message is hidden from a request that sends the history from `start` on."""
+        return bool(start or self.prefix[:max(0, self.base * 2 - self.prefix_start)])
+
     def recall(self, history, prompt, *, visible=(), start=None):
         """The Recall of hidden originals that answer the prompt, minus what the request already shows word for word.
 
-        The history from the floor on may be sent word for word, so it is never quoted, but a correction or
-        withdrawal in a message that is sent settles a hidden claim: a hidden claim it replaces or withdraws is not
-        quoted. start is the first history message the request really sends (default: the floor, which is every
-        message above it). A message below start is not sent: when the budget leaves some above the floor out they
-        are hidden like the rest, so recall reads them, a correction in one is quoted with the claim it corrects, and
-        nothing the request does not send settles anything.
+        The history from the floor on may be sent word for word, so it is never quoted. start is the first history
+        message the request really sends (default: the floor, which is every message above it). A message below start
+        is not sent: when the budget leaves some above the floor out they are hidden like the rest, so recall reads
+        them. When nothing is hidden there is nothing to read and nothing is hashed.
 
         Pure apart from remembering the selection for this view: a turn builds its request more than once (excerpts,
         a retry without them), and every build asks the same question of the same messages. The selection is keyed on
@@ -448,17 +450,15 @@ class Compaction:
         floor = self.floor(len(history))
         sent = floor if start is None else min(max(start, floor), len(history))
         earlier = self.prefix[:max(0, self.base * 2 - self.prefix_start)]
-        # The messages sent word for word after the hidden ones may correct or withdraw a hidden claim, so the
-        # selection is remembered for exactly those messages, and for the whole of the hidden ones.
-        after = history[sent:]
         segments = [(self.prefix_start, earlier)] if earlier else []
         if sent:
             segments.append((self.base * 2, history[:sent]))
-        later = [(self.base * 2 + sent, after)] if after else []
-        key = (prompt, sent, fingerprint(segments, self.cancelled), fingerprint(later, self.cancelled))
+        if not segments:
+            return Recall()
+        key = (prompt, fingerprint(segments, self.cancelled))
         found = self._recalls.get(key)
         if found is None:
-            found = self._recalls[key] = find_recall(prompt, segments, after=later, cancelled=self.cancelled)
+            found = self._recalls[key] = find_recall(prompt, segments, cancelled=self.cancelled)
         self.recall_stats = found.stats
         return found.without_visible(visible)
 

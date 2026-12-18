@@ -1105,7 +1105,7 @@ class BrowserServerTests(IsolatedEnvironmentTests):
                 self.assertEqual(json.loads(quote[0]["content"].splitlines()[1])["text"], fact)
                 # A file too large to open is an error the page can show, not a crash or a silent miss.
                 with patch.object(chat_store, "MAX_CHAT_BYTES", 1000):
-                    self.assertEqual(call(server, "GET", f"/api/chats/{saved['id']}")[0], 413)
+                    self.assertEqual(call(server, "GET", f"/api/chats/{saved['id']}")[0], 404)  # as an unknown chat
                     status, _, body = call(server, "GET", "/api/chats")
                     self.assertEqual((status, json.loads(body)["skipped"]), (200, 1))
 
@@ -4047,10 +4047,13 @@ class TerminalRecallTests(IsolatedEnvironmentTests):
         self.assertEqual(self.quote(sent[-1]), self.quote(sent[-2]))
         self.assertEqual(sent[-1][-1], {"role": "user", "content": CONTINUE_PROMPT})
 
-    def test_a_correction_in_the_chat_is_what_the_quote_gives(self):
+    def test_a_correction_in_the_chat_is_quoted_after_the_claim_it_follows(self):
         inputs = [
             self.FACT, "Actually, my sister lives in Porto.", *self.filler(18), self.ASKED, "/exit",
         ]
         sent, _ = self.run_chat(inputs)
         entries = [json.loads(line) for line in self.quote(sent[-1])["content"].splitlines()[1:]]
-        self.assertEqual([(entry["message"], entry["text"]) for entry in entries], [(3, "Actually, my sister lives in Porto.")])
+        self.assertEqual(
+            [(entry["message"], entry["text"]) for entry in entries],
+            [(1, self.FACT), (3, "Actually, my sister lives in Porto.")],
+        )

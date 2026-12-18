@@ -17,6 +17,7 @@ import webbrowser
 
 import chat_store
 from csoulgpt import compaction
+from csoulgpt.recall import RECALL_RULE
 from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
     EMPTY_REPLY, EXCERPTS_LACKING, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated,
@@ -57,8 +58,9 @@ class Turn(NamedTuple):
 
     partial is the cut-off reply being continued, if any. revision is the saved state the page
     based its request on, or None for a new chat. summaries are pending compaction entries. stamp is set when the
-    request quotes from the saved copy: the stamp of the file that was read, taken from its own handle (LoadedChat),
-    to see before every request to the model that the file was not deleted or replaced meanwhile.
+    quote the request carries holds a message from the saved copy (one the page left out): the stamp of the file that
+    was read, taken from its own handle (LoadedChat), to see before every request to the model that the file was not
+    deleted or replaced meanwhile.
     """
 
     chat: str | None
@@ -69,6 +71,14 @@ class Turn(NamedTuple):
     revision: str | None
     summaries: tuple = ()
     stamp: tuple | None = None
+
+
+def quotes_the_prefix(messages, offset):
+    """Whether a request carries a recall quote of one of the first `offset` messages of the chat: text from the saved copy."""
+    for message in messages or ():
+        if message["role"] == "system" and message["content"].startswith(RECALL_RULE):
+            return any(json.loads(line)["message"] <= offset for line in message["content"].splitlines()[1:])
+    return False
 
 
 def prepare_server(server, args):
@@ -189,10 +199,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         except chat_store.ChatUnreadable:
             self.send_error(503)  # the file exists but cannot be read now: the page offers Retry
             return
-        except chat_store.ChatTooLarge:
-            self.send_error(413)  # never opened here, so it is not mistaken for a deleted chat
-            return
         except chat_store.ChatStoreError:
+            # An unknown id, a terminal chat, a damaged file and one too large to open all look the same: the file is
+            # never parsed when it is over the limit, so nothing shows whether it is a browser chat or what its size is.
             self.send_error(404)
             return
         self.send_json({**saved, "revision": chat_store.revision(saved)})
@@ -250,10 +259,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         """Held around the last look at the saved copy and the sending of one request to the model, for a request that
         quotes from that copy: the folder is locked, so no program can commit a save or a delete between the look and the
         bytes that carry the quoted text, and a copy that changed refuses the request. The lock is never held while the
-        reply is awaited or read."""
+        reply is awaited or read. Waiting for it ends when the page stops the reply, so the request ends without being
+        sent and gives its reply slot back."""
         with ExitStack() as stack:
             try:
-                stack.enter_context(chat_store.locked(self.saving_to()))
+                stack.enter_context(chat_store.locked(self.saving_to(), cancelled=self.client_gone))
+            except chat_store.LockCancelled as error:
+                raise ReplyCancelled from error
             except OSError as error:
                 raise ChatConflict(SAVED_COPY_CHANGED) from error  # a folder that cannot be locked cannot be trusted
             self.check_still_saved(turn)
@@ -384,7 +396,6 @@ class ChatHandler(BaseHTTPRequestHandler):
                 stamp = getattr(saved, "stamp", None)
                 if stamp is None:
                     raise ChatConflict(SAVED_COPY_CHANGED)
-                turn = turn._replace(stamp=stamp)
         if incomplete is None and not looking:
             # The user's words in this page's chat, and no other: a different chat starts with an empty history.
             # With older messages left out of the history, the name may be among them, so "unknown" is not claimed.
@@ -424,6 +435,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             messages = chat_messages(
                 history, prompt, self.args.max_tokens, incomplete, model=self.args.model, memory=memory,
             )
+        # Only a quote that holds a message the page left out is text from the saved copy, so only then is the copy
+        # looked at again, under the folder lock, before each request; a prefix that is not quoted needs neither.
+        if prefix and any(quotes_the_prefix(request, offset) for request in (messages, without_excerpts)):
+            turn = turn._replace(stamp=stamp)
         return None, messages, previous, sources, without_excerpts, turn
 
     def do_POST(self):

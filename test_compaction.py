@@ -1324,6 +1324,27 @@ class RecallRequestTests(unittest.TestCase):
                         checked += 1
         self.assertGreater(checked, 100)
 
+    def test_a_chat_with_nothing_hidden_does_no_recall_work_and_is_the_old_request(self):
+        def no_work(*arguments, **keywords):
+            raise AssertionError("recall did work although nothing is hidden")
+
+        for history in ([], conversation_of(1), conversation_of(3), conversation_of(6)):
+            view = prepare(history, 0, args=self.args, recall=True)
+            with patch("csoulgpt.compaction.find_recall", side_effect=no_work), patch("csoulgpt.compaction.fingerprint", side_effect=no_work):
+                for prompt in (ASKED, "What is the boiling point of water?"):
+                    with self.subTest(history=len(history), prompt=prompt):
+                        actual = _build_messages(history, prompt, 2048, None, model=MODEL, memory=view)
+                        expected = _build_messages(history, prompt, 2048, None, model=MODEL, memory=None)
+                        self.assertEqual(json.dumps(actual), json.dumps(expected))
+                        self.assertFalse(view.hides(0))
+                self.assertFalse(view.recall(history, ASKED))
+
+    def test_hides_follows_what_the_request_does_not_send(self):
+        self.assertFalse(Compaction(recalling=True).hides(0))
+        self.assertTrue(Compaction(recalling=True).hides(2))  # the budget left the oldest messages out
+        self.assertTrue(Compaction(base=2, covered_until=2, prefix=({"role": "user", "content": "x"},) * 4, recalling=True).hides(0))
+        self.assertFalse(Compaction(base=2, covered_until=2, prefix=(), recalling=True).hides(0))
+
     def test_a_hit_changes_only_by_the_quote_when_there_is_room(self):
         for prompt in (ASKED, "Where does my sister live? Reply in Spanish please", "Translate this into Spanish: my sister lives far"):
             for partial in (None, "A cut-off reply"):
@@ -1449,8 +1470,9 @@ class RecallRequestTests(unittest.TestCase):
         self.assertIn("- My car is a 2015 Honda.", messages[1]["content"])  # the pin is still in the record
         quote = quote_of(messages)
         entries = [json.loads(line) for line in quote["content"].splitlines()[1:]]
-        self.assertEqual([(entry["message"], entry["text"]) for entry in entries], [(3, "Forget what I said about my car.")])
-        self.assertIn("later messages replace earlier ones", quote["content"])
+        self.assertEqual([entry["message"] for entry in entries], [3])  # the claim is the pin the record already shows
+        self.assertTrue(entries[0]["text"].startswith("Forget what I said about my car."))
+        self.assertIn("replace earlier ones", quote["content"])
 
     def test_recalled_text_never_changes_the_name_or_the_notes(self):
         history = recall_history()
@@ -1576,7 +1598,7 @@ class RecallPrefixTests(unittest.TestCase):
         self.assertEqual(view.recall_stats.scanned, len(self.prefix))
 
 class RecallVisibleCorrectionTests(unittest.TestCase):
-    """A hidden claim that a message sent word for word replaces or withdraws is not quoted as current evidence."""
+    """A message sent word for word never removes a hidden claim: the claim is quoted and the model reads the message after it."""
 
     WORDING = "What exactly did I say about where my sister lives, word for word?"
 
@@ -1600,53 +1622,53 @@ class RecallVisibleCorrectionTests(unittest.TestCase):
                 messages, _ = self.request(self.corrected(text))
                 self.assertIn(FACT, quote_of(messages)["content"])
 
-    def test_a_visible_replacement_leaves_no_stale_quote_and_the_old_request(self):
+    def test_a_visible_replacement_never_removes_the_quote_and_is_read_after_it(self):
         for text in ("Actually, my sister lives in Porto now.", "Forget what I said about my sister."):
             for at in (-4, -2, -8):
                 with self.subTest(text=text, at=at):
                     history = self.corrected(text, at=at)
                     messages, view = self.request(history)
-                    self.assertIsNone(quote_of(messages))
-                    expected = build_messages_before_recall(history, ASKED, 2048, None, model=MODEL, memory=view)
-                    self.assertEqual(json.dumps(messages), json.dumps(expected))
+                    quote = quote_of(messages)
+                    self.assertIn(FACT, quote["content"])
+                    sent = [message["content"] for message in messages[messages.index(quote) + 1:]]
+                    self.assertTrue(any(content.startswith(text) for content in sent))  # after the quote, word for word
+                    self.assertEqual(view.recall_stats.indices, [0])  # the visible message is never a span
 
-    def test_a_wording_request_keeps_the_old_words_and_marks_the_visible_message(self):
+    def test_a_wording_request_quotes_the_old_words_only(self):
         history = self.corrected("Actually, my sister lives in Porto now.")
         messages, view = self.request(history, self.WORDING)
         entries = [json.loads(line) for line in quote_of(messages)["content"].splitlines()[1:]]
-        self.assertEqual([(entry["message"], entry["replaced_by"]) for entry in entries], [(1, len(history) - 3)])
+        self.assertEqual([entry["message"] for entry in entries], [1])
         self.assertIn(FACT, entries[0]["text"])
-        self.assertEqual(view.recall_stats.indices, [0])  # the visible message is never a span
+        self.assertNotIn("replaced_by", entries[0])
 
-    def test_the_selection_follows_the_visible_messages(self):
+    def test_the_selection_does_not_depend_on_the_visible_messages(self):
         real = compaction.find_recall
         history = recall_history()
         view = prepare(history, 0, args=self.args, recall=True)
         later = self.corrected("Actually, my sister lives in Porto now.")
         with patch("csoulgpt.compaction.find_recall", side_effect=real) as spy:
             self.assertTrue(view.recall(history, ASKED))
-            self.assertTrue(view.recall(history, ASKED))
+            self.assertTrue(view.recall(later, ASKED))  # same hidden part, a different visible one
             self.assertEqual(spy.call_count, 1)
-            self.assertFalse(view.recall(later, ASKED))  # same hidden part, a different visible one
-            self.assertEqual(spy.call_count, 2)
-            self.assertFalse(view.recall(later, ASKED))
-            self.assertTrue(view.recall(history, ASKED))  # and back
-            self.assertEqual(spy.call_count, 2)
 
-    def test_find_recall_gets_only_the_history_from_the_floor_on(self):
+    def test_find_recall_gets_only_the_hidden_history(self):
         history = self.corrected("Actually, my sister lives in Porto now.")
         view = prepare(history, 0, args=self.args, recall=True)
         floor = view.floor(len(history))
         with patch("csoulgpt.compaction.find_recall", return_value=Recall()) as spy:
             view.recall(history, ASKED)
-        self.assertEqual(spy.call_args.kwargs["after"], [(floor, history[floor:])])
+        self.assertEqual(spy.call_args.args[1], [(0, history[:floor])])
+        self.assertNotIn("after", spy.call_args.kwargs)
 
-    def test_the_name_and_notes_are_the_same_with_and_without_the_correction(self):
+    def test_the_name_and_notes_are_the_same_with_and_without_the_quote(self):
         history = self.corrected("Actually, my sister lives in Porto now. My name is Jo.")
         messages, view = self.request(history, "Where does my sister live? What is my name?")
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
         with no_recall(view) as empty:
             without, _ = self.request(history, "Where does my sister live? What is my name?", empty)
-        self.assertEqual(json.dumps(messages), json.dumps(without))
+        self.assertEqual(json.dumps([message for message in messages if message is not quote]), json.dumps(without))
 
 
 class RecallVisibleCorrectionPrefixTests(unittest.TestCase):
@@ -1664,67 +1686,43 @@ class RecallVisibleCorrectionPrefixTests(unittest.TestCase):
     def ask(self, page, prompt=ASKED, view=None):
         return _build_messages(page, prompt, 2048, None, model=MODEL, memory=view or self.view())
 
-    def test_a_correction_on_the_page_settles_a_claim_in_the_prefix(self):
-        for text in ("Actually, my sister lives in Porto now.", "Forget what I said about my sister."):
+    def test_a_message_on_the_page_never_removes_a_claim_in_the_prefix(self):
+        for text in (
+            "Actually, my sister lives in Porto now.", "Forget what I said about my sister.", "Actually, my sister moved to Faro.",
+            "My sister now lives in Faro.", "Actually, my sister likes tea.", "Actually, my brother moved to Faro.",
+        ):
             with self.subTest(text=text):
                 page = conversation_of(2)
                 page[0]["content"] = text
-                view = self.view()
-                messages = self.ask(page, view=view)
-                self.assertIsNone(quote_of(messages))
-                self.assertEqual(json.dumps(messages), json.dumps(
-                    build_messages_before_recall(page, ASKED, 2048, None, model=MODEL, memory=view)
-                ))
+                messages = self.ask(page)
+                quote = quote_of(messages)
+                self.assertIn(FACT, quote["content"])
+                self.assertNotIn("replaced_by", quote["content"])
+                self.assertTrue(any(message["content"] == text for message in messages))  # sent, after the quote
 
-    def test_a_correction_that_is_a_wording_request_marks_the_message_number(self):
-        page = conversation_of(2)
-        page[0]["content"] = "Actually, my sister lives in Porto now."
-        view = self.view()
-        entry = json.loads(quote_of(self.ask(page, "What exactly did I say about where my sister lives?", view))["content"].splitlines()[1])
-        self.assertEqual((entry["message"], entry["replaced_by"]), (1, 5))  # the page starts at message 5
-
-    def test_a_correction_after_summarized_exchanges_of_the_page_still_settles_it(self):
+    def test_a_correction_after_summarized_exchanges_of_the_page_leaves_the_claim_quoted(self):
         page = conversation_of(2) + conversation_of(2, first=5)
         page[4]["content"] = "Actually, my sister lives in Porto now."
         view = Compaction(
             base=2, covered_until=3, prefix=self.prefix, summaries=[Summary("k", MODEL, 2, 3, SUMMARY)], recalling=True,
         )
         self.assertEqual(view.floor(len(page)), 2)
-        self.assertIsNone(quote_of(self.ask(page, view=view)))
+        self.assertIn(FACT, quote_of(self.ask(page, view=view))["content"])
 
     def test_without_a_correction_the_prefix_claim_is_quoted(self):
         page = conversation_of(2)
         page[0]["content"] = "Does my sister still live in Lisbon?"
         self.assertIn(FACT, quote_of(self.ask(page))["content"])
 
-    def test_a_hidden_claim_is_settled_by_the_same_rule_whether_the_correction_is_hidden_or_sent(self):
-        # What the budget drops is read as hidden, and what it sends as visible: both need the same subject and kind of fact.
-        for text, settled in (
-            ("Actually, my sister moved to Faro.", True), ("My sister now lives in Faro.", True),
-            ("Actually, my sister likes tea.", False), ("Actually, I visited Lisbon last year.", False),
-            ("Actually, my brother moved to Faro.", False),
-        ):
-            with self.subTest(text=text):
-                page = conversation_of(2)
-                page[0]["content"] = text
-                quoted = quote_of(self.ask(page))
-                self.assertEqual(quoted is None, settled)
-                if not settled:
-                    self.assertIn(FACT, quoted["content"])
-                    self.assertNotIn("replaced_by", quoted["content"])
-
-    def test_a_strong_correction_that_is_sent_marks_the_claim_for_a_wording_request(self):
-        page = conversation_of(2)
-        page[0]["content"] = "Actually, my sister moved to Faro."
-        entry = json.loads(quote_of(self.ask(page, "What exactly did I say about where my sister lives?"))["content"].splitlines()[1])
-        self.assertEqual((entry["message"], entry["replaced_by"]), (1, 5))
-        page[0]["content"] = "Actually, my sister likes tea."
-        entry = json.loads(quote_of(self.ask(page, "What exactly did I say about where my sister lives?"))["content"].splitlines()[1])
-        self.assertNotIn("replaced_by", entry)
+    def test_a_later_message_of_the_prefix_is_quoted_with_the_claim(self):
+        prefix = (*self.prefix[:2], {"role": "user", "content": "My sister moved to Faro yesterday."}, self.prefix[3])
+        view = Compaction(base=2, covered_until=2, prefix=prefix, recalling=True)
+        entries = [json.loads(line) for line in quote_of(self.ask(conversation_of(2), view=view))["content"].splitlines()[1:]]
+        self.assertEqual([(entry["message"], entry["text"]) for entry in entries], [(1, FACT), (3, "My sister moved to Faro yesterday.")])
 
 
 class RecallVisibleCorrectionTerminalTests(unittest.TestCase):
-    """The terminal loop, with a fake model: the request sent after a visible correction quotes nothing stale."""
+    """The terminal loop, with a fake model: a later message is read by the model after the quote, never instead of it."""
 
     def run_chat(self, texts):
         """Chat with the user messages `texts`, then ASKED; the requests the fake model got."""
@@ -1747,19 +1745,18 @@ class RecallVisibleCorrectionTerminalTests(unittest.TestCase):
         users = [message["content"] for message in recall_history()[0::2]]
         return [*users, *later]
 
-    def test_the_stale_fact_is_quoted_without_a_correction_and_not_with_one(self):
+    def test_the_fact_is_quoted_with_or_without_a_later_message(self):
         sent = self.run_chat(self.texts())
         self.assertIn(FACT, quote_of(sent[-1])["content"])
         for later in ("Actually, my sister lives in Porto now.", "Forget what I said about my sister."):
             with self.subTest(later=later):
                 sent = self.run_chat(self.texts(later))
-                self.assertIsNone(quote_of(sent[-1]))
-                self.assertIn(later, [message["content"] for message in sent[-1]])  # the model reads the correction itself
-
+                self.assertIn(FACT, quote_of(sent[-1])["content"])
+                self.assertIn(later, [message["content"] for message in sent[-1]])  # the model reads the later message itself
 
 
 class RecallDroppedCorrectionTests(unittest.TestCase):
-    """A correction only settles a hidden claim when the request really sends the correcting message."""
+    """A later message the budget leaves out is hidden like the claim, and is quoted beside it."""
 
     CORRECTION = "Actually, my sister lives in Porto now."
 
@@ -1787,39 +1784,39 @@ class RecallDroppedCorrectionTests(unittest.TestCase):
         quote = quote_of(messages)
         return [] if quote is None else [json.loads(line) for line in quote["content"].splitlines()[1:]]
 
-    def test_a_correction_the_budget_drops_is_quoted_and_the_claim_is_never_current(self):
+    def test_a_correction_the_budget_drops_is_quoted_beside_the_claim(self):
         for correction in (self.CORRECTION, "Actually my sister moved to Porto.", "No, my sister moved to Porto."):
             with self.subTest(correction=correction):
                 messages = self.request(self.corrected(400_000, correction))  # far more than the context holds
                 self.assertFalse(self.sent(messages, correction))
                 entries = self.entries(messages)
-                # The correcting sentence is quoted as the latest value and nothing says the claim still holds.
-                self.assertTrue(any(correction in entry["text"] and "replaced_by" not in entry for entry in entries), entries)
-                for entry in entries:
-                    if FACT in entry["text"]:
-                        self.assertIn("replaced_by", entry)
+                self.assertTrue(any(FACT in entry["text"] for entry in entries), entries)
+                self.assertTrue(any(correction in entry["text"] for entry in entries), entries)
+                self.assertTrue(all("replaced_by" not in entry for entry in entries))
                 self.assertLessEqual(len(entries), 2)
                 self.assertLessEqual(message_cost(quote_of(messages)), RECALL_TOKENS)
 
-    def test_a_dropped_correction_about_someone_else_leaves_the_claim_current(self):
+    def test_a_dropped_correction_about_someone_else_is_not_quoted(self):
         messages = self.request(self.corrected(400_000, "Actually, her sister moved to Porto."))
         entries = self.entries(messages)
-        self.assertTrue(any(FACT in entry["text"] and "replaced_by" not in entry for entry in entries), entries)
+        self.assertEqual([entry["message"] for entry in entries], [1])
+        self.assertIn(FACT, entries[0]["text"])
 
-    def test_a_correction_that_is_sent_still_settles_the_claim(self):
+    def test_a_correction_that_is_sent_is_read_after_the_quote(self):
         messages = self.request(self.corrected(0))
         self.assertTrue(self.sent(messages))
-        self.assertIsNone(quote_of(messages))
+        self.assertIn(FACT, quote_of(messages)["content"])
 
-    def test_the_claim_is_quoted_exactly_when_its_correction_is_not_sent(self):
+    def test_the_claim_is_always_quoted_and_the_correction_too_once_it_is_not_sent(self):
         # Sweep the size of the correcting message across the point where the budget stops holding it.
         outcomes = set()
         for pad in range(0, 160_000, 4_000):
             with self.subTest(pad=pad):
                 messages = self.request(self.corrected(pad))
-                quoted = quote_of(messages) is not None
+                entries = self.entries(messages)
                 outcomes.add(self.sent(messages))
-                self.assertEqual(quoted, not self.sent(messages))
+                self.assertTrue(any(FACT in entry["text"] for entry in entries))
+                self.assertTrue(self.sent(messages) or any(self.CORRECTION in entry["text"] for entry in entries))
                 self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
         self.assertEqual(outcomes, {True, False})  # the sweep did cross the boundary
 
@@ -1882,15 +1879,13 @@ class RecallBelowTriggerTests(unittest.TestCase):
                 if "boiling" in prompt:
                     self.assertIsNone(quote_of(actual))
 
-    def test_a_correction_the_budget_leaves_out_too_is_read_as_hidden(self):
+    def test_a_later_message_the_budget_leaves_out_too_is_quoted_beside_the_claim(self):
         history = [dict(message) for message in self.history]
         history[2]["content"] = "Actually, my sister moved to Faro. " + history[2]["content"]
         messages = self.request(self.long_prompt(), history=history, view=prepare(history, 0, args=self.args, recall=True))
         entries = [json.loads(line) for line in quote_of(messages)["content"].splitlines()[1:]]
-        self.assertTrue(any(entry["message"] == 3 for entry in entries), entries)
-        for entry in entries:
-            if FACT in entry["text"]:
-                self.assertIn("replaced_by", entry)
+        self.assertEqual([entry["message"] for entry in entries], [1, 3])
+        self.assertTrue(all("replaced_by" not in entry for entry in entries))
 
     def test_with_recall_off_nothing_is_quoted(self):
         view = prepare(self.history, 0, args=self.args)
@@ -1907,6 +1902,9 @@ class ScriptedMemory:
 
     active = True
     recallable = True
+
+    def hides(self, start):
+        return True
 
     def __init__(self, texts):
         self.texts = texts
@@ -1943,7 +1941,7 @@ class RecallSettleTests(unittest.TestCase):
         return text.strip()
 
     def scenario(self, steps, exchanges=12):
-        history = conversation_of(exchanges, tokens=16)
+        history = conversation_of(exchanges, tokens=48)
         each = exchange_costs(history)[0]
         latest = [{"role": "user", "content": self.PROMPT}]
         fixed = message_cost({"content": system_prompt(MODEL)}) + sum(message_cost(m) for m in latest)
@@ -2014,8 +2012,8 @@ class RecallCacheTests(unittest.TestCase):
         changed = [dict(message) for message in history]
         changed[2]["content"] = "Actually, my sister lives in Porto now."
         second = view.recall(changed, ASKED)
-        self.assertEqual([span.index for span in second.spans], [2])
-        self.assertIn("Porto", second.spans[0].text)
+        self.assertEqual([span.index for span in second.spans], [0, 2])
+        self.assertIn("Porto", second.spans[1].text)
         self.assertEqual([span.index for span in view.recall(history, ASKED).spans], [0])
 
     def test_a_message_recall_never_reads_does_not_change_the_selection_key(self):
@@ -2064,7 +2062,7 @@ class RecallCacheTests(unittest.TestCase):
         view = Compaction(base=3, covered_until=3, prefix=prefix, recalling=True)
         self.assertEqual([span.index for span in view.recall(page, ASKED).spans], [0])
         view.prefix = (prefix[0], prefix[1], {"role": "user", "content": "My sister lives in Porto."}, *prefix[3:])
-        self.assertEqual([span.index for span in view.recall(page, ASKED).spans], [2])
+        self.assertEqual([span.index for span in view.recall(page, ASKED).spans], [0, 2])
 
 
 if __name__ == "__main__":

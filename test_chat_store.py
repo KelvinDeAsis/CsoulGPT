@@ -364,6 +364,64 @@ class StoreTests(TempDirTests):
                 chat_store.save_chat(self.dir, saved)
         self.assertEqual(self.files(), [f"{saved['id']}.json"])
 
+    def test_a_stop_flag_ends_the_wait_for_a_lock_this_program_holds(self):
+        taken, release = threading.Event(), threading.Event()
+
+        def hold():
+            with chat_store.locked(self.dir):
+                taken.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join)
+        self.addCleanup(release.set)
+        self.assertTrue(taken.wait(10))
+        stop = threading.Event()
+        threading.Timer(0.3, stop.set).start()
+        started = time.monotonic()
+        with self.assertRaises(chat_store.LockCancelled):
+            with chat_store.locked(self.dir, cancelled=stop.is_set):
+                self.fail("the lock was taken although another thread holds it")
+        self.assertLess(time.monotonic() - started, 3)
+        release.set()
+        holder.join(timeout=10)
+        with chat_store.locked(self.dir, cancelled=lambda: False):  # free again, and nothing was left held
+            self.assertEqual(chat_store._lock_depth, 1)
+        self.assertEqual(chat_store._lock_depth, 0)
+
+    def test_a_stop_flag_ends_the_wait_for_a_lock_another_program_holds(self):
+        ready, release = self.dir.parent / "ready", self.dir.parent / "release"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store\n"
+            "from pathlib import Path\n"
+            "with chat_store.locked(Path(sys.argv[1])):\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "    end = time.monotonic() + 15\n"
+            "    while time.monotonic() < end and not Path(sys.argv[3]).exists():\n"
+            "        time.sleep(0.02)\n",
+            str(self.dir), str(ready), str(release),
+        ], cwd=Path(chat_store.__file__).parent)
+        self.addCleanup(holder.wait)
+        self.addCleanup(release.touch)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        stop = threading.Event()
+        threading.Timer(0.3, stop.set).start()
+        started = time.monotonic()
+        with self.assertRaises(chat_store.LockCancelled):
+            with chat_store.locked(self.dir, cancelled=stop.is_set):
+                self.fail("the lock was taken although another program holds it")
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(chat_store._lock_depth, 0)
+        release.touch()
+        self.assertEqual(holder.wait(timeout=20), 0)
+        with chat_store.locked(self.dir, cancelled=lambda: False):  # the lock is taken once it is free
+            pass
+
     def test_a_delete_removes_what_a_killed_save_left_behind(self):
         saved = self.make(("Private words", "r"))
         chat_store.save_chat(self.dir, saved)
@@ -2524,15 +2582,13 @@ class BrowserRecallTests(TempDirTests):
 
     # Corrections, across the offset.
 
-    def test_a_correction_beside_the_assertion_in_the_prefix_wins(self):
+    def test_a_correction_beside_the_assertion_in_the_prefix_is_quoted_after_it(self):
         saved = self.seed(self.FACT, "Noted.", "Actually, my sister lives in Porto.", "Noted.", exchanges=100)
         events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=self.clipped(saved)))
         self.assertTrue(events[-1].get("done"))
-        texts = [text for _, text in self.quoted(calls[0])]
-        self.assertNotIn(self.FACT, texts)
-        self.assertEqual(texts, ["Actually, my sister lives in Porto."])
+        self.assertEqual([text for _, text in self.quoted(calls[0])], [self.FACT, "Actually, my sister lives in Porto."])
 
-    def test_a_correction_inserted_second_in_the_prefix_wins_too(self):
+    def test_a_correction_inserted_second_in_the_prefix_is_quoted_after_the_claim_too(self):
         saved = self.seed(self.FACT, "Noted.", exchanges=100)
         # The page holds the newest exchanges; an opening correction sits in the saved prefix beside the fact.
         chat = chat_store.load_chat(self.dir, saved["id"])
@@ -2544,9 +2600,9 @@ class BrowserRecallTests(TempDirTests):
         saved = chat_store.load_chat(self.dir, saved["id"])
         events, calls, _ = self.send(self.payload(saved, self.ASKED))
         self.assertTrue(events[-1].get("done"))
-        self.assertEqual([text for _, text in self.quoted(calls[0])], ["Actually, my sister lives in Porto."])
+        self.assertEqual([text for _, text in self.quoted(calls[0])], [self.FACT, "Actually, my sister lives in Porto."])
 
-    def test_an_assertion_in_the_prefix_and_its_correction_in_the_summarized_part_of_the_page_resolve_together(self):
+    def test_an_assertion_in_the_prefix_and_its_correction_in_the_summarized_part_of_the_page_are_quoted_together(self):
         saved = self.seed(self.FACT, "Noted.", exchanges=100)
         chat = chat_store.load_chat(self.dir, saved["id"])
         offset = self.clipped(saved)
@@ -2559,8 +2615,8 @@ class BrowserRecallTests(TempDirTests):
         saved = chat_store.load_chat(self.dir, saved["id"])
         events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=offset))
         self.assertTrue(events[-1].get("done"), events[-1])
-        self.assertEqual([text for _, text in self.quoted(calls[0])], ["Actually, my sister lives in Porto."])
-        self.assertEqual(self.quoted(calls[0])[0][0], offset)
+        self.assertEqual([text for _, text in self.quoted(calls[0])], [self.FACT, "Actually, my sister lives in Porto."])
+        self.assertEqual(self.quoted(calls[0])[1][0], offset)
 
     def test_a_correction_the_page_sends_word_for_word_is_seen_beside_the_prefix_assertion(self):
         saved = self.seed(self.FACT, "Noted.", exchanges=100)
@@ -2576,7 +2632,7 @@ class BrowserRecallTests(TempDirTests):
         quote = [i for i, m in enumerate(request) if m is self.quote(request)]
         if quote:  # an older quote, if one is made, comes before the newer message and says later messages replace it
             self.assertLess(quote[0], correction[0])
-            self.assertIn("later messages replace earlier ones", request[quote[0]]["content"])
+            self.assertIn("replace earlier ones", request[quote[0]]["content"])
 
     # Stale tabs.
 
@@ -2916,6 +2972,132 @@ class BrowserRecallTests(TempDirTests):
         self.assertEqual(status, 200)
         return [json.loads(line) for line in content.splitlines()]
 
+    def test_a_prefix_that_the_quote_leaves_out_is_sent_without_the_lock_or_the_stamp_check(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, "What is the boiling point of water?", offset=2)  # the prefix exists, nothing quotes it
+        record, patched = self.wire()
+        with patched, patch("browser_chat.chat_store.stamp", side_effect=AssertionError("no stamp is needed")):
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(record["held"], [False])
+        # Deleted while the request was prepared: nothing from disk was quoted, so the model is still asked.
+        other = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        with self.mid_prepare(lambda: chat_store.delete_chat(self.dir, other["id"])):
+            events, calls, _ = self.send(self.payload(other, "What is the boiling point of water?", offset=2))
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(self.quote(calls[0]))
+
+    def test_a_quote_of_messages_the_page_itself_sent_needs_no_lock_even_with_a_prefix(self):
+        # The fact is the page's second exchange: below compaction's floor, so it is quoted, but it is not from disk.
+        saved = self.seed("Hello", "Hi", self.FACT, "Noted.", exchanges=70)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        record, patched = self.wire()
+        with patched, patch("browser_chat.chat_store.stamp", side_effect=AssertionError("no stamp is needed")):
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        (body,) = record["sent"]
+        self.assertEqual(self.quoted(body["messages"]), [(2, self.FACT)])
+        self.assertEqual(record["held"], [False])
+
+    def test_a_quote_that_holds_a_prefix_message_is_sent_under_the_lock(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        record, patched = self.wire()
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED, offset=2))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(self.quoted(record["sent"][0]["messages"]), [(0, self.FACT)])
+        self.assertEqual(record["held"], [True])
+
+    def test_the_prefix_test_reads_the_message_numbers_of_the_quote(self):
+        from browser_chat import quotes_the_prefix
+        from csoulgpt.recall import RECALL_RULE
+
+        quote = {"role": "system", "content": "\n".join([RECALL_RULE, json.dumps({"message": 3, "role": "user", "text": "x"})])}
+        self.assertTrue(quotes_the_prefix([quote], 3))
+        self.assertTrue(quotes_the_prefix([None, [quote]][1], 4))
+        self.assertFalse(quotes_the_prefix([quote], 2))
+        self.assertFalse(quotes_the_prefix([{"role": "system", "content": "other"}], 10))
+        self.assertFalse(quotes_the_prefix(None, 10))
+
+    def hold_the_folder(self, seconds=15):
+        """Another program that holds the folder lock until `release` is touched or `seconds` pass. Returns (process, release)."""
+        ready, release = self.dir.parent / "held", self.dir.parent / "release"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store\n"
+            "from pathlib import Path\n"
+            "with chat_store.locked(Path(sys.argv[1])):\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "    end = time.monotonic() + float(sys.argv[4])\n"
+            "    while time.monotonic() < end and not Path(sys.argv[3]).exists():\n"
+            "        time.sleep(0.02)\n",
+            str(self.dir), str(ready), str(release), str(seconds),
+        ], cwd=Path(chat_store.__file__).parent)
+
+        def stop():
+            release.touch()
+            holder.wait(timeout=20)
+
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        return holder, release
+
+    def test_stop_while_another_program_holds_the_folder_ends_the_request_without_sending_and_frees_the_slot(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        args = self.recalling()
+        stopped = threading.Event()
+
+        class Stopped:
+            def __bool__(self):
+                return stopped.is_set()
+
+        record, patched = self.wire()
+        outcome = {}
+
+        def post():
+            outcome["result"] = self.request("POST", "/api/chat", payload, args, gone=Stopped())
+
+        _, release = self.hold_the_folder()
+        with patched:
+            thread = threading.Thread(target=post)
+            started = time.monotonic()
+            thread.start()
+            time.sleep(0.6)
+            self.assertTrue(thread.is_alive())  # waiting for the folder, which is held
+            self.assertEqual(record["sent"], [])
+            self.assertEqual(args.reply_slots._value, 1)  # this request holds one of the two reply slots
+            stopped.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(record["sent"], [])  # never dispatched
+        status, _, content = outcome["result"]
+        self.assertEqual((status, content), (200, b""))  # nothing to tell a page that stopped the reply
+        self.assertEqual(args.reply_slots._value, 2)  # the slot is back
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"], saved["messages"])  # nothing saved
+        release.touch()
+
+    def test_a_request_waits_for_the_folder_while_the_page_is_still_there_and_then_goes_out(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        record, patched = self.wire()
+        _, release = self.hold_the_folder()
+        outcome = {}
+        with patched:
+            thread = threading.Thread(target=lambda: outcome.update(events=self.go(payload)))
+            thread.start()
+            time.sleep(0.5)
+            self.assertEqual(record["sent"], [])
+            release.touch()
+            thread.join(timeout=20)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(record["sent"]), 1)
+        self.assertTrue(outcome["events"][-1].get("done"), outcome["events"])
+
     def test_a_loaded_chat_carries_the_stamp_of_the_file_it_was_read_from(self):
         saved = self.seed(self.FACT, "Noted.", exchanges=3, size=200)
         loaded = chat_store.load_chat(self.dir, saved["id"])
@@ -3188,7 +3370,7 @@ class BrowserRecallTests(TempDirTests):
             status, _, body = self.request("GET", "/api/chats")
             self.assertEqual(status, 200)
             self.assertEqual((json.loads(body)["skipped"], len(json.loads(body)["chats"])), (1, 1))
-            self.assertEqual(self.request("GET", f"/api/chats/{saved['id']}")[0], 413)
+            self.assertEqual(self.request("GET", f"/api/chats/{saved['id']}")[0], 404)  # as an unknown chat, see below
             events, calls, _ = self.send(payload)
             self.assertEqual(calls, [])
             self.assertEqual(list(events[-1]), ["error"])  # a plain error, not a conflict the page tries to reload
@@ -3196,6 +3378,23 @@ class BrowserRecallTests(TempDirTests):
             self.assertEqual(self.request("DELETE", f"/api/chats/{saved['id']}")[0], 404)
         self.assertEqual(self.bytes_of(saved), before)
         self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["id"], saved["id"])  # under the limit, as before
+
+    def test_an_oversize_file_is_answered_exactly_like_an_unknown_chat_whoever_made_it(self):
+        terminal = self.seed("Hi", "Hello", exchanges=3)
+        terminal_file = chat_store.load_chat(self.dir, terminal["id"])
+        terminal_file["source"] = "terminal"
+        chat_store.save_chat(self.dir, terminal_file, written=True)
+        browser = self.seed("Hi", "Hello", exchanges=3)
+        unknown = chat_store.new_id()
+        with patch.object(chat_store, "MAX_CHAT_BYTES", 100), patch("chat_store.json.load", side_effect=AssertionError):
+            answers = {name: self.request("GET", f"/api/chats/{chat_id}") for name, chat_id in (
+                ("terminal", terminal["id"]), ("browser", browser["id"]), ("unknown", unknown),
+            )}
+        self.assertEqual({status for status, _, _ in answers.values()}, {404})
+        self.assertEqual(answers["terminal"], answers["unknown"])
+        self.assertEqual(answers["browser"], answers["unknown"])
+        for _, head, content in answers.values():
+            self.assertNotIn(terminal["id"], head + content.decode("utf-8"))
 
     # A save that would push a chat over the limit.
 

@@ -6,6 +6,7 @@ Standard library only. Nothing here talks to the network or to the model. A chat
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -41,6 +42,10 @@ class ChatStoreError(Exception):
 
 class ChatMissing(ChatStoreError):
     """There is no file for this chat id."""
+
+
+class LockCancelled(Exception):
+    """The caller's stop flag became true while it waited for the folder lock: the lock was not taken."""
 
 
 class ChatUnreadable(ChatStoreError, OSError):
@@ -181,19 +186,25 @@ def add_turn(chat, prompt, reply, *, lookup=False, truncated=False, turn_id=None
 
 REPLACE_TRIES = 20  # Windows refuses to replace a file another program has open; it is usually brief
 LOCK_FILE = ".lock"
+LOCK_POLL = 0.05  # seconds between two looks at the stop flag while the folder lock is held by someone else
 
 if os.name == "nt":
     import msvcrt
 
-    def _lock_file(handle):
+    def _lock_file(handle, cancelled=None):
         handle.seek(0)
-        while True:  # LK_LOCK itself waits about 10 seconds before it gives up
+        # LK_LOCK itself waits about 10 seconds and then reports EDEADLOCK, so it is asked again. LK_NBLCK, used when
+        # there is a stop flag to look at, reports EACCES at once while someone else holds the lock.
+        busy = (errno.EDEADLOCK,) if cancelled is None else (errno.EDEADLOCK, errno.EACCES)
+        while True:
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if cancelled is None else msvcrt.LK_NBLCK, 1)
                 return
             except OSError as error:
-                if error.errno != 36:  # EDEADLOCK: still locked after those tries
+                if error.errno not in busy:
                     raise
+                if cancelled is not None:
+                    _wait_or_stop(cancelled)
 
     def _unlock_file(handle):
         handle.seek(0)
@@ -201,11 +212,33 @@ if os.name == "nt":
 else:
     import fcntl
 
-    def _lock_file(handle):
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    def _lock_file(handle, cancelled=None):
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if cancelled is None else fcntl.LOCK_NB))
+                return
+            except BlockingIOError:
+                _wait_or_stop(cancelled)
 
     def _unlock_file(handle):
         fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _wait_or_stop(cancelled):
+    """Wait one poll of the lock, or raise LockCancelled when the stop flag is already true."""
+    if cancelled():
+        raise LockCancelled
+    time.sleep(LOCK_POLL)
+
+
+def _take(lock, cancelled):
+    """Take a threading lock, asking the stop flag between short waits when there is one."""
+    if cancelled is None:
+        lock.acquire()
+        return
+    while not lock.acquire(timeout=LOCK_POLL):
+        if cancelled():
+            raise LockCancelled
 
 
 if os.name == "nt":
@@ -286,16 +319,20 @@ _lock_depth = 0  # how many locked() blocks this program is inside; only the thr
 
 
 @contextmanager
-def locked(directory):
+def locked(directory, cancelled=None):
     """Hold the chats folder against every other save and delete, in this program and in others.
 
     The terminal, the browser server and the chats command can all run at once, so a lock
     inside one program is not enough: the lock is on a file in the folder, which the operating
     system releases if the program dies. A caller that loads, changes and saves a chat holds
     it around all three; the save inside takes it again without waiting. Creates the folder.
+
+    With `cancelled`, a function that says whether the caller was stopped, the wait for a lock someone else holds is made
+    in short steps that ask it, and raises LockCancelled instead of waiting on: the lock is then not held.
     """
     global _lock_depth
-    with LOCK:
+    _take(LOCK, cancelled)
+    try:
         if _lock_depth:
             _lock_depth += 1
             try:
@@ -306,13 +343,15 @@ def locked(directory):
         directory = Path(directory)
         _make_folder(directory)
         with open(directory / LOCK_FILE, "a+b") as handle:
-            _lock_file(handle)
+            _lock_file(handle, cancelled)
             _lock_depth = 1
             try:
                 yield
             finally:
                 _lock_depth = 0
                 _unlock_file(handle)
+    finally:
+        LOCK.release()
 
 
 def _tombstone(chat_id):
