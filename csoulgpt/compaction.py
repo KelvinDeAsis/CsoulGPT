@@ -7,6 +7,9 @@ Phase 1, prepare(), may call the model: it summarizes the oldest whole chunks of
 history nears the room it can use, and returns a Compaction. Phase 2 is pure and lives in prompts.py: the
 Compaction gives _build_messages() one memory message that only takes the room left over after everything
 else. Nothing here raises ChatError into a reply except a cancelled one (ReplyCancelled).
+
+The Compaction also hands the original messages it hides to recall.py (Compaction.recall), which may quote a few of
+them exactly. That never changes what is summarized, pinned or saved.
 """
 
 from collections import OrderedDict

@@ -594,7 +594,7 @@ def _resolve(units, sequence, query):
     removed = set()  # message indices of units that are replaced or withdrawn
     added = []
 
-    for number, (item, anchors, sentence) in enumerate(_withdrawals(users, query)):
+    for item, anchors, sentence in (_withdrawals(users, query) if facts else ()):
         before = [user for user in users if user.index < item.index][-1:]
         hit = [
             unit for unit in facts if unit.index < item.index and unit.index not in removed
