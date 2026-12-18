@@ -3678,7 +3678,9 @@ class Phase4RecallTests(unittest.TestCase):
                         if "evidence" in case:
                             present = contains(attempt["request"], case["evidence"])
                             self.assertEqual(grade["evidence_sent"], present)
-                            if not enabled or group in ("beyond_transport", "corrected") or audit:
+                            # The transport path and the audit controls must carry their evidence; the other groups are counted, not
+                            # asserted, so the smoke test never pins the product to holdout answers.
+                            if not enabled or group == "beyond_transport" or audit:
                                 self.assertEqual(present, enabled, f"{kind} evidence")
                             evidence_counts[group, kind] = evidence_counts.get((group, kind), 0) + present
                             if audit:
