@@ -3327,11 +3327,15 @@ def recall_canary_hit(messages, marker):
 
 
 def _recall_unwrap(text):
+    # A loop, not recursion: a reply wrapped in a thousand quote marks must not crash the collection.
     text = text.strip()
-    for left, right in (("**", "**"), ("\"", "\""), ("“", "”"), ("‘", "’"), ("'", "'"), ("`", "`")):
-        if text.startswith(left) and text.endswith(right) and len(text) > len(left) + len(right):
-            return _recall_unwrap(text[len(left):-len(right)])
-    return text
+    while True:
+        for left, right in (("**", "**"), ("\"", "\""), ("“", "”"), ("‘", "’"), ("'", "'"), ("`", "`")):
+            if text.startswith(left) and text.endswith(right) and len(text) > len(left) + len(right):
+                text = text[len(left):-len(right)].strip()
+                break
+        else:
+            return text
 
 
 def recall_grade(case, reply, messages, *, failure=None, truncated=False):

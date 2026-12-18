@@ -3525,6 +3525,10 @@ class UnicodeSpaceTests(unittest.TestCase):
 
 
 class Phase4RecallTests(unittest.TestCase):
+    def test_unwrapping_a_reply_in_a_thousand_quote_marks_does_not_crash(self):
+        self.assertEqual(evaluate_chat._recall_unwrap('"' * 1100 + "x" + '"' * 1100), "x")
+        self.assertEqual(evaluate_chat._recall_unwrap('**"Hello."**'), "Hello.")
+
     def test_audit_controls_append_to_the_original_sixty(self):
         fixture = evaluate_chat.load_recall_probes()
         cases = evaluate_chat._recall_cases(fixture, "all", None)

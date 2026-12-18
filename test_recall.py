@@ -1353,3 +1353,14 @@ class SeventhAuditTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ManyWordsTests(unittest.TestCase):
+    def test_a_question_of_hundreds_of_words_over_a_long_message_stays_fast(self):
+        words = [f"zq{index}word" for index in range(400)]
+        message = " ".join(f"{word} " + "filler " * 30 for word in words)
+        started = time.perf_counter()
+        found = recall(" ".join(words) + "?", [{"role": "user", "content": message}, {"role": "assistant", "content": "Ok."}])
+        self.assertLess(time.perf_counter() - started, 2.0)
+        self.assertTrue(found)
+

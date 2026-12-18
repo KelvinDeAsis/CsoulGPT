@@ -43,6 +43,7 @@ CANDIDATES = 40  # messages, best first, that are read sentence by sentence
 CANCEL_EVERY = 64  # messages between two looks at the cancel flag
 MIN_SPAN_TOKENS = 64  # a span cut shorter than this is dropped instead
 KEEP_SHARE = 0.5  # a span must score at least this share of the best one's score
+AROUND_TRIES = 4  # matched words tried as the centre of a cut when no cut keeps the words a span needs
 WATCH_EVERY = 100_000  # characters of reading between two looks at the cancel flag, inside and between messages
 CLIP_WINDOW = 600  # characters a cut keeps around a cluster of matched words, when choosing where to cut
 OPENING_TOKENS = 40  # estimated tokens of a message's first sentence, kept before a cut that left it out
@@ -1085,8 +1086,15 @@ def _around_strongest(unit, opening, at_start):
     span needs (a long aside between "workshop" and "door"). The cut that keeps the most words wins, the more telling one
     first, so at least the strongest word is quoted; None when none of them fits."""
     best, best_seen = None, 0
-    for term in unit.strong or sorted(unit.terms):
-        place = next((token.start() for token in _TOKEN.finditer(unit.text) if _key(token.group()) == term), None)
+    # One pass finds where each matched word first appears, and only the few most telling words are tried: a question
+    # of hundreds of words must not make this a cut per word over a long message (and hold Stop up meanwhile).
+    places = {}
+    for token in _TOKEN.finditer(unit.text):
+        key = _key(token.group())
+        if key in unit.terms and key not in places:
+            places[key] = token.start()
+    for term in list(unit.strong or sorted(unit.terms))[:AROUND_TRIES]:
+        place = places.get(term)
         if place is None:
             continue
         cut = _clip(unit.text, place, RECALL_SPAN_TOKENS, opening, at_start)
