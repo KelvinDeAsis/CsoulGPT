@@ -27,6 +27,9 @@ VERSION = 1
 TITLE_LIMIT = 60
 ID_PATTERN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 LOOKUP_COMMAND = "/lookup"
+# The largest saved chat file this app opens. A chat is read whole, and exact recall reads the messages the page left
+# out, so a limit keeps one request from loading an unbounded file. Far above any chat the app writes in normal use.
+MAX_CHAT_BYTES = 64 * 1024 * 1024
 # Reentrant, so a caller can hold it around a load-change-save of one chat. Reads take it too:
 # on Windows a file another thread has open cannot be replaced.
 LOCK = threading.RLock()
@@ -42,6 +45,10 @@ class ChatMissing(ChatStoreError):
 
 class ChatUnreadable(ChatStoreError, OSError):
     """The chat's file exists but cannot be read now, for example while another program holds it."""
+
+
+class ChatTooLarge(ChatStoreError):
+    """The chat's file is bigger than MAX_CHAT_BYTES, so it is not read. The file is left as it is."""
 
 
 class ChatDeleted(ChatStoreError):
@@ -464,6 +471,11 @@ def load_chat(directory, chat_id):
         for attempt in range(REPLACE_TRIES):
             try:
                 with open(path, encoding="utf-8") as file:
+                    # The size of the file just opened, so the check and the read are about the same file.
+                    if os.fstat(file.fileno()).st_size > MAX_CHAT_BYTES:
+                        raise ChatTooLarge(
+                            f"Saved chat {chat_id} is too large to open: it is over {MAX_CHAT_BYTES // (1024 * 1024)} MiB."
+                        )
                     chat = json.load(file)
                 break
             except FileNotFoundError:

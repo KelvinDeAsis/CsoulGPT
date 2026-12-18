@@ -1049,6 +1049,66 @@ class BrowserServerTests(IsolatedEnvironmentTests):
         with running_server(args, quick) as server, patch("browser_chat.stream_reply", side_effect=slow):
             self.assertEqual(self.exchange(server, args), (200, [{"text": "late"}, {"done": True}]))
 
+    def test_a_saved_chat_over_the_transport_limit_recalls_over_a_real_connection(self):
+        import tempfile
+
+        import chat_store
+
+        fact, asked = "My sister lives in Lisbon.", "Where does my sister live?"
+        with tempfile.TemporaryDirectory() as folder:
+            saved = chat_store.new_chat(model=DEFAULT_MODEL, source="browser")
+            chat_store.add_turn(saved, fact, "Noted.")
+            for number in range(100):
+                chat_store.add_turn(saved, "x" * (6000 + number), "y" * (6000 + number))
+            chat_store.save_chat(folder, saved, new=True)
+            args = arguments()
+            args.chats, args.compact, args.compaction_cache = folder, True, SummaryCache()
+            args.summarizer = lambda *_, **__: "They discussed x and y."
+            seen = []
+
+            def stream(_args, messages, **__):
+                seen.append(messages)
+                yield "Lisbon."
+
+            def call(server, method, path, body=None):
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=60)
+                try:
+                    headers = {"X-CsoulGPT-Key": args.api_key, "Origin": f"http://127.0.0.1:{server.server_port}"}
+                    if body is not None:
+                        headers["Content-Type"] = "application/json"
+                    connection.request(method, path, json.dumps(body) if body is not None else None, headers)
+                    response = connection.getresponse()
+                    return response.status, response.getheader("Content-Security-Policy"), response.read()
+                finally:
+                    connection.close()
+
+            with running_server(args) as server, patch("browser_chat.stream_reply", side_effect=stream):
+                status, _, body = call(server, "GET", f"/api/chats/{saved['id']}")
+                self.assertEqual(status, 200)
+                detail = json.loads(body)
+                messages = [{"role": m["role"], "content": m["content"]} for m in detail["messages"]]
+                offset = len(messages)
+                while offset >= 2 and len(json.dumps(messages[offset - 2:], separators=(",", ":"))) <= 900 * 1024 - 1000:
+                    offset -= 2
+                offset += 2
+                self.assertGreater(offset, 0)  # the page would omit the opening exchange
+                status, policy, body = call(server, "POST", "/api/chat", {
+                    "prompt": asked, "history": messages[offset:], "history_offset": offset,
+                    "chat": saved["id"], "turn": "t1", "revision": detail["revision"],
+                })
+                events = [json.loads(line) for line in body.splitlines()]
+                self.assertEqual((status, events[-1].get("done")), (200, True), events)
+                self.assertIn("frame-ancestors 'none'", policy)
+                (request,) = seen
+                quote = [m for m in request if m["role"] == "system" and m["content"].startswith("Exact earlier messages")]
+                self.assertEqual(len(quote), 1)
+                self.assertEqual(json.loads(quote[0]["content"].splitlines()[1])["text"], fact)
+                # A file too large to open is an error the page can show, not a crash or a silent miss.
+                with patch.object(chat_store, "MAX_CHAT_BYTES", 1000):
+                    self.assertEqual(call(server, "GET", f"/api/chats/{saved['id']}")[0], 413)
+                    status, _, body = call(server, "GET", "/api/chats")
+                    self.assertEqual((status, json.loads(body)["skipped"]), (200, 1))
+
     def test_a_third_simultaneous_reply_is_refused_and_the_slots_come_back(self):
         started = threading.Semaphore(0)
         release = threading.Event()

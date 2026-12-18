@@ -185,6 +185,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         except chat_store.ChatUnreadable:
             self.send_error(503)  # the file exists but cannot be read now: the page offers Retry
             return
+        except chat_store.ChatTooLarge:
+            self.send_error(413)  # never opened here, so it is not mistaken for a deleted chat
+            return
         except chat_store.ChatStoreError:
             self.send_error(404)
             return
@@ -221,6 +224,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 return None
         except chat_store.ChatUnreadable as error:
             raise ChatError("Could not read the saved chat. Check that the chat folder is available, then try again.") from error
+        except chat_store.ChatTooLarge as error:
+            # Not a mismatch the page can fix by reloading, so a plain error: the chat is left as it is.
+            raise ChatError(f"{error} Start a new chat to keep chatting.") from error
         except chat_store.ChatStoreError:
             pass
         else:
@@ -326,6 +332,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         previous = history[-1]["content"] if incomplete is None and history and not looking else None
         turn = Turn(chat_id, turn_id, prompt, looking or was_lookup, incomplete, revision)
         saved = None
+        prefix = ()  # the saved messages the page left out, for exact recall only
         if self.saving_to() is not None and chat_id is not None:
             if "revision" not in request or turn_id is None:
                 raise ChatConflict("Refresh CsoulGPT before sending from this page.")
@@ -339,6 +346,10 @@ class ChatHandler(BaseHTTPRequestHandler):
                 expected = [{"role": m["role"], "content": m["content"]} for m in saved["messages"][:end]]
             if offset + len(history) != len(expected) or history != expected[offset:]:
                 raise ChatConflict("This page's messages do not match the saved chat. Start a new chat to keep chatting.")
+            # What the page left out is only ever the front of the very copy that was just checked against the page:
+            # the same revision, the same ID, and a history that is exactly the rest. It stops where a turn being
+            # continued begins, so that turn is never quoted. No other chat or file is read for it.
+            prefix = expected[:offset]
         if incomplete is None and not looking:
             # The user's words in this page's chat, and no other: a different chat starts with an empty history.
             # With older messages left out of the history, the name may be among them, so "unknown" is not claimed.
@@ -346,15 +357,17 @@ class ChatHandler(BaseHTTPRequestHandler):
             answer = shortcut_reply(prompt, previous, said, complete=offset == 0)
             if answer is not None:
                 return answer, None, None, None, None, turn
-        # Older messages are summarized before the request is built, and the browser is told while it waits.
+        # Older messages are summarized before the request is built, and the browser is told while it waits. A page
+        # that sent no history at all can still have a saved prefix to recall from (its newest exchange was too large).
         memory = None
-        if history and getattr(self.args, "compact", False):
+        if (history or prefix) and getattr(self.args, "compact", False):
             memory = compaction.prepare(
                 history, offset, args=self.args, store_summaries=(
                     compaction.stored_summaries(saved, self.args.model, chat_store.valid_summaries) if saved else ()
                 ),
                 cache_scope=("browser", self.saving_to(), chat_id or object()),
                 cancelled=self.client_gone, on_status=on_status,
+                prefix=prefix, prefix_start=0, recall=True,
             )
             if memory is not None:
                 turn = turn._replace(summaries=tuple(memory.unsaved()))
