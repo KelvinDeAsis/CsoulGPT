@@ -425,8 +425,9 @@ class Compaction:
 
     @property
     def recallable(self):
-        """Whether exact recall was asked for and some original message is hidden from the model."""
-        return self.recalling and (self.active or bool(self.prefix))
+        """Whether exact recall was asked for. Some original message may be hidden from the model: one covered by a
+        summary, one the page left out, or, whatever compaction did, one the token budget leaves out of a request."""
+        return self.recalling
 
     def recall(self, history, prompt, *, visible=(), start=None):
         """The Recall of hidden originals that answer the prompt, minus what the request already shows word for word.

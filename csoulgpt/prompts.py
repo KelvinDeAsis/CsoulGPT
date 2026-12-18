@@ -282,15 +282,20 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         # not settle within RECALL_PASSES, it carries none.
         sent_from = settle(None)[1]
         result = settle(None)
+        attempts, accepted = [], None
         for _ in range(RECALL_PASSES):
             found = memory.recall(history, prompt, visible=[m["content"] for m in [*taken[3], *history[sent_from:]]], start=sent_from)
+            attempts.append(found)
             attempt = settle(found, sent_from)
             if len(attempt[0]) == len(taken[3]):
                 break  # nothing to quote for this suffix: the request is the one without a quote
             if attempt[1] == sent_from:
-                result = attempt
+                result, accepted = attempt, found
                 break
             sent_from = attempt[1]
+        for found in attempts:
+            if found is not accepted:
+                found.stats.unsent()  # a quote worked out for a request that was not sent is not reported as sent
         recalled, start, remaining, reminded = result
     else:
         start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded)

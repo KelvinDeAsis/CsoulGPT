@@ -1804,6 +1804,79 @@ class RecallDroppedCorrectionTests(unittest.TestCase):
         self.assertEqual([m for m in messages if m["role"] != "system"][-3:-1], history[-2:])
 
 
+class RecallBelowTriggerTests(unittest.TestCase):
+    """Compaction is on but has not triggered: the messages the budget leaves out are still recallable."""
+
+    PROMPT_TOKENS = 17_000
+
+    def setUp(self):
+        self.args = arguments()
+        room = history_room(self.args)
+        self.history = []
+        while sum(exchange_costs(self.history)) <= 0.7 * TRIGGER * room:
+            self.history += conversation_of(1, first=len(self.history) // 2)
+        self.history[0]["content"] = FACT + " " + self.history[0]["content"]
+        self.view = prepare(self.history, 0, args=self.args, recall=True)
+        self.assertFalse(self.view.active)  # below the trigger: nothing is summarized
+
+    def request(self, prompt, view=None, history=None):
+        return _build_messages(
+            self.history if history is None else history, prompt, 2048, None, model=MODEL, memory=self.view if view is None else view,
+        )
+
+    def long_prompt(self, question=ASKED):
+        each = message_cost({"content": "lorem ipsum " * 100}) / 100
+        return question + " " + "lorem ipsum " * int(self.PROMPT_TOKENS / each)  # takes room that older exchanges would use
+
+    def test_a_long_prompt_trims_older_exchanges_and_the_trimmed_fact_is_quoted(self):
+        plain = self.request(ASKED)
+        self.assertIsNone(quote_of(plain))
+        self.assertIn(FACT, plain[1]["content"])  # a short prompt: everything is still sent word for word
+        messages = self.request(self.long_prompt())
+        self.assertNotIn(FACT, "".join(m["content"] for m in messages if m["role"] != "system"))  # the budget left it out
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
+        entry = json.loads(quote["content"].splitlines()[1])
+        self.assertEqual((entry["message"], entry["role"]), (1, "user"))
+        self.assertIn(FACT, entry["text"])
+        self.assertLessEqual(message_cost(quote), RECALL_TOKENS)
+        self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+
+    def test_the_stats_report_the_spans_that_were_sent(self):
+        self.request(self.long_prompt())
+        stats = self.view.recall_stats
+        self.assertEqual((stats.spans, stats.indices), (1, [0]))
+        self.assertGreater(stats.tokens, 0)
+
+    def test_a_miss_or_a_short_prompt_leaves_the_request_byte_identical(self):
+        for prompt in (ASKED, self.long_prompt("What is the boiling point of water?"), "What is the boiling point of water?"):
+            with self.subTest(prompt=prompt[:40]):
+                actual = self.request(prompt)
+                expected = self.request(prompt, view=prepare(self.history, 0, args=self.args))
+                self.assertEqual(json.dumps(actual), json.dumps(expected))
+                if "boiling" in prompt:
+                    self.assertIsNone(quote_of(actual))
+
+    def test_a_correction_the_budget_leaves_out_too_is_read_as_hidden(self):
+        history = [dict(message) for message in self.history]
+        history[2]["content"] = "Actually, my sister moved to Faro. " + history[2]["content"]
+        messages = self.request(self.long_prompt(), history=history, view=prepare(history, 0, args=self.args, recall=True))
+        entries = [json.loads(line) for line in quote_of(messages)["content"].splitlines()[1:]]
+        self.assertTrue(any(entry["message"] == 3 for entry in entries), entries)
+        for entry in entries:
+            if FACT in entry["text"]:
+                self.assertIn("replaced_by", entry)
+
+    def test_with_recall_off_nothing_is_quoted(self):
+        view = prepare(self.history, 0, args=self.args)
+        self.assertIsNone(quote_of(self.request(self.long_prompt(), view=view)))
+
+    def test_with_compaction_off_the_request_is_the_plain_one(self):
+        self.assertIsNone(prepare(self.history, 0, args=arguments(compact=False), recall=True))
+        messages = _build_messages(self.history, self.long_prompt(), 2048, None, model=MODEL, memory=None)
+        self.assertIsNone(quote_of(messages))
+
+
 class ScriptedMemory:
     """A memory that hides nothing but quotes something bigger every time it is asked, so the quote never settles."""
 
@@ -1813,6 +1886,8 @@ class ScriptedMemory:
     def __init__(self, texts):
         self.texts = texts
         self.starts = []
+        self.found = []
+        self.recall_stats = None
 
     def floor(self, length):
         return 0
@@ -1824,7 +1899,10 @@ class ScriptedMemory:
         number = len(self.starts)
         self.starts.append(start)
         text = self.texts[min(number, len(self.texts) - 1)]
-        return Recall(spans=(Span(0, "user", text),))
+        found = Recall(spans=(Span(0, "user", text),))
+        self.found.append(found)
+        self.recall_stats = found.stats
+        return found
 
 
 class RecallSettleTests(unittest.TestCase):
@@ -1862,6 +1940,17 @@ class RecallSettleTests(unittest.TestCase):
             number = next(index for index, text in enumerate(memory.texts) if text in quote["content"])
             self.assertEqual(memory.starts[number], sent)
         self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE)
+
+    def test_the_stats_report_only_the_spans_that_were_sent(self):
+        for steps in ([1, 2, 3, 4], [1, 1, 1], [3, 1, 1], [1]):
+            with self.subTest(steps=steps):
+                history, memory, max_tokens = self.scenario(steps)
+                messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+                sent = quote_of(messages) is not None
+                self.assertEqual(memory.recall_stats.spans, int(sent))  # an abandoned settlement reports none
+                self.assertEqual(memory.recall_stats.indices, [0] if sent else [])
+                self.assertEqual(memory.recall_stats.tokens > 0, sent)
+                self.assertEqual(sum(found.stats.spans for found in memory.found), int(sent))
 
     def test_a_quote_that_stops_growing_is_sent_with_the_suffix_it_was_worked_out_against(self):
         history, memory, max_tokens = self.scenario([1, 1, 1])

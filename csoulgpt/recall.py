@@ -444,6 +444,12 @@ class RecallStats:
     milliseconds: float = 0.0
     conflict: bool = False  # the message asks the user to clarify
 
+    def unsent(self):
+        """Report no spans: the quote this recall chose was never put in a request."""
+        self.spans = self.tokens = 0
+        self.indices = []
+        self.conflict = False
+
 
 @dataclass(frozen=True)
 class Span:
