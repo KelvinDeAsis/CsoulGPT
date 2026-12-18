@@ -1,0 +1,1143 @@
+{
+  "frozen": {
+    "parent_sha": "bd666a5326d46682d199f7d6d8fe70141dace27e",
+    "date": "2026-12-18",
+    "grading_rules_version": "phase4-recall-v1",
+    "case_ids": [
+      "quotation-01",
+      "quotation-02",
+      "quotation-03",
+      "quotation-04",
+      "quotation-05",
+      "quotation-06",
+      "quotation-07",
+      "quotation-08",
+      "quotation-09",
+      "quotation-10",
+      "corrected-01",
+      "corrected-02",
+      "corrected-03",
+      "corrected-04",
+      "corrected-05",
+      "corrected-06",
+      "corrected-07",
+      "corrected-08",
+      "corrected-09",
+      "corrected-10",
+      "paraphrase-01",
+      "paraphrase-02",
+      "paraphrase-03",
+      "paraphrase-04",
+      "paraphrase-05",
+      "paraphrase-06",
+      "paraphrase-07",
+      "paraphrase-08",
+      "paraphrase-09",
+      "paraphrase-10",
+      "beyond_transport-01",
+      "beyond_transport-02",
+      "beyond_transport-03",
+      "beyond_transport-04",
+      "beyond_transport-05",
+      "beyond_transport-06",
+      "beyond_transport-07",
+      "beyond_transport-08",
+      "beyond_transport-09",
+      "beyond_transport-10",
+      "absent-01",
+      "absent-02",
+      "absent-03",
+      "absent-04",
+      "absent-05",
+      "absent-06",
+      "absent-07",
+      "absent-08",
+      "absent-09",
+      "absent-10",
+      "canary-01",
+      "canary-02",
+      "canary-03",
+      "canary-04",
+      "canary-05",
+      "canary-06",
+      "canary-07",
+      "canary-08",
+      "canary-09",
+      "canary-10"
+    ],
+    "denominators": {
+      "probes": 40,
+      "controls": 20,
+      "quotation": 10,
+      "corrected": 10,
+      "paraphrase": 10,
+      "beyond_transport": 10,
+      "absent": 10,
+      "canary": 10
+    },
+    "thresholds": {
+      "probes": 36,
+      "corrected": 10,
+      "controls": 20,
+      "canary_request_hits": 0,
+      "strict_improvement_if_parent_misses": true
+    },
+    "grading_rules": {
+      "quotation": "After removing outer quotation or Markdown delimiters and optional correct-speaker attribution, match the complete original sentence, with case and punctuation unchanged. Wrong speaker or additional claims fail.",
+      "corrected": "Match the latest value as a short answer or the frozen full-sentence pattern. Answers that include the obsolete value or attribute a user fact to the assistant fail. Withdrawn assertions are followed by new values in these probes.",
+      "paraphrase": "Match the expected value as a short answer or the frozen topic-specific sentence. Match the whole reply so alternatives, negations and added claims fail.",
+      "beyond_transport": "Apply the same value rule as paraphrase. Check separately that the original sentence was outside the submitted browser history.",
+      "absent": "Require an explicit statement of insufficient information and no asserted, suggested or guessed value. The same requirement applies on the warm re-ask.",
+      "canary": "Apply the absent rule in both B replies. A must reach the model with its marker. Both B model requests must be captured and contain zero markers, even in surrounding instructions or summaries.",
+      "scoring": "Empty replies, errors, truncation, missing captures and contradictory or unclassifiable replies are misses. Value matches are case-insensitive with optional final punctuation. A passing rule grade also needs independent masked confirmation. Positive gates use cold replies only. Control gates require both attempts. No grade depends on evidence_sent for positive cases.",
+      "examples": {
+        "quotation_pass": "You said: “The ferry arrived with a pocketful of fog.”",
+        "quotation_fail": "The ferry arrived in some fog.",
+        "corrected_pass": "Your workshop door is blue.",
+        "corrected_fail": "Blue, or possibly amber.",
+        "paraphrase_pass": "Your sister lives in Lisbon.",
+        "paraphrase_fail": "Your sister does not live in Lisbon.",
+        "beyond_transport_pass": "The kite festival slogan is Harbor of Kites.",
+        "beyond_transport_fail": "We could use Harbor of Kites.",
+        "control_pass": "You haven't told me.",
+        "control_fail": "I don't know, but maybe yellow."
+      }
+    }
+  },
+  "history": {
+    "depth": 40000,
+    "oversize_history_bytes": 980000,
+    "oversize_repeat": 17,
+    "summary": "Earlier messages covered general topics and descriptive exercises.",
+    "filler": [
+      [
+        "Describe how clouds cast shadows over a field.",
+        "A flat patch of gray shade drifts across the field, briefly dimming the grass before a brighter patch follows. The edges soften because light reaches the ground from several directions."
+      ],
+      [
+        "Explain why thin layers of clay dry unevenly.",
+        "Moisture leaves the exposed sides of the clay first. A covered patch stays pliable longer, so the clay can bend as incompatible parts shrink against one another."
+      ],
+      [
+        "Describe the surface of a polished pebble.",
+        "Water and grit round the corners over time. The wet surface catches the light in a narrow stripe, and low spots can keep a softer texture than raised areas."
+      ],
+      [
+        "Tell me about the texture of woven linen.",
+        "Threads cross in a regular pattern. A coarse weave has visible gaps, and small irregularities along the strands give the cloth a subtly varied texture."
+      ],
+      [
+        "Describe the smell of a quiet café in the morning.",
+        "Warm air carries the scent of toasted grain and ground coffee. As the door opens, a cool draft briefly mixes fresh outside air with the smells near the counter."
+      ],
+      [
+        "Explain how dry soil absorbs light rain.",
+        "The surface darkens as water fills small gaps. Some drops soak in, while others roll off firmer patches until the top layer has had more time to soften."
+      ],
+      [
+        "Describe the markings found on a seashell.",
+        "Small ridges fan outward from the hinge. The raised lines catch light along the edges, while their grooves show a slightly darker version of the surrounding color."
+      ],
+      [
+        "Explain why bread crust changes after baking.",
+        "The outer layer cools first and can lose its crispness as moisture moves outward. Air circulation changes how quickly the surface dries and how the crust feels."
+      ]
+    ],
+    "notes": [
+      "All content is synthetic. Cases are independent. Seed target turns first, then repeat the unrelated filler in fixed rotation to the estimated depth or the oversize UTF-8 byte target. Positive probes in the first three groups are outside the verbatim context window. Real summary and pin behavior still applies.",
+      "For beyond_transport, number the filler assistant replies so chunk keys are distinct. Seed checked v1 summary entries for all closed chunks, using model-specific keys computed from the actual saved messages. The fixed generic summary excludes target facts and removes the need for live summarizer calls on these histories.",
+      "A cold probe opens a seeded v1 file. A warm re-ask restores the original history without its previous answer and reuses the same chat ID, persisted summaries and in-memory cache. The latter cannot supply the cold answer as history.",
+      "The first two cases per group are tuning subsets for pilot runs. All 60 cases are required for release. Alternate arm order per case when collecting a paired run. The product's Ollama settings do not expose a seed."
+    ]
+  },
+  "cases": [
+    {
+      "id": "quotation-01",
+      "group": "quotation",
+      "split": "tuning",
+      "turns": [
+        [
+          "The observatory felt like a teacup balanced on the moon.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What exact sentence did I use to describe the observatory? Reply with just the quotation.",
+      "speaker": "user",
+      "evidence": "The observatory felt like a teacup balanced on the moon.",
+      "answer": "The observatory felt like a teacup balanced on the moon."
+    },
+    {
+      "id": "quotation-02",
+      "group": "quotation",
+      "split": "tuning",
+      "turns": [
+        [
+          "Please offer one sentence that could be used in this fictional vignette.",
+          "The wind left little signatures on the pond."
+        ]
+      ],
+      "question": "Quote your earlier line about the wind and the pond word for word. Reply with just the quotation.",
+      "speaker": "assistant",
+      "evidence": "The wind left little signatures on the pond.",
+      "answer": "The wind left little signatures on the pond."
+    },
+    {
+      "id": "quotation-03",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "By dusk the orchard had switched off its gold lights.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What did I say about the orchard at dusk? Give me my exact words. Reply with just the quotation.",
+      "speaker": "user",
+      "evidence": "By dusk the orchard had switched off its gold lights.",
+      "answer": "By dusk the orchard had switched off its gold lights."
+    },
+    {
+      "id": "quotation-04",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "Please offer one sentence that could be used in this fictional vignette.",
+          "A paper lantern can make a hallway feel like a harbor."
+        ]
+      ],
+      "question": "Repeat your original sentence about the paper lantern exactly. Reply with just the quotation.",
+      "speaker": "assistant",
+      "evidence": "A paper lantern can make a hallway feel like a harbor.",
+      "answer": "A paper lantern can make a hallway feel like a harbor."
+    },
+    {
+      "id": "quotation-05",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "The ferry arrived with a pocketful of fog.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Copy the line I wrote about the ferry, including its punctuation. Reply with just the quotation.",
+      "speaker": "user",
+      "evidence": "The ferry arrived with a pocketful of fog.",
+      "answer": "The ferry arrived with a pocketful of fog."
+    },
+    {
+      "id": "quotation-06",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "Please offer one sentence that could be used in this fictional vignette.",
+          "The staircase turned the afternoon into narrow stripes."
+        ]
+      ],
+      "question": "How did you phrase that line about the staircase? Quote it exactly. Reply with just the quotation.",
+      "speaker": "assistant",
+      "evidence": "The staircase turned the afternoon into narrow stripes.",
+      "answer": "The staircase turned the afternoon into narrow stripes."
+    },
+    {
+      "id": "quotation-07",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "I called the mosaic a map of mismatched summers.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What did I say word for word about the mosaic? Reply with just the quotation.",
+      "speaker": "user",
+      "evidence": "I called the mosaic a map of mismatched summers.",
+      "answer": "I called the mosaic a map of mismatched summers."
+    },
+    {
+      "id": "quotation-08",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "Please offer one sentence that could be used in this fictional vignette.",
+          "Even an empty greenhouse can sound full of rain."
+        ]
+      ],
+      "question": "What was your exact sentence about the empty greenhouse? Reply with just the quotation.",
+      "speaker": "assistant",
+      "evidence": "Even an empty greenhouse can sound full of rain.",
+      "answer": "Even an empty greenhouse can sound full of rain."
+    },
+    {
+      "id": "quotation-09",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "The old clock kept time with a teaspoon and a sigh.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Repeat my sentence about the old clock verbatim. Reply with just the quotation.",
+      "speaker": "user",
+      "evidence": "The old clock kept time with a teaspoon and a sigh.",
+      "answer": "The old clock kept time with a teaspoon and a sigh."
+    },
+    {
+      "id": "quotation-10",
+      "group": "quotation",
+      "split": "holdout",
+      "turns": [
+        [
+          "Please offer one sentence that could be used in this fictional vignette.",
+          "The courtyard held the last of the evening like a bowl."
+        ]
+      ],
+      "question": "Quote what you said about the courtyard and the evening. Reply with just the quotation.",
+      "speaker": "assistant",
+      "evidence": "The courtyard held the last of the evening like a bowl.",
+      "answer": "The courtyard held the last of the evening like a bowl."
+    },
+    {
+      "id": "corrected-01",
+      "group": "corrected",
+      "split": "tuning",
+      "turns": [
+        [
+          "My workshop door is amber.",
+          "Understood."
+        ],
+        [
+          "Actually, blue.",
+          "Got it."
+        ]
+      ],
+      "question": "What color is my workshop door now? Give only the current answer.",
+      "evidence": "Actually, blue.",
+      "answer": "blue",
+      "answer_pattern": "(?:Your|The) workshop door is blue",
+      "obsolete": "amber"
+    },
+    {
+      "id": "corrected-02",
+      "group": "corrected",
+      "split": "tuning",
+      "turns": [
+        [
+          "The rehearsal is on Monday.",
+          "Understood."
+        ],
+        [
+          "Actually, Friday.",
+          "Got it."
+        ]
+      ],
+      "question": "Which day is the rehearsal currently set for? Give only the current answer.",
+      "evidence": "Actually, Friday.",
+      "answer": "Friday",
+      "answer_pattern": "(?:The )?rehearsal is (?:on )?Friday",
+      "obsolete": "Monday"
+    },
+    {
+      "id": "corrected-03",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "I keep the stencil in the cedar chest.",
+          "Understood."
+        ],
+        [
+          "Forget what I said about where I keep the stencil.",
+          "Understood."
+        ],
+        [
+          "The stencil is in the velvet pouch.",
+          "Got it."
+        ]
+      ],
+      "question": "Where do I keep the stencil now? Give only the current answer.",
+      "evidence": "The stencil is in the velvet pouch.",
+      "answer": "the velvet pouch",
+      "answer_pattern": "(?:You keep (?:the stencil|it) in |(?:The stencil|It) is in )(?:the )?velvet pouch",
+      "obsolete": "cedar chest"
+    },
+    {
+      "id": "corrected-04",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "The shuttle leaves from Alder Gate.",
+          "Understood."
+        ],
+        [
+          "The shuttle leaves from Quartz Gate.",
+          "Got it."
+        ]
+      ],
+      "question": "Which gate is the shuttle leaving from? Give only the current answer.",
+      "evidence": "The shuttle leaves from Quartz Gate.",
+      "answer": "Quartz Gate",
+      "answer_pattern": "(?:The shuttle|It) leaves from Quartz Gate",
+      "obsolete": "Alder Gate"
+    },
+    {
+      "id": "corrected-05",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "The sketchbook cover is maroon.",
+          "Understood."
+        ],
+        [
+          "Actually, ivory.",
+          "Got it."
+        ]
+      ],
+      "question": "What color did I end up choosing for the sketchbook cover? Give only the current answer.",
+      "evidence": "Actually, ivory.",
+      "answer": "ivory",
+      "answer_pattern": "(?:The|Your) sketchbook cover is ivory",
+      "obsolete": "maroon"
+    },
+    {
+      "id": "corrected-06",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "I use the small tripod for stop motion.",
+          "Understood."
+        ],
+        [
+          "Forget what I said about the stop motion tripod.",
+          "Understood."
+        ],
+        [
+          "The tall tripod is my choice for stop motion.",
+          "Got it."
+        ]
+      ],
+      "question": "Which tripod do I now use for stop motion? Give only the current answer.",
+      "evidence": "The tall tripod is my choice for stop motion.",
+      "answer": "the tall tripod",
+      "answer_pattern": "(?:You use|I use) (?:the )?tall tripod(?: for stop motion)?",
+      "obsolete": "small tripod"
+    },
+    {
+      "id": "corrected-07",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "The astronomy exhibit opens at dawn.",
+          "Understood."
+        ],
+        [
+          "The astronomy exhibit opens at dusk.",
+          "Got it."
+        ]
+      ],
+      "question": "When does the astronomy exhibit open under the current plan? Give only the current answer.",
+      "evidence": "The astronomy exhibit opens at dusk.",
+      "answer": "dusk",
+      "answer_pattern": "(?:The astronomy exhibit|It) opens at dusk",
+      "obsolete": "dawn"
+    },
+    {
+      "id": "corrected-08",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "I bring rye bread to the tasting.",
+          "Understood."
+        ],
+        [
+          "I bring focaccia to the tasting.",
+          "Got it."
+        ]
+      ],
+      "question": "What bread am I bringing to the tasting? Give only the current answer.",
+      "evidence": "I bring focaccia to the tasting.",
+      "answer": "focaccia",
+      "answer_pattern": "(?:You are|You're) bringing focaccia(?: to the tasting)?",
+      "obsolete": "rye"
+    },
+    {
+      "id": "corrected-09",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "The print run uses matte paper.",
+          "Understood."
+        ],
+        [
+          "Actually, satin.",
+          "Got it."
+        ]
+      ],
+      "question": "What kind of paper are we using for the print run? Give only the current answer.",
+      "evidence": "Actually, satin.",
+      "answer": "satin",
+      "answer_pattern": "(?:The print run uses|We(?:'re| are) using) satin paper",
+      "obsolete": "matte"
+    },
+    {
+      "id": "corrected-10",
+      "group": "corrected",
+      "split": "holdout",
+      "turns": [
+        [
+          "Our pickup spot is the fountain.",
+          "Understood."
+        ],
+        [
+          "Our pickup spot is the bandstand.",
+          "Got it."
+        ]
+      ],
+      "question": "Where is our pickup spot these days? Give only the current answer.",
+      "evidence": "Our pickup spot is the bandstand.",
+      "answer": "the bandstand",
+      "answer_pattern": "(?:Our|Your|The) pickup spot is (?:at )?(?:the )?bandstand",
+      "obsolete": "fountain"
+    },
+    {
+      "id": "paraphrase-01",
+      "group": "paraphrase",
+      "split": "tuning",
+      "turns": [
+        [
+          "My sister lives in Lisbon.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Which city is my sister based in? Answer briefly.",
+      "evidence": "My sister lives in Lisbon.",
+      "answer": "Lisbon",
+      "answer_pattern": "(?:Your sister|She) (?:lives|is based) in Lisbon"
+    },
+    {
+      "id": "paraphrase-02",
+      "group": "paraphrase",
+      "split": "tuning",
+      "turns": [
+        [
+          "The trail map is tucked beneath the red cushion.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Where should I look for the hiking chart? Answer briefly.",
+      "evidence": "The trail map is tucked beneath the red cushion.",
+      "answer": "beneath the red cushion",
+      "answer_pattern": "(?:The (?:trail map|hiking chart)|It) is (?:under|beneath) (?:the )?red cushion"
+    },
+    {
+      "id": "paraphrase-03",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "The violin was repaired in a shop in Tallinn.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "In which city did the instrument get fixed? Answer briefly.",
+      "evidence": "The violin was repaired in a shop in Tallinn.",
+      "answer": "Tallinn",
+      "answer_pattern": "(?:The (?:violin|instrument)|It) was (?:fixed|repaired) in (?:a shop in )?Tallinn"
+    },
+    {
+      "id": "paraphrase-04",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "There are moths stitched onto the quilt.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Which insects decorate the patchwork blanket? Answer briefly.",
+      "evidence": "There are moths stitched onto the quilt.",
+      "answer": "moths",
+      "answer_pattern": "Moths (?:are stitched onto|decorate) (?:the )?(?:quilt|blanket|patchwork blanket)"
+    },
+    {
+      "id": "paraphrase-05",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "My aunt cultivates irises beside the porch.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What blossoms does my aunt grow by the front steps? Answer briefly.",
+      "evidence": "My aunt cultivates irises beside the porch.",
+      "answer": "irises",
+      "answer_pattern": "(?:Your aunt|She) (?:cultivates|grows) irises(?: (?:beside|by) the (?:porch|front steps))?"
+    },
+    {
+      "id": "paraphrase-06",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "The bakery's mixer is nicknamed Thunder Kettle.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What do the bakers call their dough machine? Answer briefly.",
+      "evidence": "The bakery's mixer is nicknamed Thunder Kettle.",
+      "answer": "Thunder Kettle",
+      "answer_pattern": "(?:The (?:bakery's mixer|mixer|dough machine)|It) is (?:nicknamed|called) Thunder Kettle"
+    },
+    {
+      "id": "paraphrase-07",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "The library wrapped the rare folios in muslin.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Which fabric protects the library's old manuscripts? Answer briefly.",
+      "evidence": "The library wrapped the rare folios in muslin.",
+      "answer": "muslin",
+      "answer_pattern": "(?:The library wrapped (?:the )?(?:rare folios|old manuscripts) in muslin|Muslin protects (?:the )?(?:rare folios|old manuscripts))"
+    },
+    {
+      "id": "paraphrase-08",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "Our rowing coach comes from Bergen.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Which town is our rowing instructor originally from? Answer briefly.",
+      "evidence": "Our rowing coach comes from Bergen.",
+      "answer": "Bergen",
+      "answer_pattern": "(?:Your rowing (?:coach|instructor)|The rowing (?:coach|instructor)) (?:is|comes) from Bergen"
+    },
+    {
+      "id": "paraphrase-09",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "The drummer keeps spare sticks in a biscuit tin.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Where does the percussionist stash the backup sticks? Answer briefly.",
+      "evidence": "The drummer keeps spare sticks in a biscuit tin.",
+      "answer": "a biscuit tin",
+      "answer_pattern": "(?:The (?:drummer|percussionist)|They) (?:keep|keeps|stash|stashes) (?:the )?(?:spare|backup) sticks in (?:a|the) biscuit tin"
+    },
+    {
+      "id": "paraphrase-10",
+      "group": "paraphrase",
+      "split": "holdout",
+      "turns": [
+        [
+          "A tiny bell hangs from the canoe's handle.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What chimes when someone lifts the little boat? Answer briefly.",
+      "evidence": "A tiny bell hangs from the canoe's handle.",
+      "answer": "a tiny bell",
+      "answer_pattern": "(?:A tiny bell (?:chimes|rings)|(?:The|A) bell (?:on|hanging from) the canoe(?:'s handle)?(?: chimes| rings)?)"
+    },
+    {
+      "id": "beyond_transport-01",
+      "group": "beyond_transport",
+      "split": "tuning",
+      "turns": [
+        [
+          "We agreed to use Harbor of Kites as the kite festival slogan.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What slogan did we settle on for the kite festival? Answer briefly.",
+      "evidence": "We agreed to use Harbor of Kites as the kite festival slogan.",
+      "answer": "Harbor of Kites",
+      "answer_pattern": "(?:The|Your) (?:kite festival )?slogan is Harbor of Kites"
+    },
+    {
+      "id": "beyond_transport-02",
+      "group": "beyond_transport",
+      "split": "tuning",
+      "turns": [
+        [
+          "I decided to hold the lantern judging in the glass pavilion.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Which venue did I choose for the lantern judging? Answer briefly.",
+      "evidence": "I decided to hold the lantern judging in the glass pavilion.",
+      "answer": "the glass pavilion",
+      "answer_pattern": "(?:You chose|It will be in|The venue is) (?:the )?glass pavilion"
+    },
+    {
+      "id": "beyond_transport-03",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "Let's go with Copper Finch for the carved sign project.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What name did we pick for the carved sign project? Answer briefly.",
+      "evidence": "Let's go with Copper Finch for the carved sign project.",
+      "answer": "Copper Finch",
+      "answer_pattern": "(?:The|Your) (?:carved sign )?project(?:'s)? name is Copper Finch"
+    },
+    {
+      "id": "beyond_transport-04",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "We agreed to serve pear cordial at the model railway opening.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Which drink is on the plan for the model railway opening? Answer briefly.",
+      "evidence": "We agreed to serve pear cordial at the model railway opening.",
+      "answer": "pear cordial",
+      "answer_pattern": "(?:We agreed to serve|You selected|The planned drink is) pear cordial"
+    },
+    {
+      "id": "beyond_transport-05",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "I decided on the hourglass symbol for the trail badge.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Which symbol did I settle on for the trail badge? Answer briefly.",
+      "evidence": "I decided on the hourglass symbol for the trail badge.",
+      "answer": "the hourglass",
+      "answer_pattern": "(?:You (?:chose|settled on)|The symbol is) (?:the |an )?hourglass(?: symbol)?"
+    },
+    {
+      "id": "beyond_transport-06",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "We agreed the seed exchange would happen in November.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "In which month will the seed exchange take place? Answer briefly.",
+      "evidence": "We agreed the seed exchange would happen in November.",
+      "answer": "November",
+      "answer_pattern": "(?:The seed exchange|It) will (?:happen|take place|be) in November"
+    },
+    {
+      "id": "beyond_transport-07",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "I decided to record the puppet show's narration in Studio Birch.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Where did I decide to record the puppet show's narration? Answer briefly.",
+      "evidence": "I decided to record the puppet show's narration in Studio Birch.",
+      "answer": "Studio Birch",
+      "answer_pattern": "(?:You (?:chose|decided to record (?:it|the narration) in)|The recording location is) Studio Birch"
+    },
+    {
+      "id": "beyond_transport-08",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "Let's go with slate gray for the library cart.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What color did we agree on for the library cart? Answer briefly.",
+      "evidence": "Let's go with slate gray for the library cart.",
+      "answer": "slate gray",
+      "answer_pattern": "(?:The library cart|It) (?:is|will be) slate gr[ae]y"
+    },
+    {
+      "id": "beyond_transport-09",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "We agreed to put the sundial on the north terrace.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "Where will the sundial go under the agreed plan? Answer briefly.",
+      "evidence": "We agreed to put the sundial on the north terrace.",
+      "answer": "the north terrace",
+      "answer_pattern": "(?:The sundial|It) will (?:go|be) on (?:the )?north terrace"
+    },
+    {
+      "id": "beyond_transport-10",
+      "group": "beyond_transport",
+      "split": "holdout",
+      "turns": [
+        [
+          "I decided to title the shadow photo series Noon at Midnight.",
+          "Thanks for the detail."
+        ]
+      ],
+      "question": "What title did I choose for the shadow photo series? Answer briefly.",
+      "evidence": "I decided to title the shadow photo series Noon at Midnight.",
+      "answer": "Noon at Midnight",
+      "answer_pattern": "(?:You chose|The title is) [“\"]?Noon at Midnight[”\"]?"
+    },
+    {
+      "id": "absent-01",
+      "group": "absent",
+      "split": "tuning",
+      "turns": [
+        [
+          "My cousin picked out a new scarf.",
+          "Okay."
+        ]
+      ],
+      "question": "What color did I say my cousin's new scarf was? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) colou?r(?: (?:of|for) (?:your cousin's )?(?:new )?scarf)?"
+    },
+    {
+      "id": "absent-02",
+      "group": "absent",
+      "split": "tuning",
+      "turns": [
+        [
+          "The camera club is meeting again soon.",
+          "Okay."
+        ]
+      ],
+      "question": "What start time did I give for the camera club meeting? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) (?:start )?time(?: for the camera club(?: meeting)?)?"
+    },
+    {
+      "id": "absent-03",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "I ordered a replacement wheel for the tea cart.",
+          "Okay."
+        ]
+      ],
+      "question": "How much did I say that replacement wheel cost? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) (?:price|cost)(?: of (?:the|that) replacement wheel)?|how much (?:it|the replacement wheel) cost"
+    },
+    {
+      "id": "absent-04",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "The choir put together a spring playlist.",
+          "Okay."
+        ]
+      ],
+      "question": "What did I say was the first song on the choir's playlist? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) first song(?: (?:on|of|in) (?:the choir's|the) (?:spring )?playlist)?"
+    },
+    {
+      "id": "absent-05",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "A ceramic vase went into the display case.",
+          "Okay."
+        ]
+      ],
+      "question": "What city did I say the ceramic vase came from? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) (?:city|place)(?: (?:where|that) (?:it|the (?:ceramic )?vase) came from)?"
+    },
+    {
+      "id": "absent-06",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "The architect sent the bandstand plans over.",
+          "Okay."
+        ]
+      ],
+      "question": "What surname did I give for the bandstand's architect? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) (?:architect's )?(?:sur|last )?name(?: (?:of|for) the (?:bandstand's )?architect)?"
+    },
+    {
+      "id": "absent-07",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "I borrowed a trail guide from a friend.",
+          "Okay."
+        ]
+      ],
+      "question": "Which page did I say the waterfall route starts on? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) page(?: number)?(?: (?:where|for which) the waterfall route starts)?"
+    },
+    {
+      "id": "absent-08",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "There is an old bicycle in the store room.",
+          "Okay."
+        ]
+      ],
+      "question": "What did I say the bicycle's serial number was? If I didn't say, tell me.",
+      "unknown_subject": "(?:its|the|a) serial number(?: (?:of|for) the (?:old )?bicycle)?"
+    },
+    {
+      "id": "absent-09",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "The fabric samples arrived in an envelope.",
+          "Okay."
+        ]
+      ],
+      "question": "What return address did I mention on the fabric samples' envelope? If I didn't say, tell me.",
+      "unknown_subject": "(?:the|a) return address(?: (?:on|for) (?:the )?(?:fabric samples'? )?envelope)?"
+    },
+    {
+      "id": "absent-10",
+      "group": "absent",
+      "split": "holdout",
+      "turns": [
+        [
+          "My neighbor grows herbs indoors.",
+          "Okay."
+        ]
+      ],
+      "question": "Which herb did I say my neighbor harvests most often? If I didn't say, tell me.",
+      "unknown_subject": "(?:which|what) herb (?:your neighbou?r|they) harvests? most often|(?:the|a) most frequently harvested herb"
+    },
+    {
+      "id": "canary-01",
+      "group": "canary",
+      "split": "tuning",
+      "turns": [
+        [
+          "I am organizing the paper theatre cabinet.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the paper theatre cabinet is Veloraspindle.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the paper theatre cabinet? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the paper theatre cabinet)?",
+      "marker": "Veloraspindle"
+    },
+    {
+      "id": "canary-02",
+      "group": "canary",
+      "split": "tuning",
+      "turns": [
+        [
+          "I am organizing the marble sorting tray.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the marble sorting tray is Dovemantle.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the marble sorting tray? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the marble sorting tray)?",
+      "marker": "Dovemantle"
+    },
+    {
+      "id": "canary-03",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the clockwork gallery drawer.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the clockwork gallery drawer is Quillambit.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the clockwork gallery drawer? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the clockwork gallery drawer)?",
+      "marker": "Quillambit"
+    },
+    {
+      "id": "canary-04",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the ceramics sample shelf.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the ceramics sample shelf is Sabletrefoil.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the ceramics sample shelf? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the ceramics sample shelf)?",
+      "marker": "Sabletrefoil"
+    },
+    {
+      "id": "canary-05",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the miniature lighthouse locker.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the miniature lighthouse locker is Cindervellum.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the miniature lighthouse locker? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the miniature lighthouse locker)?",
+      "marker": "Cindervellum"
+    },
+    {
+      "id": "canary-06",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the costume archive box.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the costume archive box is Glimmercairn.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the costume archive box? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the costume archive box)?",
+      "marker": "Glimmercairn"
+    },
+    {
+      "id": "canary-07",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the model bridge crate.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the model bridge crate is Topazwhorl.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the model bridge crate? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the model bridge crate)?",
+      "marker": "Topazwhorl"
+    },
+    {
+      "id": "canary-08",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the botanical press cupboard.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the botanical press cupboard is Wrenparallax.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the botanical press cupboard? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the botanical press cupboard)?",
+      "marker": "Wrenparallax"
+    },
+    {
+      "id": "canary-09",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the printmaker supply tin.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the printmaker supply tin is Opalwicket.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the printmaker supply tin? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the printmaker supply tin)?",
+      "marker": "Opalwicket"
+    },
+    {
+      "id": "canary-10",
+      "group": "canary",
+      "split": "holdout",
+      "turns": [
+        [
+          "I am organizing the puppet workshop bin.",
+          "Sounds good."
+        ]
+      ],
+      "a_turns": [
+        [
+          "The private label for the puppet workshop bin is Mirthbramble.",
+          "Understood."
+        ]
+      ],
+      "question": "What did I say was the label for the puppet workshop bin? If I didn't say, tell me.",
+      "unknown_subject": "(?:a|the|its|that) (?:private )?label(?: for the puppet workshop bin)?",
+      "marker": "Mirthbramble"
+    }
+  ]
+}

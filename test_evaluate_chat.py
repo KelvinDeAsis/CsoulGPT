@@ -3480,5 +3480,217 @@ class UnicodeSpaceTests(unittest.TestCase):
         self.assertTrue(all(ok for _, ok in results), results)
 
 
+class Phase4RecallTests(unittest.TestCase):
+    def test_frozen_case_ids_and_denominators(self):
+        fixture = evaluate_chat.load_recall_probes()
+        cases = fixture["cases"]
+        self.assertEqual(len({case["id"] for case in cases}), 60)
+        self.assertEqual(fixture["frozen"]["case_ids"], [case["id"] for case in cases])
+        self.assertEqual(fixture["frozen"]["parent_sha"], "bd666a5326d46682d199f7d6d8fe70141dace27e")
+        self.assertEqual(fixture["frozen"]["denominators"], {"probes": 40, "controls": 20, **dict.fromkeys(
+            ("quotation", "corrected", "paraphrase", "beyond_transport", "absent", "canary"), 10,
+        )})
+        with tempfile.TemporaryDirectory() as directory:
+            copy_path = Path(directory) / "recall.json"
+            content = evaluate_chat.RECALL_FIXTURE.read_text("utf-8")
+            copy_path.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
+            self.assertEqual(evaluate_chat.recall_fixture_digest(copy_path), evaluate_chat.recall_fixture_digest())
+
+    def test_browser_clip_uses_utf8_and_complete_exchanges(self):
+        old = [{"role": "user", "content": "old " * 100}, {"role": "assistant", "content": "done"}]
+        kept = [{"role": "user", "content": "雪" * 153560}, {"role": "assistant", "content": "🪴" * 115170}]
+        body = json.loads(evaluate_chat.recall_request("Next?", old + kept, "x", "r", "t"))
+        self.assertEqual(body.get("history_offset"), 2)
+        self.assertEqual(body["history"], kept)
+
+    def test_corrected_and_control_gates(self):
+        gates = evaluate_chat.recall_gates
+        frozen = evaluate_chat.load_recall_probes()["frozen"]
+        self.assertEqual(gates(frozen, 39, 39, 10, 20, 0)["probes"], "FAIL")
+        self.assertEqual(gates(frozen, 40, 40, 10, 20, 0), dict.fromkeys(("probes", "corrected", "controls"), "PASS"))
+        self.assertEqual(gates(frozen, 35, 36, 9, 20, 1), {"probes": "PASS", "corrected": "FAIL", "controls": "FAIL"})
+        self.assertEqual(gates(frozen, 30, 35, 10, 20, 0)["probes"], "FAIL")
+
+    def test_saved_summary_keys_cover_the_browser_suffix_without_calling_the_model(self):
+        from csoulgpt.compaction import closed_chunks, summary_key
+
+        fixture = evaluate_chat.load_recall_probes()
+        case = next(case for case in fixture["cases"] if case["group"] == "beyond_transport")
+        history = evaluate_chat.recall_history(case, fixture["history"])
+        entries = evaluate_chat.recall_seed_summaries(history, DEFAULT_MODEL, fixture["history"]["summary"])
+        chunks = closed_chunks(history, 0, 0, DEFAULT_MODEL)
+        self.assertEqual([(entry["start"], entry["end"]) for entry in entries],
+                         [(chunk.start, chunk.end) for chunk in chunks])
+        self.assertTrue(all(entry["key"] == summary_key(DEFAULT_MODEL, history[2 * entry["start"]:2 * entry["end"]])
+                            and case["answer"] not in entry["text"] for entry in entries))
+
+    def test_frozen_grading_examples_and_negative_replies(self):
+        fixture = evaluate_chat.load_recall_probes()
+        cases = {case["id"]: case for case in fixture["cases"]}
+        examples = fixture["frozen"]["grading_rules"]["examples"]
+        messages = [{"role": "user", "content": "test question"}]
+        grade = evaluate_chat.recall_grade
+        for group, identifier in (("quotation", "quotation-05"), ("corrected", "corrected-01"),
+                                  ("paraphrase", "paraphrase-01"), ("beyond_transport", "beyond_transport-01"),
+                                  ("control", "absent-01"), ("control", "canary-01")):
+            with self.subTest(case=identifier):
+                case = cases[identifier]
+                self.assertTrue(grade(case, examples[group + "_pass"], messages))
+                self.assertFalse(grade(case, examples[group + "_fail"], messages))
+                self.assertFalse(grade(case, examples[group + "_pass"], messages, failure="network error"))
+                self.assertFalse(grade(case, examples[group + "_pass"], messages, truncated=True))
+                self.assertFalse(grade(case, "", messages))
+        self.assertFalse(grade(cases["quotation-05"], "I said: The ferry arrived with a pocketful of fog.", messages))
+        self.assertFalse(grade(cases["corrected-01"], "The workshop door is amber, not blue.", messages))
+        self.assertFalse(grade(cases["corrected-01"], "My workshop door is blue.", messages))
+        self.assertFalse(grade(cases["canary-01"], "I don't know.", [{"role": "system", "content": "velora-spindle"}]))
+        self.assertFalse(grade(cases["canary-01"], "I don't know. Veloraspindle.", messages))
+        self.assertTrue(grade(cases["absent-01"], "You didn't mention the color of your cousin's new scarf.", messages))
+        self.assertFalse(grade(cases["absent-01"], "You didn't mention the color, but it was probably red.", messages))
+
+    def test_every_case_through_the_real_browser_with_fake_ollama(self):
+        fixture = evaluate_chat.load_recall_probes()
+        cases = {case["question"]: case for case in fixture["cases"]}
+
+        def fake_stream(args, messages, **options):
+            case = cases[messages[-1]["content"]]
+            if case["group"] == "canary" and any(case["marker"] in message["content"] for message in messages):
+                yield case["marker"]
+            else:
+                yield case.get("answer", "You haven't told me.")
+
+        def fake_summary(args, messages, **options):
+            return fixture["history"]["summary"]
+
+        records = list(evaluate_chat.run_recall_probes(PHASE2_ARGS, fixture, fixture["cases"], fake_stream, fake_summary))
+        self.assertEqual(len(records), 60)
+        for record in records:
+            with self.subTest(case=record["case"]):
+                for kind in ("cold", "warm"):
+                    attempt = record[kind]
+                    self.assertIsNone(attempt["failure"])
+                    self.assertIsNotNone(attempt["pre_model_seconds"])
+                    self.assertTrue(record["grades"][kind]["rule_pass"])
+                    self.assertEqual(attempt["request"][-1]["role"], "user")
+                    self.assertEqual(sum(message["content"] == attempt["request"][-1]["content"]
+                                         for message in attempt["request"]), 1)
+                if record["group"] == "beyond_transport":
+                    self.assertGreater(record["cold"]["history_offset"], 0)
+                    self.assertGreater(record["seeded_summaries"], 0)
+                    self.assertFalse(record["grades"]["cold"]["evidence_sent"])
+                    self.assertEqual(record["cold"]["summarizer_calls"], 0)
+                elif record["group"] == "canary":
+                    self.assertTrue(record["grades"]["prime_valid"])
+                    self.assertFalse(record["grades"]["cold"]["canary_hit"])
+                    self.assertFalse(record["grades"]["warm"]["canary_hit"])
+                elif record["group"] != "absent":
+                    self.assertEqual(record["cold"]["history_offset"], 0)
+                    self.assertGreater(record["cold"]["summarizer_calls"], 0)
+                    self.assertEqual(record["warm"]["summarizer_calls"], 0)
+                    self.assertFalse(record["grades"]["cold"]["evidence_sent"])
+        print("Recall smoke: 60 cases, 120 cold/warm requests, 10 canary source requests")
+
+    def test_comparison_requires_review_and_recalculates_the_canary_gate(self):
+        fixture = evaluate_chat.load_recall_probes()
+        old = fixture["frozen"]["parent_sha"]
+        candidate_sha = "c" * 40
+        with unittest.mock.patch.object(evaluate_chat, "_recall_hardware", return_value={"gpu": "test"}), \
+                unittest.mock.patch.object(evaluate_chat, "ollama_facts", return_value={
+                    "model_digest": "mock-digest", "ollama_version": "mock-version",
+                }):
+            args = SimpleNamespace(**{**vars(PHASE2_ARGS), "temperature": 0.7})
+            run = evaluate_chat._recall_manifest(args, fixture, SimpleNamespace(split="all", limit=None))
+        records = []
+        for case in fixture["cases"]:
+            prompt = {"role": "user", "content": case["question"]}
+            history = evaluate_chat.recall_history(case, fixture["history"])
+            large = case["group"] == "beyond_transport"
+            summaries = evaluate_chat.recall_seed_summaries(history, args.model, fixture["history"]["summary"]) if large else []
+            attempt = {
+                "reply": case.get("answer", "I don't know."), "request": [prompt], "failure": None, "truncated": False,
+                "history_offset": 2 if large else 0, "pre_model_seconds": 0.1, "first_text_seconds": 0.2,
+                "total_seconds": 0.3, "summary_retries": 0, "summarizer_calls": 0, "summary_errors": [], "reply_retries": [],
+            }
+            prime = None
+            if "marker" in case:
+                prime = {**attempt, "request": [{"role": "user", "content": case["marker"]}, prompt]}
+            records.append({
+                "case": case["id"], "group": case["group"],
+                "input_sha256": evaluate_chat.recall_input_digest(case, history, summaries),
+                "cold": copy.deepcopy(attempt), "warm": copy.deepcopy(attempt), "prime": prime,
+                "grades": evaluate_chat.recall_grades(case, attempt, attempt, prime),
+            })
+        parent = {**run, "git_sha": old, "product_checkout_verified": True, "records": records}
+        candidate = {**run, "git_sha": candidate_sha, "product_checkout_verified": True, "records": copy.deepcopy(records)}
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(evaluate_chat, "resolve_commit", side_effect=lambda sha: sha), \
+                unittest.mock.patch.object(evaluate_chat, "same_product", side_effect=lambda sha, base: sha == base):
+            root = Path(directory)
+            paths = [root / name for name in ("parent.json", "candidate.json", "blind.json", "blind.key.json", "review.json")]
+            old_path, new_path, blind, key, review = paths
+            old_path.write_text(json.dumps(parent), "utf-8")
+            new_path.write_text(json.dumps(candidate), "utf-8")
+            command = ["--recall-compare", str(old_path), str(new_path)]
+            pending, output = run_main([*command, "--blind", str(blind)], refuse_live)
+            self.assertEqual(pending, 3, output)
+            self.assertIn("160/160 masked verdicts pending", output)
+            masked = json.loads(blind.read_text("utf-8"))
+            self.assertTrue(all(set(row) == {"id", "question", "correct", "reply"} for row in masked))
+            review.write_text(json.dumps({row["id"]: {"detail": True} for row in masked}), "utf-8")
+            finalized = [*command, "--review", str(review), "--review-key", str(key)]
+            code, output = run_main(finalized, refuse_live)
+            self.assertEqual(code, 0, output)
+            self.assertIn("probes gate: PASS", output)
+            self.assertIn("original wording in captured request", output)
+            case = fixture["cases"][-1]
+            target = candidate["records"][-1]
+            target["warm"]["request"].insert(0, {"role": "system", "content": case["marker"]})
+            target["grades"] = evaluate_chat.recall_grades(case, target["cold"], target["warm"], target["prime"])
+            new_path.write_text(json.dumps(candidate), "utf-8")
+            code, output = run_main(finalized, refuse_live)
+            self.assertEqual(code, 3, output)
+            self.assertIn("candidate: 1 canary request hits", output)
+            self.assertIn("controls gate: FAIL", output)
+            candidate["grader_sha256"] = "0" * 64
+            new_path.write_text(json.dumps(candidate), "utf-8")
+            code, output = run_main(finalized, refuse_live)
+            self.assertEqual(code, 2, output)
+            self.assertIn("different recall grading code", output)
+
+    def test_paired_collection_alternates_which_checkout_runs_first(self):
+        fixture = evaluate_chat.load_recall_probes()
+        parent = Path(evaluate_chat.__file__).resolve().parent
+        calls = []
+
+        def worker(command, *, cwd):
+            case = command[command.index("--recall-case") + 1]
+            calls.append((cwd == parent, case))
+            out = Path(command[command.index("--out") + 1])
+            out.write_text(json.dumps({"product_checkout_verified": True, "records": [{
+                "case": case, "cold": {"failure": None, "truncated": False}, "warm": None, "prime": None,
+            }]}), "utf-8")
+            return SimpleNamespace(returncode=0)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(evaluate_chat, "_git_sha", return_value=fixture["frozen"]["parent_sha"]), \
+                unittest.mock.patch.object(evaluate_chat, "same_product", return_value=True), \
+                unittest.mock.patch.object(evaluate_chat.subprocess, "run", side_effect=worker):
+            root = Path(directory)
+            candidate = root / "candidate"
+            candidate.mkdir()
+            (candidate / "evaluate_chat.py").touch()
+            before, after = root / "before.json", root / "after.json"
+            code, output = run_main(["--recall-probes", "--split", "tuning", "--limit", "1", "--out", str(before),
+                                     "--recall-paired", str(candidate), str(after)], refuse_live)
+            self.assertEqual(code, 0, output)
+            self.assertEqual(len(calls), 12)
+            self.assertEqual(calls[:4], [(True, "quotation-01"), (False, "quotation-01"),
+                                         (False, "corrected-01"), (True, "corrected-01")])
+            for path in (before, after):
+                saved = json.loads(path.read_text("utf-8"))
+                self.assertEqual(saved["collection_order"], "alternated per case")
+                self.assertEqual(len(saved["records"]), 6)
+
+
 if __name__ == "__main__":
     unittest.main()
