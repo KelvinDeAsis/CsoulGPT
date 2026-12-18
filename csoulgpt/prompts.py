@@ -222,7 +222,7 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         raise ChatError(MESSAGE_TOO_LONG)
     start = len(history)
     recalled = []
-    if memory is not None and memory.recallable:
+    if memory is not None and (memory.active or memory.recallable):
         floor = memory.floor(len(history))
         room = remaining
         # In this order: the newest exchange word for word, the memory (pins, then summaries), exact quotes of the

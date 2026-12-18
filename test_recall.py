@@ -75,6 +75,11 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(shown(found), [])
         self.assertIsNone(found.render())
 
+    def test_a_different_person_with_the_same_verb_is_not_a_match(self):
+        # An absent fact: only "live" is shared, and an everyday verb alone is never evidence.
+        messages = chat("My sister lives in Lisbon.", "That sounds lovely.", *filler(5))
+        self.assertEqual(shown(recall("Where does my brother live?", messages)), [])
+
     def test_a_paraphrase_with_no_shared_word_is_a_known_miss(self):
         # Matching is by words, not meaning: "sibling" and "reside" share nothing with "sister" and "lives".
         messages = chat("My sister lives in Lisbon.", "That sounds lovely.", *filler(5))

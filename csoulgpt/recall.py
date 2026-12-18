@@ -108,6 +108,13 @@ def _is_number(term):
     return any(character.isdigit() for character in term)
 
 
+# Everyday verbs. Two words of a question can match with one of these ("where does my sister live" finds "my sister
+# lives in Lisbon"), but alone one says nothing: "where does my brother live" must not find the sister's message.
+_WEAK = frozenset(
+    _stem(word) for word in "live work like love eat drink play go come take give stay buy own visit move start feel look find help try call born".split()
+)
+
+
 # --- the question -----------------------------------------------------------------------------------------------
 
 _QUOTED = re.compile(r'"([^"\n]{1,200})"|“([^”\n]{1,200})”')
@@ -437,7 +444,7 @@ def _qualifies(terms, phrase, role, query, df, count):
     if query.terms[term] != "word":
         return True  # a number or a capitalized name
     # A rare lowercase subject: only the user's own words (or the assistant's, when the user asks for them) count.
-    return (role == "user" or query.assistant) and df[term] <= max(3, count // 50)
+    return (role == "user" or query.assistant) and term not in _WEAK and df[term] <= max(3, count // 50)
 
 
 def _window(item, query, idf, df, count):
@@ -509,6 +516,7 @@ _DENIAL = frozenset("wrong incorrect right correct true false mistake mistaken n
 _NOT_A_VALUE = frozenset("thanks thank please ok okay yes sure fine cool great nice good alright".split())
 MAX_ELLIPSIS_WORDS = 8  # a longer reply is a statement of its own, not a short correction
 MAX_GAP = 3  # a correction must come within this many messages of what it corrects
+MAX_NAME_LOOKBACK = 300  # user messages searched for the one that gave the current name
 
 
 def _content(text):
@@ -573,6 +581,14 @@ def _current_names(units, users, query):
         if current is not None and said[id(unit)].name and said[id(unit)].name.casefold() == current.casefold()
     ]
     keep = gave[-1:] if gave else []
+    if current is not None and not gave:
+        # The message that gave the current name may not have matched the question's words on its own.
+        for item in reversed(users[-MAX_NAME_LOOKBACK:]):
+            if (found := speaker([item.text])).name and found.name.casefold() == current.casefold():
+                piece = _whole_message(item, query, max((unit.score for unit in units), default=1.0))
+                if piece is not None:
+                    units, keep = [*units, piece], [piece]
+                break
     return [unit for unit in units if unit not in statements or unit in keep]
 
 

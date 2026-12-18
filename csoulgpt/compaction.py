@@ -26,7 +26,7 @@ import threading
 from .errors import ChatError
 from .ollama import certificate_error, ollama_connection, ollama_endpoint, ollama_location
 from .prompts import CONTEXT_LENGTH, CONTEXT_RESERVE, message_cost
-from .recall import RecallStats, find_recall
+from .recall import Recall, RecallStats, find_recall
 from .replies import CHAT_TIMEOUT, ThinkFilter, _check_cancelled, _wait_for_output
 
 
@@ -412,6 +412,7 @@ class Compaction:
     summaries: list = field(default_factory=list)  # Summary objects, oldest first
     saved_keys: frozenset = frozenset()  # keys a saved chat already holds
     stats: Stats = field(default_factory=Stats)
+    recalling: bool = False  # the caller asked for exact recall (prepare(recall=True)); off, nothing is ever quoted
     prefix: tuple = ()  # original messages before history[0] that only recall reads
     prefix_start: int = 0
     cancelled: object = field(default=None, repr=False, compare=False)
@@ -424,8 +425,8 @@ class Compaction:
 
     @property
     def recallable(self):
-        """Whether any original message is hidden from the model, so exact recall may have something to quote."""
-        return self.active or bool(self.prefix)
+        """Whether exact recall was asked for and some original message is hidden from the model."""
+        return self.recalling and (self.active or bool(self.prefix))
 
     def recall(self, history, prompt, *, visible=()):
         """The Recall of hidden originals that answer the prompt, minus what the request already shows word for word.
@@ -433,6 +434,8 @@ class Compaction:
         Pure apart from remembering the selection for this view: a turn builds its request more than once (excerpts,
         a retry without them), and every build asks the same question of the same messages.
         """
+        if not self.recallable:
+            return Recall()
         floor = self.floor(len(history))
         earlier = self.prefix[:max(0, self.base * 2 - self.prefix_start)]
         key = (prompt, floor, len(earlier), history[0]["content"] if floor else "", history[floor - 1]["content"] if floor else "")
@@ -600,7 +603,7 @@ def _best_cover(summaries, limit):
 
 def prepare(
     history, offset=0, *, args, store_summaries=(), cancelled=None, on_status=None, summarizer=None, cache_scope=None,
-    prefix=(), prefix_start=0,
+    prefix=(), prefix_start=0, recall=False,
 ):
     """Return the Compaction for this history, calling the model to summarize old chunks when it is needed.
 
@@ -614,7 +617,8 @@ def prepare(
     A summary the model cannot make (Ollama unreachable) is skipped without caching, so the turn goes on
     without it; the reply's own request reports the problem. prefix is the original messages before the first
     one of history (the first is message prefix_start): they are never summarized or pinned, only handed to
-    exact recall; cancelled is also asked by recall.
+    exact recall; cancelled is also asked by recall. Recall is off unless the caller passes recall=True, so a
+    caller that does not know about it (an evaluation of the compaction alone) gets exactly the compaction.
     """
     if not getattr(args, "compact", False):
         return None
@@ -640,7 +644,7 @@ def prepare(
     ]
     view = Compaction(
         base=base, covered_until=base, saved_keys=frozenset(summary.key for summary in store_summaries),
-        prefix=tuple(prefix), prefix_start=prefix_start, cancelled=cancelled,
+        recalling=recall, prefix=tuple(prefix), prefix_start=prefix_start, cancelled=cancelled,
     )
     by_key = {summary.key: summary for summary in store_summaries}
 

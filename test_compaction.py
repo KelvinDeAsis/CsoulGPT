@@ -1267,7 +1267,7 @@ class RecallRequestTests(unittest.TestCase):
     def setUp(self):
         self.args = arguments()
         self.history = recall_history()
-        self.view = prepare(self.history, 0, args=self.args)
+        self.view = prepare(self.history, 0, args=self.args, recall=True)
         self.assertGreater(self.view.floor(len(self.history)), 0)
 
     def request(self, prompt=ASKED, partial=None, history=None, view=None, max_tokens=2048, **keywords):
@@ -1310,8 +1310,8 @@ class RecallRequestTests(unittest.TestCase):
             ("Who wrote it?", None, "[1] Title: some text about the Eiffel Tower"),
         ]
         for history in (self.history, conversation_of(30), conversation_of(3), []):
-            view = prepare(history, 0, args=self.args)
-            for memory in (view, None, Compaction()):
+            view = prepare(history, 0, args=self.args, recall=True)
+            for memory in (view, None, Compaction(), Compaction(recalling=True)):
                 for prompt, partial, excerpts in cases:
                     with self.subTest(history=len(history), memory=type(memory).__name__, prompt=prompt, partial=partial):
                         expected = build_messages_before_recall(
@@ -1343,9 +1343,20 @@ class RecallRequestTests(unittest.TestCase):
 
     def test_a_chat_still_under_the_trigger_has_nothing_hidden(self):
         history = recall_history(3)
-        view = prepare(history, 0, args=self.args)
+        view = prepare(history, 0, args=self.args, recall=True)
         self.assertFalse(view.active)
         self.assertIsNone(quote_of(self.request(history=history, view=view)))
+
+    def test_recall_is_off_unless_the_caller_asks_for_it(self):
+        # prepare() without recall=True is the compaction alone, as the older evaluations run it.
+        plain = prepare(self.history, 0, args=self.args)
+        self.assertTrue(plain.active)
+        self.assertFalse(plain.recallable)
+        messages = self.request(view=plain)
+        self.assertIsNone(quote_of(messages))
+        self.assertEqual(json.dumps(messages), json.dumps(
+            build_messages_before_recall(self.history, ASKED, 2048, None, model=MODEL, memory=plain)
+        ))
 
     def test_a_continuation_quotes_the_same_message(self):
         messages = self.request(ASKED, "The cut-off part of an answer")
@@ -1401,7 +1412,7 @@ class RecallRequestTests(unittest.TestCase):
 
     def test_a_non_english_quote_brings_the_reminder_and_the_room_for_it(self):
         accented = recall_history(fact="My sister Zoë lives in Lisbon.")
-        accented_view = prepare(accented, 0, args=self.args)
+        accented_view = prepare(accented, 0, args=self.args, recall=True)
         messages = self.request(history=accented, view=accented_view)
         self.assertIsNotNone(quote_of(messages))
         self.assertIn("Reply in English only", messages[-2]["content"])
@@ -1432,7 +1443,7 @@ class RecallRequestTests(unittest.TestCase):
         history = conversation_of(30)
         history[0]["content"] = "My car is a 2015 Honda. " + history[0]["content"]
         history[2]["content"] = "Forget what I said about my car. " + history[2]["content"]
-        view = prepare(history, 0, args=self.args)
+        view = prepare(history, 0, args=self.args, recall=True)
         messages = self.request("What car do I drive?", history=history, view=view)
         self.assertIn("- My car is a 2015 Honda.", messages[1]["content"])  # the pin is still in the record
         quote = quote_of(messages)
@@ -1443,7 +1454,7 @@ class RecallRequestTests(unittest.TestCase):
     def test_recalled_text_never_changes_the_name_or_the_notes(self):
         history = recall_history()
         history[2]["content"] = "My name is Jo. " + history[2]["content"]
-        view = prepare(history, 0, args=self.args)
+        view = prepare(history, 0, args=self.args, recall=True)
         for prompt in (
             "Where does my sister live? What is my name?", "Where does my sister live? Rate my Spanish translation.",
             "Where does my sister live? Reply in Spanish please", "Where does my sister live? Translate this into French: hello",
@@ -1463,7 +1474,7 @@ class RecallRequestTests(unittest.TestCase):
     def test_a_withdrawn_name_inside_a_quote_is_called_out_by_the_existing_name_note(self):
         history = recall_history(fact="My name is Jo and my sister lives in Lisbon.")
         history[2]["content"] = "My name isn't Jo. " + history[2]["content"]
-        view = prepare(history, 0, args=self.args)
+        view = prepare(history, 0, args=self.args, recall=True)
         messages = self.request(history=history, view=view, max_tokens=256)
         self.assertIn("Jo", quote_of(messages)["content"])
         self.assertIn("withdrew it", messages[0]["content"])
@@ -1483,7 +1494,7 @@ class RecallRequestTests(unittest.TestCase):
 
     def test_cancelling_during_the_scan_raises_the_cancel_error(self):
         flag = []
-        view = prepare(self.history, 0, args=self.args, cancelled=lambda: bool(flag))
+        view = prepare(self.history, 0, args=self.args, cancelled=lambda: bool(flag), recall=True)
         self.request(view=view)
         flag.append(True)
         with self.assertRaises(ReplyCancelled):
@@ -1502,7 +1513,7 @@ class RecallPrefixTests(unittest.TestCase):
 
     def view(self, prefix=None):
         prefix = self.prefix if prefix is None else prefix
-        return Compaction(base=len(prefix) // 2, covered_until=len(prefix) // 2, prefix=tuple(prefix))
+        return Compaction(base=len(prefix) // 2, covered_until=len(prefix) // 2, prefix=tuple(prefix), recalling=True)
 
     def test_an_offset_view_with_no_summaries_still_recalls_from_the_prefix(self):
         view = self.view()
@@ -1521,7 +1532,7 @@ class RecallPrefixTests(unittest.TestCase):
         self.assertIsNone(quote_of(found))  # the page's own messages are sent word for word, never quoted
         view = Compaction(
             base=len(self.prefix) // 2, covered_until=len(self.prefix) // 2 + 1, prefix=self.prefix,
-            summaries=[Summary("k", MODEL, 2, 3, SUMMARY)],
+            summaries=[Summary("k", MODEL, 2, 3, SUMMARY)], recalling=True,
         )
         found = _build_messages(page + conversation_of(2, first=5), "What is the garage code?", 2048, None, model=MODEL, memory=view)
         entry = json.loads(quote_of(found)["content"].splitlines()[1])
@@ -1529,7 +1540,8 @@ class RecallPrefixTests(unittest.TestCase):
 
     def test_without_a_prefix_the_request_is_the_old_one(self):
         for prefix in ((), None):
-            view = Compaction(base=2, covered_until=2) if prefix is None else Compaction(base=2, covered_until=2, prefix=prefix)
+            view = Compaction(base=2, covered_until=2, recalling=True)
+            view = view if prefix is None else Compaction(base=2, covered_until=2, prefix=prefix, recalling=True)
             for prompt in (ASKED, "Hello"):
                 with self.subTest(prefix=prefix, prompt=prompt):
                     actual = _build_messages(self.page, prompt, 2048, None, model=MODEL, memory=view)
@@ -1547,7 +1559,8 @@ class RecallPrefixTests(unittest.TestCase):
         args = arguments()
         history = conversation_of(3)
         flag = lambda: False
-        view = prepare(history, 4, args=args, prefix=self.prefix, cancelled=flag)
+        view = prepare(history, 4, args=args, prefix=self.prefix, cancelled=flag, recall=True)
+        self.assertTrue(view.recalling)
         self.assertEqual(view.prefix, self.prefix)
         self.assertIs(view.cancelled, flag)
         self.assertIsNone(view.recall_stats)
@@ -1556,7 +1569,7 @@ class RecallPrefixTests(unittest.TestCase):
 
     def test_a_prefix_longer_than_the_offset_is_not_read_twice(self):
         both = (*self.prefix, *self.page)
-        view = Compaction(base=2, covered_until=2, prefix=both)
+        view = Compaction(base=2, covered_until=2, prefix=both, recalling=True)
         quote = quote_of(_build_messages(self.page, ASKED, 2048, None, model=MODEL, memory=view))
         self.assertEqual(json.loads(quote["content"].splitlines()[1])["message"], 1)
         self.assertEqual(view.recall_stats.scanned, len(self.prefix))
