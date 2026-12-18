@@ -2746,6 +2746,59 @@ class BrowserRecallTests(TempDirTests):
         self.assertEqual(calls[0][-3:-1], [{"role": "user", "content": self.ASKED}, {"role": "assistant", "content": "She lives in"}])
         self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"][-1]["content"], "She lives in\nLisbon.")
 
+    # A saved chat that changes while the request is being prepared.
+
+    def mid_prepare(self, change):
+        """A prepare() that runs `change` after it has finished, as another program could while a summary is made."""
+        real = compaction.prepare
+
+        def prepare(*arguments, **keywords):
+            view = real(*arguments, **keywords)
+            change()
+            return view
+
+        return patch("browser_chat.compaction.prepare", side_effect=prepare)
+
+    def test_a_chat_deleted_while_the_request_is_prepared_never_reaches_the_model(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+        with self.mid_prepare(lambda: chat_store.delete_chat(self.dir, saved["id"])):
+            events, calls, _ = self.send(payload)
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertTrue(events[-1]["conflict"])
+        self.assertNotIn(self.FACT, json.dumps(events))
+
+    def test_a_chat_updated_while_the_request_is_prepared_never_reaches_the_model(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            newer = chat_store.load_chat(self.dir, saved["id"])
+            chat_store.add_turn(newer, "Forget my sister.", "Done.")
+            chat_store.save_chat(self.dir, newer, written=True)
+
+        with self.mid_prepare(update):
+            events, calls, _ = self.send(payload)
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"][-2]["content"], "Forget my sister.")  # untouched
+
+    def test_an_unchanged_chat_is_sent_as_before(self):
+        saved = self.seed(self.FACT, "Noted.")
+        with self.mid_prepare(lambda: None):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])
+
+    def test_a_request_with_nothing_from_disk_is_not_checked_again(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
+        payload = self.payload(saved, "Tell me about gardens.", offset=0)
+        with self.mid_prepare(lambda: chat_store.delete_chat(self.dir, saved["id"])):
+            events, calls, _ = self.send(payload)
+        self.assertEqual(len(calls), 1)  # nothing saved was quoted, so the model may be asked; the save then conflicts
+        self.assertIn("error", events[-1])
+
     # Requests that must not change.
 
     def test_a_short_chat_and_no_compact_send_exactly_what_they_sent_before(self):
@@ -2893,6 +2946,62 @@ class BrowserRecallTests(TempDirTests):
             self.assertEqual(self.request("DELETE", f"/api/chats/{saved['id']}")[0], 404)
         self.assertEqual(self.bytes_of(saved), before)
         self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["id"], saved["id"])  # under the limit, as before
+
+    # A save that would push a chat over the limit.
+
+    def test_a_save_over_the_limit_writes_nothing_and_keeps_the_old_file(self):
+        self.assertTrue(issubclass(chat_store.ChatSaveTooLarge, ChatStoreError))
+        self.assertTrue(issubclass(chat_store.ChatSaveTooLarge, ValueError))  # the paths that catch a failed save see it
+        saved = self.seed("Hi", "Hello", exchanges=3, size=200)
+        before = self.bytes_of(saved)
+        chat_store.add_turn(saved, "More", "Words " * 200)
+        size = len(json.dumps(saved, ensure_ascii=False, indent=1).encode("utf-8"))
+        self.assertGreater(size, len(before))
+        with patch.object(chat_store, "MAX_CHAT_BYTES", size - 1), patch("chat_store.os.replace", side_effect=AssertionError):
+            with self.assertRaises(chat_store.ChatSaveTooLarge) as caught:
+                chat_store.save_chat(self.dir, saved, written=True)
+        self.assertIn("too large", str(caught.exception).lower())
+        self.assertEqual(self.bytes_of(saved), before)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])  # no temporary file left behind
+        with patch.object(chat_store, "MAX_CHAT_BYTES", size):  # exactly at the limit is written, and can be opened again
+            chat_store.save_chat(self.dir, saved, written=True)
+            self.assertEqual(len(chat_store.load_chat(self.dir, saved["id"])["messages"]), len(saved["messages"]))
+
+    def test_a_new_chat_over_the_limit_is_not_created(self):
+        saved = chat_store.new_chat(model="m", source="terminal")
+        chat_store.add_turn(saved, "Hi", "Hello " * 100)
+        with patch.object(chat_store, "MAX_CHAT_BYTES", 100):
+            with self.assertRaises(chat_store.ChatSaveTooLarge):
+                chat_store.save_chat(self.dir, saved, new=True)
+        self.assertEqual(self.files(), [])
+
+    def test_the_terminal_says_so_once_and_keeps_the_old_file(self):
+        recorder = chat_store.Recorder(self.dir, model="m", settings={})
+        recorder.record("Hi", "Hello")
+        path = self.path(recorder.chat["id"])
+        before = path.read_bytes()
+        errors = io.StringIO()
+        with patch.object(chat_store, "MAX_CHAT_BYTES", len(before)), redirect_stderr(errors):
+            recorder.record("More", "Words " * 200)
+            recorder.record("Again", "Words " * 200)
+        self.assertEqual(errors.getvalue().count("Could not save this chat"), 1)
+        self.assertIn("too large", errors.getvalue())
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_browser_shows_a_save_that_would_pass_the_limit_and_keeps_the_old_file(self):
+        saved = self.seed("Hi", "Hello", exchanges=3, size=200)
+        before = self.bytes_of(saved)
+        payload = self.payload(saved, "More", offset=0)
+        errors = io.StringIO()
+        with patch.object(chat_store, "MAX_CHAT_BYTES", len(before) + 10), redirect_stderr(errors):
+            events, calls, _ = self.send(payload, self.args(chats=self.dir, compact=False), chunks=("Words " * 200,))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(list(events[-1]), ["error"])  # the reply arrived but is not saved, and the page is told
+        self.assertIn("too large", events[-1]["error"])
+        self.assertIn("too large", errors.getvalue())
+        self.assertEqual(self.bytes_of(saved), before)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["id"], saved["id"])
 
 
 OLD_SPANISH = "¿Cuál es la capital de España? Respóndeme en español, por favor."

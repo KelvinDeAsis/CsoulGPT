@@ -51,6 +51,13 @@ class ChatTooLarge(ChatStoreError):
     """The chat's file is bigger than MAX_CHAT_BYTES, so it is not read. The file is left as it is."""
 
 
+class ChatSaveTooLarge(ChatStoreError, ValueError):
+    """Saving would make the chat's file bigger than MAX_CHAT_BYTES, so nothing is written and the old file stays.
+
+    A ValueError too, so every place that already reports a save that failed reports this one.
+    """
+
+
 class ChatDeleted(ChatStoreError):
     """The chat was deleted, so its id is never written again."""
 
@@ -350,6 +357,11 @@ def _write_temporary(directory, stem, chat):
             with open(descriptor, "w", encoding="utf-8", newline="\n") as file:
                 json.dump(chat, file, ensure_ascii=False, indent=1)
                 file.flush()
+                if os.fstat(file.fileno()).st_size > MAX_CHAT_BYTES:
+                    # A file this size would never be opened again, so it must not replace the one that can be.
+                    raise ChatSaveTooLarge(
+                        f"Saved chat {stem} is too large to save: it would be over {MAX_CHAT_BYTES // (1024 * 1024)} MiB."
+                    )
                 os.fsync(file.fileno())  # on disk before it replaces the old file, so a power cut keeps one whole version
         except BaseException:
             temporary.unlink(missing_ok=True)
@@ -463,6 +475,18 @@ def _check(chat, chat_id):
     )
     if damaged:
         raise ChatStoreError(f"Saved chat {chat_id} is damaged.")
+
+
+def stamp(directory, chat_id):
+    """(size, modification time, file identity) of a saved chat's file, or None when it is gone.
+
+    A cheap way to see that the file is still the one that was read: every save and delete replaces the file.
+    """
+    try:
+        status = _path(directory, chat_id).stat()
+    except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns, status.st_ino, status.st_dev
 
 
 def load_chat(directory, chat_id):

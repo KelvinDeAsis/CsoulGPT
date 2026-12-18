@@ -55,7 +55,9 @@ class Turn(NamedTuple):
     """What a request asked for, as far as saving it goes.
 
     partial is the cut-off reply being continued, if any. revision is the saved state the page
-    based its request on, or None for a new chat. summaries are pending compaction entries.
+    based its request on, or None for a new chat. summaries are pending compaction entries. stamp is set when the
+    request quotes from the saved copy (chat_store.stamp of the file that was checked), to see before the model is
+    asked that it was not deleted or replaced meanwhile.
     """
 
     chat: str | None
@@ -65,6 +67,7 @@ class Turn(NamedTuple):
     partial: str | None
     revision: str | None
     summaries: tuple = ()
+    stamp: tuple | None = None
 
 
 def prepare_server(server, args):
@@ -234,6 +237,12 @@ class ChatHandler(BaseHTTPRequestHandler):
                 return saved
         raise ChatConflict("This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting.")
 
+    def check_still_saved(self, turn):
+        """Refuse to ask the model with text quoted from a saved copy that was deleted or replaced while this request was
+        being prepared (summaries can take a long while): the page is told, as for any other change of the saved chat."""
+        if turn.stamp is not None and chat_store.stamp(self.saving_to(), turn.chat) != turn.stamp:
+            raise ChatConflict("This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting.")
+
     def save_turn(self, turn, reply, truncated):
         """Save a finished turn against the checked revision and return the new revision."""
         directory = self.saving_to()
@@ -261,6 +270,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 return {"chat": saved["id"], "revision": chat_store.revision(saved)}
         except (chat_store.ChatDeleted, chat_store.TurnConflict) as error:
             raise ChatConflict("This turn could not be saved because the chat changed. Start a new chat to keep chatting.") from error
+        except chat_store.ChatSaveTooLarge as error:
+            print(f"Could not save this chat: {error}", file=sys.stderr)
+            raise ChatError("This chat is too large to save any more, so this reply was not saved. Start a new chat to keep chatting.") from error
         except (OSError, ValueError) as error:
             if not getattr(self.args, "save_warned", False):
                 self.args.save_warned = True
@@ -336,6 +348,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         if self.saving_to() is not None and chat_id is not None:
             if "revision" not in request or turn_id is None:
                 raise ChatConflict("Refresh CsoulGPT before sending from this page.")
+            before = chat_store.stamp(self.saving_to(), chat_id) if offset else None
             saved = self.checked_chat(turn)
             expected = []
             if saved is not None:
@@ -350,6 +363,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             # the same revision, the same ID, and a history that is exactly the rest. It stops where a turn being
             # continued begins, so that turn is never quoted. No other chat or file is read for it.
             prefix = expected[:offset]
+            if prefix:
+                turn = turn._replace(stamp=before)
         if incomplete is None and not looking:
             # The user's words in this page's chat, and no other: a different chat starts with an empty history.
             # With older messages left out of the history, the name may be among them, so "unknown" is not claimed.
@@ -427,6 +442,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                     event(text=answer)
                     event(done=True, **self.save_turn(turn, answer, False))
                     return
+                self.check_still_saved(turn)
                 if sources is not None:
                     event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 has_text = False
