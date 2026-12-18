@@ -906,7 +906,10 @@ class BrowserServerTests(IsolatedEnvironmentTests):
                 bound.append(address)
                 super().__init__(address, handler)
                 servers.append(self)
-                started.set()
+
+            def serve_forever(self, *args, **kwargs):
+                started.set()  # serve() has set this launch's key by now
+                super().serve_forever(*args, **kwargs)
 
         args = SimpleNamespace(**{**vars(arguments()), "no_browser": True})
         with patched_connections() as (http, https), patch("sys.stdout", io.StringIO()), \
