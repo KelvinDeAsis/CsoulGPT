@@ -6,6 +6,7 @@ import unittest
 
 from csoulgpt.errors import ReplyCancelled
 from csoulgpt.prompts import RECALL_SPAN_TOKENS, RECALL_TOKENS, message_cost
+from csoulgpt import recall as recall_module
 from csoulgpt.recall import (
     RECALL_CONFLICT, RECALL_RULE, RECALL_SCAN_CHARS, RECALL_SCAN_MESSAGES, RecallStats, find_recall,
 )
@@ -765,6 +766,246 @@ class ClipTests(unittest.TestCase):
             self.assertIn("password", span.text)
 
 
+class SubjectOwnerTests(unittest.TestCase):
+    """The owner of a claim is the owner of its subject. A correction or withdrawal must name the same owner."""
+
+    COLLAR = "What color is my cat's collar?"
+    RED = "My cat's collar color is red."
+
+    def test_a_short_correction_about_someone_elses_thing_replaces_nothing(self):
+        for reply in (
+            "Actually, my neighbor's cat's collar color is blue.", "Actually, her cat's collar color is blue.",
+            "Actually, Paula's cat's collar color is blue.", "No, his cat's collar color is blue.",
+        ):
+            with self.subTest(reply=reply):
+                found = recall(self.COLLAR, chat(self.RED, "Nice.", reply, "Cool.", *filler(5)))
+                self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, None)])
+                found = recall_after(self.COLLAR, chat(self.RED, "Nice."), chat(reply, "Cool."))
+                self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, None)])
+
+    def test_a_short_correction_that_names_no_owner_or_the_same_one_still_corrects(self):
+        found = recall(self.COLLAR, chat(self.RED, "Nice.", "Actually, blue.", "Cool.", *filler(5)))
+        self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, 2), (2, None)])
+        found = recall(self.COLLAR, chat(self.RED, "Nice.", "Actually, it is blue.", "Cool.", *filler(5)))
+        self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(0, 2), (2, None)])
+
+    def test_a_withdrawal_naming_another_owner_withdraws_nothing(self):
+        for text in (
+            "Forget her cat's collar color.", "Forget my neighbor's cat's collar color.", "Never mind Paula's cat's collar color.",
+        ):
+            with self.subTest(text=text):
+                hidden = chat(self.RED, "Nice.", text, "Okay.", *filler(3))
+                self.assertEqual(shown(recall(self.COLLAR, hidden)), [(0, self.RED)])
+                self.assertEqual(shown(recall_after(self.COLLAR, chat(self.RED, "Nice."), chat(text, "Okay."))), [(0, self.RED)])
+
+    def test_a_withdrawal_naming_the_same_owner_or_none_still_withdraws(self):
+        for text in ("Forget my cat's collar color.", "Forget the collar color."):
+            with self.subTest(text=text):
+                hidden = chat(self.RED, "Nice.", text, "Okay.", *filler(3))
+                self.assertEqual([index for index, _ in shown(recall(self.COLLAR, hidden))], [2])
+                self.assertEqual(shown(recall_after(self.COLLAR, chat(self.RED, "Nice."), chat(text, "Okay."))), [])
+
+    def test_a_later_claim_with_other_owners_than_the_earlier_one_does_not_replace_it(self):
+        asked = "What color is the collar?"
+        hidden = chat("My neighbor's cat's collar color is blue.", "Nice.", self.RED, "Cool.", *filler(5))
+        self.assertEqual(sorted(index for index, _ in shown(recall(asked, hidden))), [0, 2])
+        visible = recall_after(asked, chat("My neighbor's cat's collar color is blue.", "Nice."), chat(self.RED, "Cool."))
+        self.assertEqual([index for index, _ in shown(visible)], [0])
+
+    def test_a_possessive_later_in_the_sentence_is_not_the_subjects_owner(self):
+        asked = "Where does my sister live?"
+        for text in (
+            "My sister lives in her own apartment in Lisbon.", "My sister lives near Paula's bakery in Lisbon.",
+            "My sister lives in Lisbon, close to their old school.", "My sister lives in Lisbon with his cat.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(shown(recall(asked, chat(text, "Nice.", *filler(5)))), [(0, text)])
+
+    def test_a_sentence_about_another_subject_owner_is_still_no_answer(self):
+        asked = "Where does my sister live?"
+        for text in ("Paula's sister lives in Lisbon.", "Her sister lives in Lisbon.", "My neighbor's sister lives in Lisbon."):
+            with self.subTest(text=text):
+                self.assertEqual(shown(recall(asked, chat(text, "Nice.", *filler(5)))), [])
+
+    def test_a_later_claim_in_the_same_subject_owner_still_replaces_with_possessives_in_its_predicate(self):
+        hidden = chat("My sister lives in her own apartment in Lisbon.", "Nice.", "My sister lives near Paula's bakery in Porto now.", "Cool.", *filler(5))
+        self.assertEqual([index for index, _ in shown(recall("Where does my sister live?", hidden))], [2])
+
+
+class BudgetDroppedCorrectionTests(unittest.TestCase):
+    """A correction that is not sent word for word is quoted with the claim it corrects, or the claim is marked replaced."""
+
+    ASKED = "Where does my sister live?"
+    CLAIM = "My sister lives in Lisbon."
+    MOVE = "Actually my sister moved to Porto."
+
+    def spans(self, found):
+        return [(span.index, span.text, span.replaced_by) for span in found.spans]
+
+    def test_a_short_correction_that_names_a_new_value_is_quoted_and_the_claim_marked_replaced(self):
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", self.MOVE, "Ok.", *filler(5)))
+        self.assertEqual(self.spans(found), [(0, self.CLAIM, 2), (2, self.MOVE, None)])
+
+    def test_a_correction_that_opens_a_long_message_is_quoted_as_a_sentence(self):
+        for opening in (self.MOVE, "No, my sister moved to Porto.", "Wait, my sister relocated to Porto."):
+            with self.subTest(opening=opening):
+                long = opening + " " + "The weather report said more about rain and wind. " * 400
+                found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", *filler(5)))
+                self.assertEqual(self.spans(found), [(0, self.CLAIM, 2), (2, opening, None)])
+                self.assertIn(opening, found.render()["content"])
+                self.assertNotIn("weather report", found.render()["content"])
+
+    def test_a_long_correction_that_restates_the_claim_replaces_it_as_before(self):
+        long = "Wait, my sister lives in Porto. " + "The weather report said more about rain and wind. " * 400
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", *filler(5)))
+        self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(2, None)])
+        self.assertTrue(found.spans[0].text.startswith("Wait, my sister lives in Porto."))
+
+    def test_a_long_message_that_does_not_open_with_a_correction_corrects_nothing(self):
+        for opening in (
+            "I moved my chair to Porto street.", "Thanks, my sister moved on.", "Actually, could you list every city my sister might visit?",
+            "Actually, if my sister moved to Porto I would visit her.", "Actually, imagine my sister moved to Porto.",
+        ):
+            with self.subTest(opening=opening):
+                long = opening + " " + "The weather report said more about rain and wind. " * 400
+                found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", *filler(5)))
+                self.assertEqual([(index, replaced) for index, _, replaced in self.spans(found)][:1], [(0, None)])
+                self.assertFalse(found.conflict)
+
+    def test_a_long_message_that_opens_with_a_bare_denial_flags_no_conflict(self):
+        long = "No. " + "The weather report said more about rain and wind. " * 400
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", *filler(5)))
+        self.assertEqual(self.spans(found), [(0, self.CLAIM, None)])
+        self.assertFalse(found.conflict)
+
+    def test_an_opening_correction_about_another_owner_corrects_nothing(self):
+        long = "Actually, her sister moved to Porto. " + "The weather report said more about rain and wind. " * 400
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", *filler(5)))
+        self.assertEqual(self.spans(found), [(0, self.CLAIM, None)])
+
+    def test_a_sent_long_message_is_not_read_as_a_correction(self):
+        long = self.MOVE + " " + "The weather report said more about rain and wind. " * 400
+        found = recall_after(self.ASKED, chat(self.CLAIM, "Noted."), chat(long, "Ok."))
+        self.assertEqual(self.spans(found), [(0, self.CLAIM, None)])  # the request shows the whole message itself
+
+    def test_the_two_span_and_size_caps_hold(self):
+        long = self.MOVE + " " + "The weather report said more about rain and wind. " * 400
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", "Actually, Faro.", "Ok.", *filler(3)))
+        self.assertLessEqual(len(found.spans), 2)
+        self.assertLessEqual(message_cost(found.render()), RECALL_TOKENS)
+
+
+class NameAnchorTests(unittest.TestCase):
+    ASKED = "What is my name?"
+
+    def rendered(self, found, limit=RECALL_TOKENS):
+        message = found.render(limit)
+        return None if message is None else [json.loads(line)["text"] for line in message["content"].splitlines()[1:]]
+
+    def test_a_long_message_ending_in_the_name_keeps_the_name_when_clipped(self):
+        for tail in ("Call me Sofia.", "Please call me Sofia.", "You can call me Sofia."):
+            with self.subTest(tail=tail):
+                long = "Hello there. " + "so, " * 400 + tail
+                found = recall(self.ASKED, chat(long, "Ok.", *filler(5)))
+                self.assertEqual(len(found.spans), 1)
+                self.assertIn("Sofia", found.spans[0].text)
+                self.assertIn("Sofia", self.rendered(found)[0])
+
+    def test_the_name_survives_every_smaller_limit_or_the_span_is_dropped(self):
+        long = "Hello there. " + "so, " * 400 + "Call me Sofia."
+        found = recall(self.ASKED, chat(long, "Ok.", *filler(5)))
+        kept = 0
+        for limit in (400, 250, 150, 100, 70, 40):
+            with self.subTest(limit=limit):
+                texts = self.rendered(found, limit)
+                if texts is not None:
+                    kept += 1
+                    self.assertIn("Sofia", texts[0])
+        self.assertGreater(kept, 1)
+
+    def test_a_long_message_that_names_the_topic_early_and_the_name_late_keeps_the_name(self):
+        long = "My name matters to me. " + "Then we talked about gardens and the weather. " * 120 + "Call me Sofia."
+        found = recall(self.ASKED, chat(long, "Ok.", *filler(5)))
+        self.assertEqual(len(found.spans), 1)
+        self.assertIn("Sofia", self.rendered(found)[0])
+
+    def test_a_short_name_is_kept_too(self):
+        long = "Hello there. " + "so, " * 400 + "Call me Jo."
+        found = recall(self.ASKED, chat(long, "Ok.", *filler(5)))
+        self.assertTrue(found.spans)
+        self.assertIn("Jo", self.rendered(found)[0])
+
+    def test_a_short_message_is_quoted_whole_as_before(self):
+        found = recall(self.ASKED, chat("Call me Sofia.", "Ok.", *filler(5)))
+        self.assertEqual(shown(found), [(0, "Call me Sofia.")])
+
+
+class AssistantWordingTests(unittest.TestCase):
+    def test_how_did_you_phrase_word_or_put_it_asks_for_the_assistants_own_words(self):
+        hidden = chat(
+            "I asked about the Lisbon festival schedule.", "The Lisbon festival schedule runs from June to August every year.",
+            *filler(5),
+        )
+        for prompt in (
+            "How did you phrase the Lisbon festival schedule when I asked?",
+            "How did you word the Lisbon festival schedule when I asked?",
+            "How did you put the Lisbon festival schedule when I asked?",
+            "How exactly did you phrase the Lisbon festival schedule when I asked?",
+            "How'd you put the Lisbon festival schedule when I asked?",
+            "How did you originally word the Lisbon festival schedule when I asked?",
+        ):
+            with self.subTest(prompt=prompt):
+                found = recall(prompt, hidden)
+                self.assertEqual([(span.index, span.role) for span in found.spans], [(1, "assistant")])
+
+    def test_the_user_asking_about_their_own_words_is_still_a_self_fact(self):
+        hidden = chat(
+            "I asked about the Lisbon festival schedule.", "The Lisbon festival schedule runs from June to August every year.",
+            *filler(5),
+        )
+        for prompt in (
+            "What did I ask about the Lisbon festival schedule?", "How did I phrase the Lisbon festival schedule?",
+            "How do you put the Lisbon festival schedule when I ask?",
+        ):
+            with self.subTest(prompt=prompt):
+                found = recall(prompt, hidden)
+                self.assertEqual([span.role for span in found.spans], ["user"])
+
+
+class TermScopeTests(unittest.TestCase):
+    """The word keys are scoped to one recall: nothing about a chat outlives the call that read it."""
+
+    def test_no_process_wide_cache_holds_words(self):
+        self.assertFalse(hasattr(recall_module._term, "cache_info"))
+        secret = "zyxwvuttsrq"
+        found = recall(f"Where is the {secret} stored?", chat(f"The {secret} is stored in the cellar.", "Ok.", *filler(5)))
+        self.assertEqual([index for index, _ in shown(found)], [0])
+        self.assertIsNone(recall_module._MEMO.get())
+        for name, value in vars(recall_module).items():
+            holds = value if isinstance(value, (dict, set, frozenset, list, tuple)) else ()
+            self.assertFalse(any(isinstance(key, str) and secret in key for key in holds), name)
+            self.assertFalse(hasattr(value, "cache_info"), name)
+
+    def test_a_call_that_stops_leaves_no_scope_behind(self):
+        started = time.perf_counter()
+        with self.assertRaises(ReplyCancelled):
+            recall("Where is the lantern?", chat("The lantern is here.", "Ok.", *filler(5)), cancelled=lambda: True)
+        self.assertIsNone(recall_module._MEMO.get())
+
+    def test_word_keys_are_the_same_with_and_without_a_scope(self):
+        words = ["Lives", "living", "sister's", "4,417", "THE", "Priya", "café", "ß"]
+        outside = [recall_module._term(word) for word in words]
+        token = recall_module._MEMO.set({})
+        try:
+            inside = [recall_module._term(word) for word in words]
+            again = [recall_module._term(word) for word in words]
+        finally:
+            recall_module._MEMO.reset(token)
+        self.assertEqual(outside, inside)
+        self.assertEqual(inside, again)
+        self.assertEqual(outside[0], "liv")
+
+
 class LinearTimeTests(unittest.TestCase):
     ASKED = "Where is the lantern password 4417?"
     SHAPES = {
@@ -805,6 +1046,32 @@ class LinearTimeTests(unittest.TestCase):
         with self.assertRaises(ReplyCancelled):
             recall(self.ASKED, hidden, cancelled=lambda: time.perf_counter() - started > 0.02)
         self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_a_huge_word_beside_a_query_word_is_read_in_linear_time(self):
+        for name, make in {
+            "one word": lambda size: "a" * size,
+            "apostrophes": lambda size: "a'" * (size // 2),
+            "possessives": lambda size: "ab's " * (size // 5),
+            "owner words": lambda size: "my " * (size // 3),
+            "her chain": lambda size: "her " * (size // 4),
+            "letters then s": lambda size: "a" * (size - 1) + "s",
+        }.items():
+            with self.subTest(shape=name):
+                text = "The lantern password was 4417 " + make(3_000_000)
+                started = time.perf_counter()
+                found = recall(self.ASKED, chat(text, "Ok.", *filler(2)))
+                elapsed = time.perf_counter() - started
+                self.assertLess(elapsed, 8.0, f"{name} took {elapsed:.1f}s")
+                self.assertIsNotNone(found.stats)
+
+    def test_cancelling_stops_the_owner_pass_of_a_huge_word_too(self):
+        for name, make in {"one word": lambda size: "a" * size, "possessives": lambda size: "ab's " * (size // 5)}.items():
+            with self.subTest(shape=name):
+                text = "The lantern password was 4417 " + make(3_500_000)
+                started = time.perf_counter()
+                with self.assertRaises(ReplyCancelled):
+                    recall(self.ASKED, chat(text, "Ok.", *filler(2)), cancelled=lambda: time.perf_counter() - started > 0.05)
+                self.assertLess(time.perf_counter() - started, 2.0)
 
 
 if __name__ == "__main__":

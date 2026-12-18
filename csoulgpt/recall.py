@@ -13,8 +13,9 @@ the messages below its floor, and the saved prefix a browser page left out.
 """
 
 from collections import Counter
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+import hashlib
 import json
 import math
 import re
@@ -70,13 +71,36 @@ _STOPWORDS = frozenset(
 _NAME_TERMS = frozenset({"nam", "cal"})  # stems of "name", "named", "call", "called"
 
 
-@lru_cache(maxsize=65536)
+# The keys of the words one find_recall() has met, so a long chat folds each word once. They belong to that call: the
+# memory is made when it starts and dropped when it ends, so no word of a chat stays in the process after it is over.
+_MEMO = ContextVar("recall_word_keys", default=None)
+MEMO_WORDS = 65536  # distinct words one call remembers
+
+
 def _term(token):
     """The match key of a word: folded, without a possessive or inflection, or None for a stopword or a short word.
 
     Every number is a term as written without thousands commas. The stemming is deliberately small and applied to
     both sides: a few plural and verb endings ("lives", "lived", "living" all become "liv"), nothing smarter.
     """
+    memo = _MEMO.get()
+    if memo is None:
+        return _fold(token)
+    try:
+        return memo[token]
+    except KeyError:
+        key = _fold(token)
+        if len(memo) < MEMO_WORDS:
+            memo[token] = key
+        return key
+
+
+def _key(token):
+    """The key a cut is checked with: the match key, or the folded word itself for one the match keys leave out."""
+    return _term(token) or token.casefold()
+
+
+def _fold(token):
     word = unicodedata.normalize("NFKC", token).casefold()
     word = re.sub(r"['’]s$", "", word).replace("'", "").replace("’", "")
     if any(character.isdigit() for character in word):
@@ -127,7 +151,9 @@ _NOT_ABOUT_ME = frozenset("remind tell show give let help get send find read say
 _ASSISTANT_WORDING = re.compile(
     r"\byou\b.{0,40}\b(?:said|say|told|tell|gave|give|suggested|suggest|recommended|recommend|answered|replied|wrote|"
     r"mentioned|explained|described)\b|\b(?:your|the assistant['’]?s?)\s+(?:last\s+|previous\s+|earlier\s+)?"
-    r"(?:answer|reply|response|suggestion|recommendation|message|advice)\b",
+    r"(?:answer|reply|response|suggestion|recommendation|message|advice)\b"
+    # "How did you phrase / word / put it", the past tense only: "how do you put a baby to sleep" asks about the world.
+    r"|\bhow(?:\s+\w+){0,2}?(?:\s+did|['’]d)\s+you(?:\s+\w+){0,2}?\s+(?:phrase|word|put|express|state|frame|formulate)\b",
     re.IGNORECASE,
 )
 _WORDING = re.compile(
@@ -152,16 +178,55 @@ class _Watch:
             _check(self.cancelled)
 
 
-# Whose thing a sentence is about: each word with 's ("my neighbor's cat's collar" names neighbor and cat) and the
-# pronouns his, her, their and your. "My" is the user and needs no mark.
-_POSSESSOR = re.compile(r"([^\W_]+)['’]s(?![^\W_])")
-_OTHER_OWNER = re.compile(r"\b(?:his|her|hers|their|theirs|your|yours)\b", re.IGNORECASE)
+# Whose thing a sentence is about: the first run of possessives in it, which is the owner of its subject. In "my
+# neighbor's cat's collar color is red" the run is my, neighbor's, cat's and names neighbor and cat; "my" is the user and
+# needs no mark, and his, her, their and your name someone else. A possessive after the subject, as in "my sister lives
+# near Paula's bakery", is not its owner. The run is found with possessive quantifiers that can only start at the
+# beginning of a word, so a huge word is read once, not once from every position in it.
+_SELF_OWNER = frozenset({"my", "our"})
+_OTHER_OWNER = frozenset("his her hers their theirs your yours".split())
+_OWNER_START = re.compile(
+    r"(?<![^\W_])(?:my|our|his|hers?|theirs?|yours?|[^\W_]++['’]s)(?![^\W_])", re.IGNORECASE,
+)
 
 
-def _owners(text):
-    found = {term for match in _POSSESSOR.finditer(text) if (term := _term(match.group(1))) is not None}
-    found.update("@" + match.group().casefold() for match in _OTHER_OWNER.finditer(text))
-    return frozenset(found)
+def _owner_of(word):
+    """(whether it is a possessive, the owner it names or None) for one word."""
+    low = word.casefold()
+    if low in _SELF_OWNER:
+        return True, None
+    if low in _OTHER_OWNER:
+        return True, "@" + low
+    if low.endswith(("'s", "’s")) and (term := _term(word)) is not None:
+        return True, term
+    return False, None
+
+
+def _owners(text, watch=None):
+    """The owners named by the first run of possessives in the text (see above); empty when it has none."""
+    for start in _OWNER_START.finditer(text):
+        if not _owner_of(start.group())[0]:
+            continue  # "it's", "that's": no possessive
+        found, pending = set(), False
+        for count, match in enumerate(_TOKEN.finditer(text, start.start())):
+            if watch is not None and not count & 1023:
+                watch.tick(1024)
+            possessive, owner = _owner_of(match.group())
+            if possessive:
+                pending = False
+                if owner is not None:
+                    found.add(owner)
+            elif pending:
+                break  # the head noun and a word after it: the subject's owners are all behind us
+            else:
+                pending = True  # one word, an adjective, may still lead to another possessive
+        return frozenset(found)
+    return frozenset()
+
+
+def _same_owner(claim, reply):
+    """Whether a correction or withdrawal is about the claim's own thing: it names no owner, or the claim's owners."""
+    return not reply or reply == claim
 
 
 @dataclass(frozen=True)
@@ -228,9 +293,10 @@ def _parse_query(prompt, cancelled=None):
         if words:
             phrases.append(re.compile(r"(?<!\w)" + r"\W+".join(re.escape(word) for word in words) + r"(?!\w)", re.IGNORECASE))
     assistant = _ASSISTANT_WORDING.search(prompt) is not None
+    watch = _Watch(cancelled)
     return _Query(
         terms, tuple(order), tuple(phrases), _first_person(prompt) and not assistant, assistant,
-        _WORDING.search(prompt) is not None, _owners(prompt), _Watch(cancelled),
+        _WORDING.search(prompt) is not None, _owners(prompt, watch), watch,
     )
 
 
@@ -353,7 +419,7 @@ def _survives(text, terms, need):
     """Whether at least `need` of the matched query terms are still in the (cut) text."""
     if need <= 0:
         return True
-    seen = {term for token in set(_TOKEN.findall(text)) if (term := _term(token)) in terms}
+    seen = {key for token in set(_TOKEN.findall(text)) if (key := _key(token)) in terms}
     return len(seen) >= need
 
 
@@ -511,8 +577,9 @@ def _sentences(text, role, query):
             query.watch.tick(len(piece) // 4)
             if assertion and withdrawing:
                 withdraws = any(not mask[start + hit.start()] for hit in _WITHDRAWAL.finditer(piece))
+            if terms or withdraws:
+                owners = _owners(piece, query.watch)  # a withdrawal is held to the owner it names too
             if terms:
-                owners = _owners(piece)
                 if query.other_owner(owners):
                     terms = set()  # someone else's thing, not the one asked about
                 elif assertion:
@@ -615,8 +682,8 @@ def _focus(text, terms, default, query):
     for count, token in enumerate(_TOKEN.finditer(text)):
         if not count & 4095:
             query.watch.tick(WATCH_EVERY // 4)
-        if _term(token.group()) in terms:
-            found.append((token.start(), _term(token.group())))
+        if (key := _key(token.group())) in terms:
+            found.append((token.start(), key))
     best, best_count, inside, left = default, 0, Counter(), 0
     for right, (position, term) in enumerate(found):
         inside[term] += 1
@@ -681,13 +748,20 @@ def _content(text):
     return {term for token in _TOKEN.findall(text) if (term := _term(token)) is not None}
 
 
-def _whole_message(item, query, score):
-    """A unit that quotes the whole of a short message."""
+def _whole_message(item, query, score, name=None):
+    """A unit that quotes the whole of a message: a short reply, or the one that gave the user's name.
+
+    name is the word or words a cut must keep ("Sofia"): the cut is made around them, and a span that lost them is dropped.
+    """
     sentences = _sentences(item.text, item.role, query)
     if not sentences:
         return None
     plain = (_plain(item.text),)
-    return _Unit(item, sentences, 0, len(sentences) - 1, frozenset(), frozenset(), score, 0, plain, forced=True)
+    anchor = frozenset(_key(word) for word in _TOKEN.findall(name)) if name else frozenset()
+    focus = _focus(item.text, anchor, 0, query) if anchor else 0
+    return _Unit(
+        item, sentences, 0, len(sentences) - 1, anchor, frozenset(), score, focus, plain, forced=True,
+    )
 
 
 def _withdrawals(users, query):
@@ -714,10 +788,45 @@ def _next_user(sequence, positions, item):
 
 
 def _short_correction(item):
-    """("value", None) for a short reply that gives a new value, ("denial", None) for one that only denies, else None."""
+    """"value" for a short reply that gives a new value, "denial" for one that only denies, else None."""
     text = item.text.strip()
     if len(text) > MAX_ELLIPSIS_CHARS or "?" in text or len(text.split()) > MAX_ELLIPSIS_WORDS:
         return None
+    return _correction_kind(text)
+
+
+def _opening_correction(item):
+    """(start, end) of the first sentence of a long user message when that sentence is a short correction, else None.
+
+    "Actually my sister moved to Porto." followed by pages of other text: the message is no short reply, but its opening
+    is one. Only a reply that gives a value counts, never a bare "No." that opens a long answer.
+    """
+    text = item.text
+    head = text[:2 * MAX_ELLIPSIS_CHARS]
+    start = len(head) - len(head.lstrip())
+    line = head[start:].split("\n", 1)[0]
+    unfinished = len(text) > len(head) and "\n" not in head[start:]  # the line goes on past the part read
+    for first, end in _split(line):
+        if end >= len(line) and unfinished:
+            return None  # the sentence has no end in the part read: it is no short reply
+        sentence = line[first:end]
+        if len(sentence) > MAX_ELLIPSIS_CHARS or "?" in sentence or len(sentence.split()) > MAX_ELLIPSIS_WORDS:
+            return None
+        return (start + first, start + end) if _correction_kind(sentence) == "value" else None
+    return None
+
+
+def _reply_kind(item):
+    """(kind, span): how a reply corrects, and which part of it does. span is None when the whole message is the reply."""
+    kind = _short_correction(item)
+    if kind is not None:
+        return kind, None
+    opening = _opening_correction(item)
+    return ("value", opening) if opening else (None, None)
+
+
+def _correction_kind(text):
+    """"value", "denial" or None for the text of one short reply (see _short_correction)."""
     match = _ELLIPTICAL.match(text)
     if match is None or any(
         pattern.search(text) for pattern in (_HYPOTHETICAL, _CONDITIONAL, _SETS_UP_PRETENDING, _INSTRUCTED)
@@ -772,6 +881,12 @@ def _current_names(units, users, query, later=()):
     keep = gave[-1:] if gave else []
     if current is not None and any(_speaks([item.text], current) for item in later):
         return [unit for unit in units if unit not in statements]
+    if keep and current.casefold() not in keep[0].text.casefold():
+        # The message gave the name outside the sentences that matched the question: quote it around the name.
+        piece = _whole_message(keep[0].item, query, keep[0].score, current)
+        if piece is not None:
+            units = [piece if unit is keep[0] else unit for unit in units]
+            keep = [piece]
     if current is not None and not gave:
         # The message that gave the current name may not have matched the question's words on its own, or may be a
         # short correction ("Actually, Sofia.") that only the messages before it make a name.
@@ -779,7 +894,7 @@ def _current_names(units, users, query, later=()):
             item = users[position]
             query.watch.tick(len(item.text) // 4 + 1)
             if _gives_name(users, position, current):
-                piece = _whole_message(item, query, max((unit.score for unit in units), default=1.0))
+                piece = _whole_message(item, query, max((unit.score for unit in units), default=1.0), current)
                 if piece is not None:
                     units, keep = [*units, piece], [piece]
                 break
@@ -815,6 +930,7 @@ def _resolve(units, sequence, query, later=()):
         query.watch.tick(len(facts) * 16)
         hit = [
             unit for unit in facts if unit.index < item.index and unit.index not in removed
+            and _same_owner(unit.owners, sentence.owners)  # "Forget her cat's collar" leaves the user's alone
             and (anchors <= _content(unit.item.text) if anchors else bool(before) and unit.index == before[0].index)
         ]
         if not hit:
@@ -840,7 +956,7 @@ def _resolve(units, sequence, query, later=()):
             query.watch.tick(len(earlier.text) // 8 + 16)
             if (
                 later_unit.index == earlier.index or earlier.index in removed or not earlier.facts <= later_unit.facts
-                or not later_unit.owners <= earlier.owners  # a claim about someone else's thing is another subject
+                or not _same_owner(earlier.owners, later_unit.owners)  # a claim about someone else's thing is another subject
             ):
                 continue
             if _plain(earlier.text) != _plain(later_unit.text) and _UNSURE.search(later_unit.text):
@@ -852,23 +968,35 @@ def _resolve(units, sequence, query, later=()):
             else:
                 removed.add(earlier.index)
 
-    claimed = {other.index for other in facts}
+    by_index = {other.index: other for other in facts}
     for unit in [unit for unit in live if unit.index not in removed]:
         query.watch.tick(64)
         reply = _next_user(sequence, positions, unit.item)
-        kind = _short_correction(reply) if reply is not None else None
-        if kind is None or reply.index in claimed:
-            continue
-        if kind == "value":
+        kind, span = _reply_kind(reply) if reply is not None else (None, None)
+        if kind is None or not _same_owner(unit.owners, _reply_owners(reply, span, query)):
+            continue  # no short correction, or one about someone else's thing
+        if reply.index in by_index:
+            # The reply is a claim of its own and is quoted as one; a correcting word at its start makes it the replacement.
+            if kind != "value" or reply.index in removed:
+                continue
+            if span is None:
+                by_index[reply.index].forced = True
+            else:
+                removed.add(reply.index)  # only its correcting sentence is quoted, below
+        elif kind == "value" and span is None:
             # "Actually, blue." then "No, green.": the last of the short replies that follow each other is what stands.
-            while (following := _next_user(sequence, positions, reply)) is not None and following.index not in claimed                     and _short_correction(following) == "value":
+            while (
+                (following := _next_user(sequence, positions, reply)) is not None and following.index not in by_index
+                and _short_correction(following) == "value" and _same_owner(unit.owners, _reply_owners(following, None, query))
+            ):
                 reply = following
-        piece = _whole_message(reply, query, unit.score)
-        if piece is None:
-            continue
+        if reply.index not in by_index or span is not None:
+            piece = _whole_message(reply, query, unit.score) if span is None else _span_unit(reply, span, unit.score)
+            if piece is None:
+                continue
+            added.append(piece)
+            tied[id(piece)] = [unit]
         unit.forced = True
-        added.append(piece)
-        tied[id(piece)] = [unit]
         if kind == "value":
             unit.replaced_by = reply.index
         else:
@@ -916,6 +1044,7 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
     claimed = {claim[0] for claim in claims}
     replies = [(item, kind) for item, kind in replies if kind and item.index not in claimed]
     values = {item.index for item, kind in replies if kind == "value"}
+    reply_owners = {item.index: _reply_owners(item, None, query) for item, _ in replies}
 
     def last_of_the_chain(item):
         """"Actually, blue." then "No, green.": the last of the short replies that follow each other is what stands."""
@@ -926,7 +1055,7 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
     for earlier in live:
         query.watch.tick(len(earlier.text) // 8 + 64)
         for index, facts, text, owners in claims:
-            if index <= earlier.index or not earlier.facts <= facts or not owners <= earlier.owners:
+            if index <= earlier.index or not earlier.facts <= facts or not _same_owner(earlier.owners, owners):
                 continue
             if _plain(earlier.text) != _plain(text) and _UNSURE.search(text):
                 conflicts.append({earlier.index})
@@ -937,7 +1066,7 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
                 removed.add(earlier.index)
                 break
         for item, kind in replies:
-            if earlier.index in removed or item.index <= earlier.index:
+            if earlier.index in removed or item.index <= earlier.index or not _same_owner(earlier.owners, reply_owners[item.index]):
                 continue
             first = _next_user(full, positions, earlier.item)
             number = positions[item.index]
@@ -954,6 +1083,19 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
             elif kind == "denial" and first is not None and first.index == item.index:
                 conflicts.append({earlier.index})
                 earlier.forced = True
+
+
+def _reply_owners(reply, span, query):
+    """The owners a short reply names: those of its correcting sentence, or of the whole short message."""
+    text = reply.text.strip() if span is None else reply.text[span[0]:span[1]]
+    return _owners(text, query.watch)
+
+
+def _span_unit(item, span, score):
+    """A unit that quotes one sentence of a long message, given where it starts and ends."""
+    start, end = span
+    sentence = _Sentence(start, end, _NONE, _NONE, (), False)
+    return _Unit(item, [sentence], 0, 0, frozenset(), frozenset(), score, 0, (_plain(item.text[start:end]),), forced=True)
 
 
 def _sentence_unit(item, query, sentence, score):
@@ -1007,16 +1149,36 @@ def find_recall(prompt, segments, *, visible=(), after=(), cancelled=None):
     """
     started = time.perf_counter()
     stats = RecallStats()
-    query = _parse_query(prompt, cancelled)
-    sequence = _scan(segments, cancelled, stats)
-    units, conflict = [], False
-    if query.terms:
-        units = _units(sequence, query, stats, cancelled)
-        # What the request shows after the hidden part only corrects or withdraws; it is read within the same caps.
-        later = _scan(after, cancelled, RecallStats()) if units and after else []
-        units, conflict = _resolve(units, sequence, query, later)
-    chosen = _choose(units)
-    spans = tuple(span for unit in chosen if (span := _span(unit)) is not None)
+    scope = _MEMO.set({})  # the word keys of this call only
+    try:
+        query = _parse_query(prompt, cancelled)
+        sequence = _scan(segments, cancelled, stats)
+        units, conflict = [], False
+        if query.terms:
+            units = _units(sequence, query, stats, cancelled)
+            # What the request shows after the hidden part only corrects or withdraws; it is read within the same caps.
+            later = _scan(after, cancelled, RecallStats()) if units and after else []
+            units, conflict = _resolve(units, sequence, query, later)
+        chosen = _choose(units)
+        spans = tuple(span for unit in chosen if (span := _span(unit)) is not None)
+    finally:
+        _MEMO.reset(scope)
     found = Recall(spans, conflict and bool(spans), stats).without_visible(visible)
     stats.milliseconds = (time.perf_counter() - started) * 1000
     return found
+
+
+def fingerprint(segments, cancelled=None):
+    """A short hash of what find_recall() would read of these segments: the newest messages within the scan caps.
+
+    Anything older is never read, so it never changes a selection and is not hashed. The cancel flag is asked while the
+    text is read, so a huge chat cannot hold a request up here either.
+    """
+    digest = hashlib.blake2b(digest_size=16)
+    for item in _scan(segments, cancelled, RecallStats()):
+        text = item.text
+        digest.update(f"{item.index}\0{item.role}\0{len(text)}\0".encode("ascii"))
+        for start in range(0, len(text), WATCH_EVERY):
+            _check(cancelled)
+            digest.update(text[start:start + WATCH_EVERY].encode("utf-8", "surrogatepass"))
+    return digest.digest()
