@@ -229,11 +229,100 @@ def _same_owner(claim, reply):
     return not reply or reply == claim
 
 
+# What a later assertion must show to suppress an earlier claim: the same owner, the same subject and the same attribute.
+# The subject is the word after the first run of possessives ("sister" in "my sister lives in Lisbon"; "I" and "we" are
+# one subject when nothing is possessed, else the first content word), and the attribute is the next word that is neither
+# a name, a number nor a stopword ("lives"). The same attribute word is the same attribute; a different verb counts when
+# both belong to one small family and the later sentence opens with a correcting word ("Actually, my sister moved to
+# Faro."). Anything less is only weak evidence: both claims are quoted, in order, and the model is told that later
+# messages replace earlier ones.
+_FAMILIES = tuple(
+    frozenset(_stem(word) for word in words.split())
+    for words in (
+        "live reside move relocate base",
+        "work job employ",
+        "color colour",
+        "favorite favourite prefer",
+        "age old born",
+        "decide choose pick select",
+    )
+)
+_CUE = re.compile(
+    r"\W*(?:(?:actually|sorry|no|nope|nah|wait|oops|correction|rather|i mean|i meant|make that|on second thought|well)\b"
+    r"[\s,:;.!\-—]*)+",
+    re.IGNORECASE,
+)
+_FIRST_PERSON_SUBJECT = re.compile(r"(?:i|we)(?:['’](?:m|ve|d|ll|re))?", re.IGNORECASE)
+CLAIM_WORDS = 64  # words of a sentence read for its subject and attribute
+
+
+@dataclass(frozen=True)
+class _Claim:
+    owners: frozenset
+    subject: str = None
+    attribute: str = None
+    cued: bool = False  # the sentence opens with a correcting word
+    explicit: bool = False  # the sentence names its own subject (a possessive or "I"), not only a value ("Actually, blue.")
+
+
+def _claim_of(piece, owners):
+    """The _Claim of one asserting sentence."""
+    cue = _CUE.match(piece)
+    tokens = []
+    for count, match in enumerate(_TOKEN.finditer(piece, cue.end() if cue else 0)):
+        if count == CLAIM_WORDS:
+            break
+        tokens.append(match.group())
+    subject, after, explicit = None, 0, False
+    for number, token in enumerate(tokens):
+        if _owner_of(token)[0]:
+            while number < len(tokens) and _owner_of(tokens[number])[0]:
+                number += 1
+            if number < len(tokens):
+                subject, after, explicit = _key(tokens[number]), number + 1, True
+            break
+    else:
+        if tokens and _FIRST_PERSON_SUBJECT.fullmatch(tokens[0]):
+            subject, after, explicit = "@i", 1, True
+        else:
+            for number, token in enumerate(tokens):
+                if _term(token) is not None:
+                    subject, after = _term(token), number + 1
+                    break
+    attribute = next(
+        (term for token in tokens[after:] if (term := _term(token)) is not None and not _is_number(term) and not token[0].isupper()),
+        None,
+    )
+    return _Claim(owners, subject, attribute, cue is not None, explicit)
+
+
+def _supersedes(old, new):
+    """Whether the later claim is strong evidence against the earlier one (see above)."""
+    if old.owners != new.owners or old.subject is None or old.subject != new.subject:
+        return False
+    if old.attribute == new.attribute:
+        return True
+    family = next((group for group in _FAMILIES if old.attribute in group), None)
+    return new.cued and family is not None and new.attribute in family
+
+
+def _answers(claims, text, owners):
+    """Whether a short reply is about the claims it follows: a reply that only gives a value ("Actually, blue.") always
+    is, and one that names its own subject ("Actually, my brother moved to Faro.") only when that is strong evidence."""
+    reply = _claim_of(text, owners)
+    return not reply.explicit or any(_supersedes(claim, reply) for claim in claims)
+
+
+def _replaces(old, new):
+    """Whether any claim of the later unit is strong evidence against any claim of the earlier one."""
+    return any(_supersedes(first, second) for first in old for second in new)
+
+
 @dataclass(frozen=True)
 class _Query:
     terms: dict  # term -> "number", "name" or "word"
     order: tuple  # the terms in the order asked
-    phrases: tuple  # compiled patterns for quoted phrases
+    phrases: tuple  # the words of each quoted phrase, folded (see _has_phrase)
     self_fact: bool  # a first-person question: only the user's own assertions count
     assistant: bool  # the user asks what the assistant said
     wording: bool  # the user asks for the original wording
@@ -260,6 +349,42 @@ class _Query:
     @property
     def roles(self):
         return {"assistant"} if self.assistant else {"user"} if self.self_fact else {"user", "assistant"}
+
+
+_WORD = re.compile(r"\w+")
+
+
+def _word_char(character):
+    return character.isalnum() or character == "_"
+
+
+def _find_phrase(folded, words):
+    """Whether the folded words are in the folded text in order: whole words with only non-word characters between."""
+    first, size = words[0], len(folded)
+    start = folded.find(first)
+    while start >= 0:
+        if not start or not _word_char(folded[start - 1]):
+            at = start + len(first)
+            for word in words[1:]:
+                gap = at
+                while at < size and not _word_char(folded[at]):
+                    at += 1
+                if at == gap or not folded.startswith(word, at):
+                    break
+                at += len(word)
+            else:
+                if at >= size or not _word_char(folded[at]):
+                    return True
+        start = folded.find(first, start + 1)
+    return False
+
+
+def _has_phrase(text, phrases):
+    """Whether any quoted phrase is in the text, ignoring case and punctuation: whole words, in order."""
+    if not phrases:
+        return False
+    folded = text.casefold()
+    return any(_find_phrase(folded, words) for words in phrases)
 
 
 def _opens_sentence(text, start):
@@ -289,9 +414,12 @@ def _parse_query(prompt, cancelled=None):
         order.append(term)
     phrases = []
     for match in _QUOTED.finditer(prompt):
-        words = _TOKEN.findall(match.group(1) or match.group(2))
+        # A phrase is matched by plain string search, never by a pattern compiled from it: the regex cache is process-wide.
+        words = tuple(
+            piece.casefold() for word in _TOKEN.findall(match.group(1) or match.group(2)) for piece in _WORD.findall(word)
+        )
         if words:
-            phrases.append(re.compile(r"(?<!\w)" + r"\W+".join(re.escape(word) for word in words) + r"(?!\w)", re.IGNORECASE))
+            phrases.append(words)
     assistant = _ASSISTANT_WORDING.search(prompt) is not None
     watch = _Watch(cancelled)
     return _Query(
@@ -518,6 +646,7 @@ class _Sentence:
     assertion: bool = False  # the user's own statement: not a question, hypothetical, quotation or text to rework
     owners: frozenset = frozenset()  # whose things it names (see _owners)
     withdraws: bool = False  # an assertion with a withdrawal word that is not inside quotation marks
+    claim: object = None  # the _Claim of an assertion that has facts
 
 
 _NONE = frozenset()
@@ -586,6 +715,7 @@ def _sentences(text, role, query):
                     facts = {term for term, place in positions if not mask[start + place]}
             found.append(_Sentence(
                 base + start, base + end, frozenset(terms), frozenset(facts), tuple(order), bool(assertion), owners, withdraws,
+                _claim_of(piece, owners) if facts else None,
             ) if terms or order or withdraws else _Sentence(base + start, base + end, _NONE, _NONE, (), bool(assertion)))
             if own:
                 pretending = _SETS_UP_PRETENDING.search(piece) is not None
@@ -612,6 +742,8 @@ class _Unit:
     replaced_by: int = None
     forced: bool = False  # a correction or withdrawal that must be quoted with what it corrects
     owners: frozenset = frozenset()  # whose things the matched sentences name
+    claims: tuple = ()  # the _Claim of each asserting sentence in the window
+    need: int = None  # how many of terms must survive a cut (default: two at most)
 
     @property
     def index(self):
@@ -653,7 +785,7 @@ def _window(item, query, idf, df, count):
         window = sentences[low:high + 1]
         terms = frozenset().union(*(use(each) for each in window))
         piece = item.text[sentences[low].start:sentences[high].end]
-        phrase = any(pattern.search(piece) for pattern in query.phrases)
+        phrase = _has_phrase(piece, query.phrases)
         if not _qualifies(terms, phrase, item.role, query, df, count):
             continue
         score = sum(_weight(term, query, idf) for term in terms) + (2.0 if phrase else 0.0)
@@ -666,8 +798,9 @@ def _window(item, query, idf, df, count):
     facts = frozenset().union(*(each.facts for each in sentences[low:high + 1]))
     matched = tuple(_plain(item.text[each.start:each.end]) for each in sentences[low:high + 1] if use(each))
     owners = frozenset().union(*(each.owners for each in sentences[low:high + 1] if use(each)))
+    claims = tuple(each.claim for each in sentences[low:high + 1] if each.claim is not None)
     focus = _focus(item.text[sentences[low].start:sentences[high].end], terms, sentences[center].start - sentences[low].start, query)
-    return _Unit(item, sentences, low, high, terms, facts, score, focus, matched, owners=owners)
+    return _Unit(item, sentences, low, high, terms, facts, score, focus, matched, owners=owners, claims=claims)
 
 
 def _focus(text, terms, default, query):
@@ -706,7 +839,7 @@ def _units(sequence, query, stats, cancelled):
             _check(cancelled)
         query.watch.tick(len(item.text) // 8)
         hits = _terms_in(item.text, query)
-        phrase = any(pattern.search(item.text) for pattern in query.phrases)
+        phrase = _has_phrase(item.text, query.phrases)
         if hits or phrase:
             found.append((item, hits, phrase))
             df.update(hits)
@@ -742,25 +875,60 @@ MAX_ELLIPSIS_CHARS = 200
 MAX_GAP = 3  # a correction must come within this many messages of what it corrects
 MAX_NAME_LOOKBACK = 300  # user messages searched for the one that gave the current name
 MAX_NAME_CHAIN = 6  # earlier messages a short name correction is read with
+MAX_NAME_SENTENCES = 200  # sentences naming the name that are tried, newest first, when looking for the one that gave it
 
 
 def _content(text):
     return {term for token in _TOKEN.findall(text) if (term := _term(token)) is not None}
 
 
+def _declaration(item, sentences, name, query):
+    """(start, end) in the message of the words that gave `name`: the name and up to two words before it ("call me Sofia"),
+    in the last sentence that gives the name on its own. None when no sentence does.
+
+    Any other sentence that mentions the name ("Sofia is my cousin.") is not what made it the user's name.
+    """
+    keys = [word.casefold() for word in _TOKEN.findall(name)]
+    folded = name.casefold()
+    tries = 0
+    for sentence in reversed(sentences):
+        piece = item.text[sentence.start:sentence.end]
+        query.watch.tick(len(piece) // 4 + 1)
+        if folded not in piece.casefold():
+            continue
+        tries += 1
+        if tries > MAX_NAME_SENTENCES:
+            return None
+        if not keys or not _speaks([piece], name):
+            continue
+        words = [(match.start(), match.end(), match.group().casefold()) for match in _TOKEN.finditer(piece)]
+        for number in range(len(words) - len(keys), -1, -1):
+            if [word[2] for word in words[number:number + len(keys)]] == keys:
+                return sentence.start + words[max(0, number - 2)][0], sentence.start + words[number + len(keys) - 1][1]
+    return None
+
+
 def _whole_message(item, query, score, name=None):
     """A unit that quotes the whole of a message: a short reply, or the one that gave the user's name.
 
-    name is the word or words a cut must keep ("Sofia"): the cut is made around them, and a span that lost them is dropped.
+    name is the name the message gave: the cut is made around the words that gave it ("call me Sofia"), which a span must
+    keep or be dropped. When no sentence gives it on its own, the cut is made around the densest mention of the name.
     """
     sentences = _sentences(item.text, item.role, query)
     if not sentences:
         return None
     plain = (_plain(item.text),)
-    anchor = frozenset(_key(word) for word in _TOKEN.findall(name)) if name else frozenset()
-    focus = _focus(item.text, anchor, 0, query) if anchor else 0
+    anchor, need, focus = frozenset(), None, 0
+    if name:
+        declared = _declaration(item, sentences, name, query)
+        if declared is not None:
+            anchor = frozenset(_key(word) for word in _TOKEN.findall(item.text[declared[0]:declared[1]]))
+            need, focus = len(anchor), declared[0]
+        else:
+            anchor = frozenset(_key(word) for word in _TOKEN.findall(name))
+            focus = _focus(item.text, anchor, 0, query) if anchor else 0
     return _Unit(
-        item, sentences, 0, len(sentences) - 1, anchor, frozenset(), score, focus, plain, forced=True,
+        item, sentences, 0, len(sentences) - 1, anchor, frozenset(), score, focus, plain, forced=True, need=need,
     )
 
 
@@ -862,6 +1030,14 @@ def _gives_name(users, position, current):
     return False
 
 
+def _holds_declaration(unit, current, query):
+    """Whether the unit's window holds the sentence that gave the name (any mention of it, when none does on its own)."""
+    declared = _declaration(unit.item, unit.sentences, current, query)
+    if declared is None:
+        return current.casefold() in unit.text.casefold()
+    return unit.sentences[unit.low].start <= declared[0] and declared[1] <= unit.sentences[unit.high].end
+
+
 def _current_names(units, users, query, later=()):
     """Drop name statements the name safeguards no longer count: only the message that gave the current name stays.
 
@@ -881,8 +1057,8 @@ def _current_names(units, users, query, later=()):
     keep = gave[-1:] if gave else []
     if current is not None and any(_speaks([item.text], current) for item in later):
         return [unit for unit in units if unit not in statements]
-    if keep and current.casefold() not in keep[0].text.casefold():
-        # The message gave the name outside the sentences that matched the question: quote it around the name.
+    if keep and not _holds_declaration(keep[0], current, query):
+        # The message gave the name outside the sentences that matched the question: quote it around where it gave it.
         piece = _whole_message(keep[0].item, query, keep[0].score, current)
         if piece is not None:
             units = [piece if unit is keep[0] else unit for unit in units]
@@ -906,10 +1082,11 @@ def _resolve(units, sequence, query, later=()):
 
     Only the user's own assertions can be corrected. In order: names follow the existing name rules; a withdrawal
     removes the claims it names (or the message before it, when it names none) and is quoted in their place; a later
-    assertion that covers all the query words an earlier one matched replaces it, unless it is hedged ("I think",
-    "maybe"), which cannot be settled; a short reply right after an assertion ("Actually, blue.") is quoted beside
-    it, and a bare denial ("No, that's wrong.") is a conflict. A wording request keeps the old text and marks what
-    corrects it. A word two statements merely share, such as "live", never makes one a correction of the other.
+    assertion with the same owner, subject and attribute (see _supersedes) replaces an earlier one, unless it is hedged
+    ("I think", "maybe"), which cannot be settled; a short reply right after an assertion ("Actually, blue.") is quoted
+    beside it, and a bare denial ("No, that's wrong.") is a conflict. A wording request keeps the old text and marks what
+    corrects it. Weaker evidence replaces nothing: a later "Actually, ..." about the same thing that shares a distinctive
+    word but is not provably the same attribute only gets both claims quoted, oldest first.
 
     later are the messages the request still sends word for word, after the hidden ones. They correct or withdraw
     hidden claims by the same rules but are never quoted: a claim they replace is dropped (or, for a wording request,
@@ -951,28 +1128,26 @@ def _resolve(units, sequence, query, later=()):
                 tied[id(piece)] = hit
 
     live = [unit for unit in facts if unit.index not in removed]
-    opens = {}  # index of a message -> whether it opens with a correction that gives a value
 
-    def corrects(earlier, later_unit):
-        """A later claim that opens with a correcting word and shares a distinctive word with an earlier one replaces it.
+    def contests(earlier, later_unit):
+        """A later claim that opens with a correcting word and shares a distinctive word with an earlier one.
 
-        "Actually my sister moved to Porto." says nothing of "live", but it is the latest word on "my sister": the two
-        share "sister", and a common verb alone ("live") never counts.
+        "Actually, my sister likes tea." is the latest word on "my sister" but not provably on where she lives, so it
+        settles nothing: the two share "sister", and a common verb alone ("live") never counts.
         """
-        if not (earlier.facts & later_unit.facts) - _WEAK:
-            return False
-        if later_unit.index not in opens:
-            opens[later_unit.index] = _reply_kind(later_unit.item)[0] == "value"
-        return opens[later_unit.index]
+        return (
+            bool((earlier.facts & later_unit.facts) - _WEAK) and _same_owner(earlier.owners, later_unit.owners)
+            and any(claim.cued for claim in later_unit.claims)
+        )
 
     for number, earlier in enumerate(live):
         for later_unit in live[number + 1:]:
             query.watch.tick(len(earlier.text) // 8 + 16)
-            if (
-                later_unit.index == earlier.index or earlier.index in removed
-                or not _same_owner(earlier.owners, later_unit.owners)  # a claim about someone else's thing is another subject
-                or not (earlier.facts <= later_unit.facts or corrects(earlier, later_unit))
-            ):
+            if later_unit.index == earlier.index or earlier.index in removed:
+                continue
+            if not _replaces(earlier.claims, later_unit.claims):
+                if contests(earlier, later_unit):
+                    earlier.forced = later_unit.forced = True  # both are quoted, oldest first, and neither is marked replaced
                 continue
             if _plain(earlier.text) != _plain(later_unit.text) and _UNSURE.search(later_unit.text):
                 # a hedged later claim neither confirms nor replaces the earlier one
@@ -988,29 +1163,20 @@ def _resolve(units, sequence, query, later=()):
         query.watch.tick(64)
         reply = _next_user(sequence, positions, unit.item)
         kind, span = _reply_kind(reply) if reply is not None else (None, None)
-        if kind is None or not _same_owner(unit.owners, _reply_owners(reply, span, query)):
-            continue  # no short correction, or one about someone else's thing
-        if reply.index in by_index:
-            # The reply is a claim of its own and is quoted as one; a correcting word at its start makes it the replacement.
-            if kind != "value" or reply.index in removed:
-                continue
-            if span is None:
-                by_index[reply.index].forced = True
-            else:
-                removed.add(reply.index)  # only its correcting sentence is quoted, below
-        elif kind == "value" and span is None:
+        if kind is None or reply.index in by_index or not _about(unit, reply, span, query):
+            continue  # no short correction, one that is a claim of its own (settled above), or one about something else
+        if kind == "value" and span is None:
             # "Actually, blue." then "No, green.": the last of the short replies that follow each other is what stands.
             while (
                 (following := _next_user(sequence, positions, reply)) is not None and following.index not in by_index
-                and _short_correction(following) == "value" and _same_owner(unit.owners, _reply_owners(following, None, query))
+                and _short_correction(following) == "value" and _about(unit, following, None, query)
             ):
                 reply = following
-        if reply.index not in by_index or span is not None:
-            piece = _whole_message(reply, query, unit.score) if span is None else _span_unit(reply, span, unit.score)
-            if piece is None:
-                continue
-            added.append(piece)
-            tied[id(piece)] = [unit]
+        piece = _whole_message(reply, query, unit.score) if span is None else _span_unit(reply, span, unit.score)
+        if piece is None:
+            continue
+        added.append(piece)
+        tied[id(piece)] = [unit]
         unit.forced = True
         if kind == "value":
             unit.replaced_by = reply.index
@@ -1026,7 +1192,7 @@ def _resolve(units, sequence, query, later=()):
 
 
 def _claims(later, query):
-    """(message index, facts, text, owners) for each window of three sentences in a visible user message that asserts something."""
+    """(message index, text, claims) for each window of three sentences in a visible user message that asserts something."""
     found = []
     for item in later:
         if item.role != "user" or not _terms_in(item.text, query):
@@ -1037,16 +1203,16 @@ def _claims(later, query):
             if sentence.facts:
                 query.watch.tick(64)
                 low, high = max(0, center - 1), min(len(sentences) - 1, center + 1)
-                facts = frozenset().union(*(each.facts for each in sentences[low:high + 1]))
-                owners = frozenset().union(*(each.owners for each in sentences[low:high + 1] if each.facts))
-                found.append((item.index, facts, item.text[sentences[low].start:sentences[high].end], owners))
+                claims = tuple(each.claim for each in sentences[low:high + 1] if each.claim is not None)
+                found.append((item.index, item.text[sentences[low].start:sentences[high].end], claims))
     return found
 
 
 def _against_visible(live, sequence, later, query, removed, conflicts):
     """Apply what the messages the request still shows say about the hidden claims in live.
 
-    A visible assertion that covers a claim's query words replaces it; a hedged one leaves a conflict. A short reply
+    A visible assertion with the same owner, subject and attribute replaces a claim (see _supersedes); a hedged one
+    leaves a conflict; a weaker one leaves the claim quoted, as a hidden one does. A short reply
     ("Actually, blue.") corrects a claim when it is the first user message after it, or when it directly answers an
     assistant message that restates the claim's words without asking; a bare denial only counts in the first case.
     A claim that is replaced is added to removed and not quoted, since the request already shows what replaces it. A
@@ -1060,17 +1226,25 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
     replies = [(item, kind) for item, kind in replies if kind and item.index not in claimed]
     values = {item.index for item, kind in replies if kind == "value"}
     reply_owners = {item.index: _reply_owners(item, None, query) for item, _ in replies}
+    reply_texts = {item.index: _reply_text(item, None) for item, _ in replies}
 
-    def last_of_the_chain(item):
-        """"Actually, blue." then "No, green.": the last of the short replies that follow each other is what stands."""
-        while (following := _next_user(full, positions, item)) is not None and following.index in values:
+    def about(earlier, item):
+        return _same_owner(earlier.owners, reply_owners[item.index]) and _answers(earlier.claims, reply_texts[item.index], reply_owners[item.index])
+
+    def last_of_the_chain(item, earlier):
+        """"Actually, blue." then "No, green.": the last of the short replies that follow each other is what stands, as
+        long as each is about the claim's own thing: "No, her collar is green." ends the chain."""
+        while (
+            (following := _next_user(full, positions, item)) is not None and following.index in values
+            and about(earlier, following)
+        ):
             item = following
         return item
 
     for earlier in live:
         query.watch.tick(len(earlier.text) // 8 + 64)
-        for index, facts, text, owners in claims:
-            if index <= earlier.index or not earlier.facts <= facts or not _same_owner(earlier.owners, owners):
+        for index, text, later_claims in claims:
+            if index <= earlier.index or not _replaces(earlier.claims, later_claims):
                 continue
             if _plain(earlier.text) != _plain(text) and _UNSURE.search(text):
                 conflicts.append({earlier.index})
@@ -1081,7 +1255,7 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
                 removed.add(earlier.index)
                 break
         for item, kind in replies:
-            if earlier.index in removed or item.index <= earlier.index or not _same_owner(earlier.owners, reply_owners[item.index]):
+            if earlier.index in removed or item.index <= earlier.index or not about(earlier, item):
                 continue
             first = _next_user(full, positions, earlier.item)
             number = positions[item.index]
@@ -1092,7 +1266,7 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
             )
             if kind == "value" and (restated or first is not None and first.index == item.index):
                 if query.wording:
-                    earlier.replaced_by, earlier.forced = last_of_the_chain(item).index, True
+                    earlier.replaced_by, earlier.forced = last_of_the_chain(item, earlier).index, True
                 else:
                     removed.add(earlier.index)
             elif kind == "denial" and first is not None and first.index == item.index:
@@ -1100,10 +1274,20 @@ def _against_visible(live, sequence, later, query, removed, conflicts):
                 earlier.forced = True
 
 
+def _reply_text(reply, span):
+    """The text of a short reply: its correcting sentence, or the whole short message."""
+    return reply.text.strip() if span is None else reply.text[span[0]:span[1]]
+
+
 def _reply_owners(reply, span, query):
     """The owners a short reply names: those of its correcting sentence, or of the whole short message."""
-    text = reply.text.strip() if span is None else reply.text[span[0]:span[1]]
-    return _owners(text, query.watch)
+    return _owners(_reply_text(reply, span), query.watch)
+
+
+def _about(unit, reply, span, query):
+    """Whether a short reply is about the unit's own claim: the same owners, and the same subject when it names one."""
+    owners = _reply_owners(reply, span, query)
+    return _same_owner(unit.owners, owners) and _answers(unit.claims, _reply_text(reply, span), owners)
 
 
 def _span_unit(item, span, score):
@@ -1125,7 +1309,7 @@ def _sentence_unit(item, query, sentence, score):
 def _span(unit):
     """The span a unit is quoted as, or None when its cut left out the words that matched."""
     text, focus = _fit_text(unit.text, unit.focus, RECALL_SPAN_TOKENS)
-    need = min(len(unit.terms), 2)
+    need = min(len(unit.terms), 2) if unit.need is None else unit.need
     if not _survives(text, unit.terms, need):
         return None
     return Span(unit.index, unit.item.role, text, focus, unit.replaced_by, unit.matched, unit.terms, need)

@@ -1,6 +1,7 @@
 """Tests for exact recall of earlier messages: what is selected, how it is cut, and how it is shown."""
 
 import json
+import re
 import time
 import unittest
 
@@ -901,7 +902,12 @@ class BudgetDroppedCorrectionTests(unittest.TestCase):
     def test_a_sent_long_message_is_not_read_as_a_correction(self):
         long = self.MOVE + " " + "The weather report said more about rain and wind. " * 400
         found = recall_after(self.ASKED, chat(self.CLAIM, "Noted."), chat(long, "Ok."))
-        self.assertEqual(self.spans(found), [(0, self.CLAIM, None)])  # the request shows the whole message itself
+        self.assertEqual(self.spans(found), [])  # a strong correction the request shows word for word, so nothing is quoted
+
+    def test_a_sent_long_message_that_only_opens_with_a_weak_correction_leaves_the_claim(self):
+        long = "Actually, my sister likes Porto. " + "The weather report said more about rain and wind. " * 400
+        found = recall_after(self.ASKED, chat(self.CLAIM, "Noted."), chat(long, "Ok."))
+        self.assertEqual(self.spans(found), [(0, self.CLAIM, None)])
 
     def test_the_two_span_and_size_caps_hold(self):
         long = self.MOVE + " " + "The weather report said more about rain and wind. " * 400
@@ -1019,6 +1025,155 @@ class TermScopeTests(unittest.TestCase):
         self.assertEqual(outside, inside)
         self.assertEqual(inside, again)
         self.assertEqual(outside[0], "liv")
+
+
+class StrongEvidenceTests(unittest.TestCase):
+    """An earlier claim is suppressed only by a later one with the same owner, subject and attribute; anything weaker is
+    quoted beside it, in order, and the trusted rule that later messages replace earlier ones decides."""
+
+    ASKED = "Where does my sister live?"
+    CLAIM = "My sister lives in Lisbon."
+    MOVED = "Actually, my sister moved to Faro."
+    WEAK = ("Actually, my sister likes tea.", "Actually, I visited Lisbon last year.")
+
+    def pairs(self, found):
+        return [(span.index, span.replaced_by) for span in found.spans]
+
+    def test_a_weak_actually_far_after_the_claim_does_not_displace_it(self):
+        for later, asked in ((self.WEAK[0], self.ASKED), (self.WEAK[1], "Does my sister still live in Lisbon?")):
+            with self.subTest(later=later):
+                found = recall(asked, chat(self.CLAIM, "Nice.", *filler(8), later, "Ok.", *filler(3)))
+                self.assertEqual(self.pairs(found), [(0, None), (18, None)])  # both, oldest first, nothing marked replaced
+                self.assertFalse(found.conflict)
+
+    def test_a_weak_actually_right_after_the_claim_does_not_displace_it_either(self):
+        for later, asked in ((self.WEAK[0], self.ASKED), (self.WEAK[1], "Does my sister still live in Lisbon?")):
+            with self.subTest(later=later):
+                found = recall(asked, chat(self.CLAIM, "Nice.", later, "Ok.", *filler(5)))
+                self.assertEqual(self.pairs(found), [(0, None), (2, None)])
+
+    def test_a_weak_actually_in_the_visible_part_leaves_the_claim_quoted(self):
+        hidden = chat(*filler(3), self.CLAIM, "Nice.")
+        for later, asked in ((self.WEAK[0], self.ASKED), (self.WEAK[1], "Does my sister still live in Lisbon?")):
+            with self.subTest(later=later):
+                found = recall_after(asked, hidden, chat(later, "Ok."))
+                self.assertEqual(self.pairs(found), [(6, None)])
+        wording = recall_after("What exactly did I say about where my sister lives, word for word?", hidden, chat(self.WEAK[0], "Ok."))
+        self.assertEqual(self.pairs(wording), [(6, None)])  # not marked as replaced by something that did not replace it
+
+    def test_a_strong_restatement_suppresses_a_hidden_claim_hidden_or_visible_alike(self):
+        hidden = chat(*filler(3), self.CLAIM, "Nice.")
+        self.assertEqual(shown(recall_after(self.ASKED, hidden, chat(self.MOVED, "Ok."))), [])  # sent word for word
+        self.assertEqual(self.pairs(recall(self.ASKED, hidden + chat(self.MOVED, "Ok."))), [(8, None)])  # dropped by the budget
+        for text in ("My sister now lives in Faro.", "My sister is living in Faro.", "Actually, my sister relocated to Faro."):
+            with self.subTest(text=text):
+                self.assertEqual(shown(recall_after(self.ASKED, hidden, chat(text, "Ok."))), [])
+                self.assertEqual([index for index, _ in shown(recall(self.ASKED, hidden + chat(text, "Ok.")))], [8])
+
+    def test_a_strong_restatement_marks_the_claim_for_a_wording_request_alike(self):
+        hidden = chat(*filler(3), self.CLAIM, "Nice.")
+        asked = "What exactly did I say about where my sister lives, word for word?"
+        self.assertEqual(self.pairs(recall_after(asked, hidden, chat(self.MOVED, "Ok."))), [(6, 8)])
+        self.assertEqual(self.pairs(recall(asked, hidden + chat(self.MOVED, "Ok."))), [(6, 8), (8, None)])
+
+    def test_another_verb_of_the_same_family_needs_a_correcting_word_to_count(self):
+        hidden = chat(*filler(3), self.CLAIM, "Nice.")
+        for text in ("My sister moved to Faro.", "Thanks, my sister moved on."):
+            with self.subTest(text=text):
+                self.assertEqual(shown(recall_after(self.ASKED, hidden, chat(text, "Ok."))), [(6, self.CLAIM)])
+
+    def test_another_subject_or_owner_or_attribute_is_never_strong(self):
+        hidden = chat(*filler(3), self.CLAIM, "Nice.")
+        for text in (
+            "Actually, my brother moved to Faro.", "Actually, I moved to Faro.", "Actually, her sister moved to Faro.",
+            "Actually, my neighbor's sister moved to Faro.", "Actually, my sister likes Faro.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual([index for index, _ in shown(recall_after(self.ASKED, hidden, chat(text, "Ok.")))], [6])
+
+    def test_the_same_claim_for_i_and_we_is_the_same_subject(self):
+        hidden = chat(*filler(3), "I live in Lisbon.", "Nice.")
+        self.assertEqual(shown(recall_after("Do I live in Lisbon?", hidden, chat("Actually, I moved to Faro.", "Ok."))), [])
+        self.assertEqual(shown(recall_after("Do I live in Lisbon?", hidden, chat("Actually, my sister moved to Faro.", "Ok."))), [(6, "I live in Lisbon.")])
+        self.assertEqual(shown(recall_after("Do I live in Lisbon?", hidden, chat("Actually, we moved to Faro.", "Ok."))), [])
+
+    def test_a_visible_chain_of_short_corrections_stops_at_a_link_about_another_owner(self):
+        collar, red = "What exactly did I say about my cat's collar color, word for word?", "My cat's collar color is red."
+        hidden = chat(red, "Nice.")
+        found = recall_after(collar, hidden, chat("Actually, blue.", "Ok.", "No, her collar is green.", "Ok."))
+        self.assertEqual(self.pairs(found), [(0, 2)])  # replaced by "Actually, blue.", not by someone else's collar
+        found = recall_after(collar, hidden, chat("Actually, blue.", "Ok.", "No, green.", "Ok."))
+        self.assertEqual(self.pairs(found), [(0, 4)])  # a link of the same owner still continues the chain
+        self.assertEqual(shown(recall_after("What color is my cat's collar?", hidden, chat("Actually, blue.", "Ok.", "No, her collar is green.", "Ok."))), [])
+
+
+class NameDeclarationTests(unittest.TestCase):
+    """A quote of the current name is cut around the sentence that gave it, not around any other mention of the name."""
+
+    def cousin_then_call_me(self):
+        return "Sofia is my cousin. " + "Then we talked about gardens and the weather. " * 120 + "Call me Sofia."
+
+    def test_the_declaration_is_kept_when_an_earlier_mention_would_be_clipped_around(self):
+        for asked in ("What is my name?", "Is my name Sofia?", "Do you remember what I want to be called, Sofia or Maria?"):
+            with self.subTest(asked=asked):
+                found = recall(asked, chat(self.cousin_then_call_me(), "Ok.", *filler(5)))
+                self.assertEqual(len(found.spans), 1)
+                self.assertIn("Call me Sofia.", found.spans[0].text)
+                self.assertIn("Call me Sofia.", json.loads(found.render().get("content").splitlines()[1])["text"])
+
+    def test_the_last_declaration_of_a_message_is_the_anchor(self):
+        text = "Call me Maria. " + "Then we talked about gardens and the weather. " * 120 + "Actually no, my name is Sofia."
+        found = recall("What is my name?", chat(text, "Ok.", *filler(5)))
+        self.assertTrue(found.spans)
+        self.assertIn("my name is Sofia", found.spans[0].text)
+
+    def test_a_smaller_limit_keeps_the_declaration_or_drops_the_span(self):
+        found = recall("What is my name?", chat(self.cousin_then_call_me(), "Ok.", *filler(5)))
+        kept = 0
+        for limit in (400, 250, 150, 100, 70, 40):
+            with self.subTest(limit=limit):
+                message = found.render(limit)
+                if message is not None:
+                    kept += 1
+                    self.assertIn("Call me Sofia.", json.loads(message["content"].splitlines()[1])["text"])
+        self.assertGreater(kept, 1)
+
+    def test_a_cousin_message_and_a_call_me_message_both_stay_what_they_were(self):
+        found = recall("Is my name Sofia?", chat("Sofia is my cousin.", "Nice.", *filler(3), "Call me Sofia.", "Hello Sofia.", *filler(2, 20)))
+        self.assertIn((8, "Call me Sofia."), shown(found))
+
+
+class PhraseMatchTests(unittest.TestCase):
+    """Quoted phrases of the question are matched in this call only: nothing of the user's text enters a process-wide cache."""
+
+    def test_a_phrase_leaves_no_trace_in_the_regex_caches(self):
+        secret = "zyxwvuttsrqponm"
+        asked = f'What did I say about the "{secret} vault"?'
+        found = recall(asked, chat(f"The {secret} vault is in the cellar.", "Ok.", *filler(5)))
+        self.assertEqual([index for index, _ in shown(found)], [0])
+        for cache in (getattr(re, "_cache", {}), getattr(re, "_cache2", {})):
+            self.assertFalse(any(secret in repr(key) for key in cache))
+
+    def test_a_phrase_is_whole_words_in_order_ignoring_case_and_punctuation(self):
+        phrases = recall_module._parse_query('What did I say about "blue door"?').phrases
+        self.assertEqual(phrases, (("blue", "door"),))
+        for text, expected in (
+            ("We painted the Blue,   DOOR yesterday.", True), ("The blue-door sign fell.", True), ("The bluedoor sign fell.", False),
+            ("The blue doors are open.", False), ("The door blue is nice.", False), ("A blue\ndoor.", True), ("blue door", True),
+            ("the red blue door", True), ("blue", False), ("", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(recall_module._has_phrase(text, phrases), expected)
+
+    def test_a_phrase_with_an_apostrophe_or_digits_matches_the_same_text(self):
+        for phrase, text in (("don't panic", "Please don't panic now."), ("1,000 euros", "It costs 1,000 euros today.")):
+            with self.subTest(phrase=phrase):
+                found = recall(f'What did I say about "{phrase}"?', chat(text, "Ok.", *filler(5)))
+                self.assertEqual([index for index, _ in shown(found)], [0])
+
+    def test_a_phrase_made_only_of_the_word_in_the_text_still_qualifies_a_message(self):
+        found = recall('What did I say about "gamma ray burst"?', chat("The gamma ray burst was bright.", "Ok.", *filler(5)))
+        self.assertEqual([index for index, _ in shown(found)], [0])
 
 
 class LinearTimeTests(unittest.TestCase):
