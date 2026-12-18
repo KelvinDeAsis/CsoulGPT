@@ -431,6 +431,9 @@ class Compaction:
     def recall(self, history, prompt, *, visible=()):
         """The Recall of hidden originals that answer the prompt, minus what the request already shows word for word.
 
+        The history from the floor on is sent word for word, so it is never quoted, but a correction or withdrawal in
+        it settles a hidden claim: a hidden claim it replaces or withdraws is not quoted.
+
         Pure apart from remembering the selection for this view: a turn builds its request more than once (excerpts,
         a retry without them), and every build asks the same question of the same messages.
         """
@@ -438,13 +441,21 @@ class Compaction:
             return Recall()
         floor = self.floor(len(history))
         earlier = self.prefix[:max(0, self.base * 2 - self.prefix_start)]
-        key = (prompt, floor, len(earlier), history[0]["content"] if floor else "", history[floor - 1]["content"] if floor else "")
+        # The messages sent word for word after the hidden ones may correct or withdraw a hidden claim, so the
+        # selection is remembered for exactly those messages.
+        after = history[floor:]
+        key = (
+            prompt, floor, len(earlier), history[0]["content"] if floor else "", history[floor - 1]["content"] if floor else "",
+            tuple((message["role"], message["content"]) for message in after),
+        )
         found = self._recalls.get(key)
         if found is None:
             segments = [(self.prefix_start, earlier)] if earlier else []
             if floor:
                 segments.append((self.base * 2, history[:floor]))
-            found = self._recalls[key] = find_recall(prompt, segments, cancelled=self.cancelled)
+            found = self._recalls[key] = find_recall(
+                prompt, segments, after=[(self.base * 2 + floor, after)] if after else (), cancelled=self.cancelled,
+            )
         self.recall_stats = found.stats
         return found.without_visible(visible)
 

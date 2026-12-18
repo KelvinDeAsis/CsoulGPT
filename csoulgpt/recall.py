@@ -569,11 +569,15 @@ def _short_correction(item):
     return None
 
 
-def _current_names(units, users, query):
-    """Drop name statements the name safeguards no longer count: only the message that gave the current name stays."""
+def _current_names(units, users, query, later=()):
+    """Drop name statements the name safeguards no longer count: only the message that gave the current name stays.
+
+    later are the user messages the request still sends word for word: they count towards the current name, and a
+    name they give or withdraw leaves nothing hidden to quote, since the model reads that message itself.
+    """
     if not _NAME_TERMS & set(query.terms):
         return units
-    current = speaker([item.text for item in users]).name
+    current = speaker([item.text for item in [*users, *later]]).name
     said = {id(unit): speaker([unit.item.text]) for unit in units if unit.item.role == "user"}
     statements = [unit for unit in units if id(unit) in said and (said[id(unit)].name or said[id(unit)].earlier)]
     gave = [
@@ -581,6 +585,10 @@ def _current_names(units, users, query):
         if current is not None and said[id(unit)].name and said[id(unit)].name.casefold() == current.casefold()
     ]
     keep = gave[-1:] if gave else []
+    if current is not None and any(
+        (found := speaker([item.text])).name and found.name.casefold() == current.casefold() for item in later
+    ):
+        return [unit for unit in units if unit not in statements]
     if current is not None and not gave:
         # The message that gave the current name may not have matched the question's words on its own.
         for item in reversed(users[-MAX_NAME_LOOKBACK:]):
@@ -592,7 +600,7 @@ def _current_names(units, users, query):
     return [unit for unit in units if unit not in statements or unit in keep]
 
 
-def _resolve(units, sequence, query):
+def _resolve(units, sequence, query, later=()):
     """Settle what the user's later words say about earlier ones. Returns (units, conflict).
 
     Only the user's own assertions can be corrected. In order: names follow the existing name rules; a withdrawal
@@ -601,17 +609,23 @@ def _resolve(units, sequence, query):
     "maybe"), which cannot be settled; a short reply right after an assertion ("Actually, blue.") is quoted beside
     it, and a bare denial ("No, that's wrong.") is a conflict. A wording request keeps the old text and marks what
     corrects it. A word two statements merely share, such as "live", never makes one a correction of the other.
+
+    later are the messages the request still sends word for word, after the hidden ones. They correct or withdraw
+    hidden claims by the same rules but are never quoted: a claim they replace is dropped (or, for a wording request,
+    kept and marked as replaced by that message), and a claim they withdraw is dropped.
     """
     users = [item for item in sequence if item.role == "user"]
-    units = units if query.wording else _current_names(units, users, query)
+    later_users = [item for item in later if item.role == "user"]
+    units = units if query.wording else _current_names(units, users, query, later_users)
     facts = sorted((unit for unit in units if unit.item.role == "user" and unit.facts), key=lambda unit: unit.index)
     positions = {item.index: number for number, item in enumerate(sequence)}
-    conflict = False
+    conflicts = []  # sets of message indices that disagree: a conflict only stands while all of them are still quoted
     removed = set()  # message indices of units that are replaced or withdrawn
     added = []
+    tied = {}  # id of an added unit -> the units it was added for
 
-    for item, anchors, sentence in (_withdrawals(users, query) if facts else ()):
-        before = [user for user in users if user.index < item.index][-1:]
+    for item, anchors, sentence in (_withdrawals([*users, *later_users], query) if facts else ()):
+        before = [user for user in [*users, *later_users] if user.index < item.index][-1:]
         hit = [
             unit for unit in facts if unit.index < item.index and unit.index not in removed
             and (anchors <= _content(unit.item.text) if anchors else bool(before) and unit.index == before[0].index)
@@ -623,23 +637,27 @@ def _resolve(units, sequence, query):
                 unit.replaced_by, unit.forced = item.index, True
             else:
                 removed.add(unit.index)
+        if any(item.index == each.index for each in later_users):
+            continue  # the request shows this withdrawal itself
         removed.add(item.index)  # the withdrawal is quoted below, not as a claim of its own
         # A claim made after the withdrawal stands on its own, so the withdrawal need not be quoted.
         if query.wording or not any(unit.index > item.index and unit.index not in removed for unit in facts):
             piece = _sentence_unit(item, query, sentence, max(unit.score for unit in hit))
             if piece is not None:
                 added.append(piece)
+                tied[id(piece)] = hit
 
     live = [unit for unit in facts if unit.index not in removed]
     for number, earlier in enumerate(live):
-        for later in live[number + 1:]:
-            if later.index == earlier.index or earlier.index in removed or not earlier.facts <= later.facts:
+        for later_unit in live[number + 1:]:
+            if later_unit.index == earlier.index or earlier.index in removed or not earlier.facts <= later_unit.facts:
                 continue
-            if _plain(earlier.text) != _plain(later.text) and _UNSURE.search(later.text):
-                conflict = True  # a hedged later claim neither confirms nor replaces the earlier one
-                earlier.forced = later.forced = True
-            elif query.wording and _plain(earlier.text) != _plain(later.text):
-                earlier.replaced_by, earlier.forced, later.forced = later.index, True, True
+            if _plain(earlier.text) != _plain(later_unit.text) and _UNSURE.search(later_unit.text):
+                # a hedged later claim neither confirms nor replaces the earlier one
+                conflicts.append({earlier.index, later_unit.index})
+                earlier.forced = later_unit.forced = True
+            elif query.wording and _plain(earlier.text) != _plain(later_unit.text):
+                earlier.replaced_by, earlier.forced, later_unit.forced = later_unit.index, True, True
             else:
                 removed.add(earlier.index)
 
@@ -653,12 +671,79 @@ def _resolve(units, sequence, query):
             continue
         unit.forced = True
         added.append(piece)
+        tied[id(piece)] = [unit]
         if kind == "value":
             unit.replaced_by = reply.index
         else:
-            conflict = True
+            conflicts.append({unit.index, reply.index})
 
+    settled = set(removed)
+    if later:
+        _against_visible([unit for unit in live if unit.index not in removed], sequence, later, query, removed, conflicts)
+    added = [piece for piece in added if not tied.get(id(piece)) or any(unit.index not in removed - settled for unit in tied[id(piece)])]
+    conflict = any(not group & removed for group in conflicts)
     return [unit for unit in units if unit.index not in removed] + added, conflict
+
+
+def _claims(later, query):
+    """(message index, facts, text) for each window of three sentences in a visible user message that asserts something."""
+    found = []
+    for item in later:
+        if item.role != "user" or not _terms_in(item.text, query):
+            continue
+        sentences = _sentences(item.text, "user", query)
+        for center, sentence in enumerate(sentences):
+            if sentence.facts:
+                low, high = max(0, center - 1), min(len(sentences) - 1, center + 1)
+                facts = frozenset().union(*(each.facts for each in sentences[low:high + 1]))
+                found.append((item.index, facts, item.text[sentences[low].start:sentences[high].end]))
+    return found
+
+
+def _against_visible(live, sequence, later, query, removed, conflicts):
+    """Apply what the messages the request still shows say about the hidden claims in live.
+
+    A visible assertion that covers a claim's query words replaces it; a hedged one leaves a conflict. A short reply
+    ("Actually, blue.") corrects a claim when it is the first user message after it, or when it directly answers an
+    assistant message that restates the claim's words without asking; a bare denial only counts in the first case.
+    A claim that is replaced is added to removed and not quoted, since the request already shows what replaces it. A
+    wording request keeps it, marked as replaced by that message.
+    """
+    claims = _claims(later, query)
+    full = [*sequence, *later]
+    positions = {item.index: number for number, item in enumerate(full)}
+    replies = [(item, _short_correction(item)) for item in later if item.role == "user"]
+    replies = [(item, kind) for item, kind in replies if kind and not any(claim[0] == item.index for claim in claims)]
+    for earlier in live:
+        for index, facts, text in claims:
+            if index <= earlier.index or not earlier.facts <= facts:
+                continue
+            if _plain(earlier.text) != _plain(text) and _UNSURE.search(text):
+                conflicts.append({earlier.index})
+                earlier.forced = True
+            elif query.wording and _plain(earlier.text) != _plain(text):
+                earlier.replaced_by, earlier.forced = index, True
+            else:
+                removed.add(earlier.index)
+                break
+        for item, kind in replies:
+            if earlier.index in removed or item.index <= earlier.index:
+                continue
+            first = _next_user(full, positions, earlier.item)
+            number = positions[item.index]
+            asked = full[number - 1] if number else None
+            restated = (
+                asked is not None and asked.role == "assistant" and "?" not in asked.text
+                and earlier.facts <= _terms_in(asked.text, query)
+            )
+            if kind == "value" and (restated or first is not None and first.index == item.index):
+                if query.wording:
+                    earlier.replaced_by, earlier.forced = item.index, True
+                else:
+                    removed.add(earlier.index)
+            elif kind == "denial" and first is not None and first.index == item.index:
+                conflicts.append({earlier.index})
+                earlier.forced = True
 
 
 def _sentence_unit(item, query, sentence, score):
@@ -697,12 +782,13 @@ def _choose(units):
     return sorted(chosen[:MAX_SPANS], key=lambda unit: unit.index)
 
 
-def find_recall(prompt, segments, *, visible=(), cancelled=None):
+def find_recall(prompt, segments, *, visible=(), after=(), cancelled=None):
     """Select the earlier messages that answer a prompt.
 
     segments are the hidden original messages as (index of the first message, list of messages) pairs, oldest first;
-    the index is the message's place in the whole chat counted from 0. visible is text already in the request. The
-    result is always a Recall: its spans are empty when nothing matched, and its stats say what was read. cancelled
+    the index is the message's place in the whole chat counted from 0. visible is text already in the request. after
+    holds the messages the request sends word for word after the hidden ones, in the same form: they are read only to
+    see whether the user later corrected or withdrew a hidden claim, and are never quoted. The result is always a Recall: its spans are empty when nothing matched, and its stats say what was read. cancelled
     is asked about every 64 messages and raises ReplyCancelled once it is true.
     """
     started = time.perf_counter()
@@ -711,7 +797,10 @@ def find_recall(prompt, segments, *, visible=(), cancelled=None):
     sequence = _scan(segments, cancelled, stats)
     units, conflict = [], False
     if query.terms:
-        units, conflict = _resolve(_units(sequence, query, stats, cancelled), sequence, query)
+        units = _units(sequence, query, stats, cancelled)
+        # What the request shows after the hidden part only corrects or withdraws; it is read within the same caps.
+        later = _scan(after, cancelled, RecallStats()) if units and after else []
+        units, conflict = _resolve(units, sequence, query, later)
     chosen = _choose(units)
     found = Recall(tuple(_span(unit) for unit in chosen), conflict and bool(chosen), stats).without_visible(visible)
     stats.milliseconds = (time.perf_counter() - started) * 1000

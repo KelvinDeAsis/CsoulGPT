@@ -28,6 +28,11 @@ def recall(prompt, messages, **options):
     return find_recall(prompt, [(0, messages)], **options)
 
 
+def recall_after(prompt, hidden, visible, **options):
+    """Run a recall where `hidden` is hidden and `visible` is sent word for word right after it."""
+    return find_recall(prompt, [(0, hidden)], after=[(len(hidden), visible)], **options)
+
+
 def shown(found):
     """The (message index, text) pairs a recall holds."""
     return [(span.index, span.text) for span in found.spans]
@@ -333,6 +338,171 @@ class CorrectionTests(unittest.TestCase):
         messages = chat("My name is Jo.", "Hi Jo.", "My name isn't Jo.", "Oh, sorry.", *filler(3))
         found = recall("Do you remember my name?", messages)
         self.assertEqual(shown(found), [])
+
+
+class VisibleCorrectionTests(unittest.TestCase):
+    """A correction or withdrawal in the messages the request still shows settles a hidden claim, and is never quoted."""
+
+    DOOR = "What colour is my workshop door?"
+
+    def hidden(self, *, last=True):
+        """A hidden chat whose assertion is its newest exchange (adjacent to what follows) or its oldest."""
+        if last:
+            return chat(*filler(3), "My workshop door is amber.", "Nice.")
+        return chat("My workshop door is amber.", "Nice.", *filler(3))
+
+    def test_the_old_claim_is_quoted_when_nothing_visible_corrects_it(self):
+        for visible in ([], chat("What is the weather?", "Sunny.")):
+            with self.subTest(visible=visible):
+                found = recall_after(self.DOOR, self.hidden(), visible)
+                self.assertEqual(shown(found), [(6, "My workshop door is amber.")])
+
+    def test_a_visible_replacement_drops_the_stale_claim(self):
+        for last in (True, False):
+            with self.subTest(last=last):
+                visible = chat("Actually, my workshop door is blue now.", "Noted.")
+                self.assertEqual(shown(recall_after(self.DOOR, self.hidden(last=last), visible)), [])
+
+    def test_a_replacement_later_in_the_visible_part_still_counts(self):
+        visible = chat(*filler(2), "Actually, my workshop door is blue now.", "Noted.")
+        self.assertEqual(shown(recall_after(self.DOOR, self.hidden(last=False), visible)), [])
+
+    def test_a_visible_elliptical_correction_right_after_the_claim_drops_it(self):
+        visible = chat("Actually, blue.", "Noted.")
+        self.assertEqual(shown(recall_after(self.DOOR, self.hidden(), visible)), [])
+
+    def test_a_visible_elliptical_correction_right_after_a_visible_restatement_drops_it(self):
+        visible = chat("Hello again.", "Your workshop door is amber, as you said.", "Actually, blue.", "Noted.")
+        self.assertEqual(shown(recall_after(self.DOOR, self.hidden(last=False), visible)), [])
+        visible = chat("Hello again.", "Your workshop door is amber.", "Hm.", "Ok.", "Actually, blue.", "Noted.")
+        self.assertEqual([index for index, _ in shown(recall_after(self.DOOR, self.hidden(last=False), visible))], [0])
+
+    def test_a_short_reply_to_a_question_is_not_a_correction(self):
+        visible = chat("Hello again.", "Do you want the workshop door painted?", "Actually, blue.", "Noted.")
+        self.assertEqual([index for index, _ in shown(recall_after(self.DOOR, self.hidden(last=False), visible))], [0])
+        visible = chat("Hello again.", "Fine.", "Thanks.", "Ok.", "No, thanks.", "Bye.")
+        self.assertEqual([index for index, _ in shown(recall_after(self.DOOR, self.hidden(last=False), visible))], [0])
+
+    def test_a_visible_withdrawal_drops_the_stale_claim(self):
+        visible = chat("Forget what I said about the workshop door.", "Done.")
+        self.assertEqual(shown(recall_after(self.DOOR, self.hidden(), visible)), [])
+        self.assertEqual(shown(recall_after(self.DOOR, self.hidden(last=False), visible)), [])
+        visible = chat(*filler(2), "Forget what I said about the workshop door.", "Done.")
+        self.assertEqual(shown(recall_after(self.DOOR, self.hidden(last=False), visible)), [])
+
+    def test_a_visible_withdrawal_with_no_subject_takes_back_the_message_before_it(self):
+        visible = chat("Never mind that.", "Okay.")
+        self.assertEqual(shown(recall_after(self.DOOR, self.hidden(), visible)), [])
+        visible = chat("Hello.", "Hi.", "Never mind that.", "Okay.")
+        self.assertEqual([index for index, _ in shown(recall_after(self.DOOR, self.hidden(), visible))], [6])
+
+    def test_a_wording_request_keeps_the_span_and_marks_what_replaced_it(self):
+        prompt = "What exactly did I say about my workshop door, word for word?"
+        for visible, number in (
+            (chat("Actually, my workshop door is blue now.", "Noted."), 8),
+            (chat("Actually, blue.", "Noted."), 8),
+            (chat("Forget what I said about the workshop door.", "Done."), 8),
+        ):
+            with self.subTest(visible=visible[0]["content"]):
+                found = recall_after(prompt, self.hidden(), visible)
+                self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(6, number)])
+                self.assertEqual(json.loads(found.render()["content"].splitlines()[1])["replaced_by"], number + 1)
+
+    def test_a_visible_question_is_not_a_correction(self):
+        for visible in (
+            chat("Is my workshop door still amber?", "Yes."), chat("Does my workshop door look amber or blue?", "Amber."),
+            chat("What colour is my workshop door?", "Amber."),
+        ):
+            with self.subTest(visible=visible[0]["content"]):
+                self.assertEqual([index for index, _ in shown(recall_after(self.DOOR, self.hidden(), visible))], [6])
+
+    def test_quotations_pasted_text_and_hypotheticals_are_not_a_correction(self):
+        for later in (
+            'He said "my workshop door is blue now".', "Suppose my workshop door is blue.", "Translate this: my workshop door is blue.",
+            "What if my workshop door were blue?",
+        ):
+            with self.subTest(later=later):
+                found = recall_after(self.DOOR, self.hidden(), chat(later, "Hm."))
+                self.assertEqual([index for index, _ in shown(found)], [6])
+
+    def test_a_visible_assistant_message_never_corrects(self):
+        found = recall_after(self.DOOR, self.hidden(), chat("Hello.", "Your workshop door is blue now."))
+        self.assertEqual([index for index, _ in shown(found)], [6])
+
+    def test_a_shared_generic_word_alone_does_not_suppress_the_claim(self):
+        hidden = chat(*filler(3), "My sister lives in Lisbon.", "Nice.")
+        for later in ("My brother lives in Madrid.", "I live in Porto.", "My sister likes tennis."):
+            with self.subTest(later=later):
+                found = recall_after("Where does my sister live?", hidden, chat(later, "Fun."))
+                self.assertEqual(shown(found), [(6, "My sister lives in Lisbon.")])
+
+    def test_a_hedged_visible_claim_cannot_settle_it(self):
+        visible = chat("I think my workshop door might be blue now, not sure.", "Ok.")
+        found = recall_after(self.DOOR, self.hidden(), visible)
+        self.assertEqual([index for index, _ in shown(found)], [6])
+        self.assertTrue(found.conflict)
+
+    def test_a_bare_visible_denial_right_after_the_claim_leaves_a_conflict(self):
+        found = recall_after(self.DOOR, self.hidden(), chat("No, that's wrong.", "Oh, sorry."))
+        self.assertEqual([index for index, _ in shown(found)], [6])
+        self.assertTrue(found.conflict)
+
+    def test_a_denial_that_is_followed_by_a_replacement_leaves_no_conflict(self):
+        visible = chat("No, that's wrong.", "Oh, sorry.", "My workshop door is blue.", "Noted.")
+        found = recall_after(self.DOOR, self.hidden(), visible)
+        self.assertEqual(shown(found), [])
+        self.assertFalse(found.conflict)
+
+    def test_a_visible_message_is_never_quoted_or_searched(self):
+        # The visible messages say the same words as the question, yet only the hidden message can be a span.
+        visible = chat("My workshop door is amber.", "Nice.", "Actually, blue.", "Noted.")
+        found = recall_after(self.DOOR, self.hidden(), visible)
+        self.assertEqual(shown(found), [])
+        found = recall_after(self.DOOR, chat(*filler(3)), visible)
+        self.assertEqual(shown(found), [])
+
+    def test_a_hidden_claim_about_something_else_is_untouched(self):
+        hidden = chat("My workshop door is amber.", "Nice.", "My garage code is 4417.", "Ok.", *filler(2))
+        visible = chat("Actually, my workshop door is blue now.", "Noted.")
+        found = recall_after("What is my garage code?", hidden, visible)
+        self.assertEqual([index for index, _ in shown(found)], [2])
+
+    def test_a_hidden_correction_that_a_visible_one_replaces_is_dropped_with_its_claim(self):
+        hidden = chat(*filler(2), "My favorite color is green.", "Nice choice.", "Actually, blue.", "Blue it is.")
+        found = recall_after("What is my favorite color?", hidden, chat("Actually, my favorite color is red now.", "Ok."))
+        self.assertEqual(shown(found), [])
+        self.assertFalse(found.conflict)
+        found = recall_after("What is my favorite color?", hidden, chat("Hello.", "Hi."))
+        self.assertEqual([index for index, _ in shown(found)], [4, 6])
+
+    def test_a_visible_name_change_leaves_no_hidden_name_to_quote(self):
+        hidden = chat("My name is Jo.", "Hi Jo.", *filler(3))
+        prompt = "Do you remember my name and what I want to be called?"
+        self.assertEqual([index for index, _ in shown(recall_after(prompt, hidden, chat("Hello again.", "Hi.")))], [0])
+        for later in ("Call me Ana from now on.", "My name isn't Jo."):
+            with self.subTest(later=later):
+                self.assertEqual(shown(recall_after(prompt, hidden, chat(later, "Ok."))), [])
+
+    def test_a_visible_tail_is_read_within_the_same_caps(self):
+        hidden = self.hidden()
+        correction = chat("Actually, my workshop door is blue now.", "Noted.")
+        tail = [{"role": "user", "content": f"plain note {number}"} for number in range(RECALL_SCAN_MESSAGES - 2)]
+        self.assertEqual(shown(recall_after(self.DOOR, hidden, [*correction, *tail])), [])  # all read
+        found = recall_after(self.DOOR, hidden, [*correction, *tail, tail[0]])  # the oldest one is left out
+        self.assertEqual([index for index, _ in shown(found)], [6])
+        # The hidden scan's stats do not count what was read after it.
+        self.assertEqual(found.stats.scanned, len(hidden))
+
+    def test_cancelling_stops_the_read_of_the_visible_tail(self):
+        hidden = self.hidden()
+        calls = []
+        recall_after(self.DOOR, hidden, [], cancelled=lambda: calls.append(1) or False)
+        tail = [{"role": "user", "content": f"plain note {number}"} for number in range(1000)]
+        with self.assertRaises(ReplyCancelled):
+            recall_after(self.DOOR, hidden, tail, cancelled=lambda: len(calls.append(1) or calls) > 3 + 1)
+
+    def test_nothing_hidden_means_nothing_to_settle(self):
+        self.assertEqual(shown(find_recall(self.DOOR, [], after=[(0, chat("My workshop door is amber.", "Nice."))])), [])
 
 
 class RenderTests(unittest.TestCase):
