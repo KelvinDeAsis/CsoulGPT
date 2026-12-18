@@ -245,6 +245,7 @@ _FAMILIES = tuple(
         "favorite favourite prefer",
         "age old born",
         "decide choose pick select",
+        "name call",
     )
 )
 _CUE = re.compile(
@@ -300,6 +301,8 @@ def _supersedes(old, new):
     """Whether the later claim is strong evidence against the earlier one (see above)."""
     if old.owners != new.owners or old.subject is None or old.subject != new.subject:
         return False
+    if old.attribute is None:
+        return False  # nothing says what kind of fact the earlier claim is
     if old.attribute == new.attribute:
         return True
     family = next((group for group in _FAMILIES if old.attribute in group), None)

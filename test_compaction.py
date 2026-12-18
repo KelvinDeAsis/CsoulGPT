@@ -1697,6 +1697,31 @@ class RecallVisibleCorrectionPrefixTests(unittest.TestCase):
         page[0]["content"] = "Does my sister still live in Lisbon?"
         self.assertIn(FACT, quote_of(self.ask(page))["content"])
 
+    def test_a_hidden_claim_is_settled_by_the_same_rule_whether_the_correction_is_hidden_or_sent(self):
+        # What the budget drops is read as hidden, and what it sends as visible: both need the same subject and kind of fact.
+        for text, settled in (
+            ("Actually, my sister moved to Faro.", True), ("My sister now lives in Faro.", True),
+            ("Actually, my sister likes tea.", False), ("Actually, I visited Lisbon last year.", False),
+            ("Actually, my brother moved to Faro.", False),
+        ):
+            with self.subTest(text=text):
+                page = conversation_of(2)
+                page[0]["content"] = text
+                quoted = quote_of(self.ask(page))
+                self.assertEqual(quoted is None, settled)
+                if not settled:
+                    self.assertIn(FACT, quoted["content"])
+                    self.assertNotIn("replaced_by", quoted["content"])
+
+    def test_a_strong_correction_that_is_sent_marks_the_claim_for_a_wording_request(self):
+        page = conversation_of(2)
+        page[0]["content"] = "Actually, my sister moved to Faro."
+        entry = json.loads(quote_of(self.ask(page, "What exactly did I say about where my sister lives?"))["content"].splitlines()[1])
+        self.assertEqual((entry["message"], entry["replaced_by"]), (1, 5))
+        page[0]["content"] = "Actually, my sister likes tea."
+        entry = json.loads(quote_of(self.ask(page, "What exactly did I say about where my sister lives?"))["content"].splitlines()[1])
+        self.assertNotIn("replaced_by", entry)
+
 
 class RecallVisibleCorrectionTerminalTests(unittest.TestCase):
     """The terminal loop, with a fake model: the request sent after a visible correction quotes nothing stale."""

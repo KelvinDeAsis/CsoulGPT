@@ -1091,6 +1091,17 @@ class StrongEvidenceTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual([index for index, _ in shown(recall_after(self.ASKED, hidden, chat(text, "Ok.")))], [6])
 
+    def test_a_name_is_replaced_by_a_name_but_not_by_another_kind_of_fact(self):
+        hidden = chat(*filler(3), "My dog is named Rex.", "Nice.")
+        asked = "What is my dog named?"
+        self.assertEqual(shown(recall_after(asked, hidden, chat("Actually, my dog is called Max.", "Ok."))), [])
+        self.assertEqual(shown(recall_after(asked, hidden, chat("Actually, my dog likes Max.", "Ok."))), [(6, "My dog is named Rex.")])
+
+    def test_a_claim_with_no_kind_of_fact_is_never_proved_replaced(self):
+        hidden = chat(*filler(3), "My sister, Maria.", "Nice.")
+        found = recall_after("Who is my sister?", hidden, chat("Actually, my sister, Ana.", "Ok."))
+        self.assertEqual(self.pairs(found), [(6, None)])
+
     def test_the_same_claim_for_i_and_we_is_the_same_subject(self):
         hidden = chat(*filler(3), "I live in Lisbon.", "Nice.")
         self.assertEqual(shown(recall_after("Do I live in Lisbon?", hidden, chat("Actually, I moved to Faro.", "Ok."))), [])
