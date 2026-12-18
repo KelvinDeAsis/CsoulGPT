@@ -16,6 +16,9 @@ DEFAULT_MAX_TOKENS = 2048
 CONTEXT_RESERVE = 384
 # Reply ceiling: the --max-tokens maximum and the automatic retry limit. A fixed number; it does not follow the context size.
 MAX_REPLY_TOKENS = 7168
+# Exact recall of earlier messages (recall.py): the rendered message and each quoted span are held to these sizes.
+RECALL_TOKENS = 512
+RECALL_SPAN_TOKENS = 256
 
 
 MESSAGE_TOO_LONG = "That message is too long for the chat context. Shorten it and try again."
