@@ -1,7 +1,7 @@
 """Streaming a reply from Ollama: hiding reasoning, and retrying a reply that is empty, repeated,
 or says looked-up excerpts do not answer."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from difflib import SequenceMatcher
 from http.client import HTTPException
 import json
@@ -240,7 +240,7 @@ def _unless_lacking(attempt):
     return outcome
 
 
-def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None, without_excerpts=None):
+def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None, without_excerpts=None, sending=None):
     """Stream the answer, retrying at most once when an attempt has no visible text or repeats.
 
     cancelled, when given, is asked before each request, while waiting for Ollama's
@@ -249,9 +249,11 @@ def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None
     after; with it, a repeat of that reply is held back and retried. without_excerpts
     are the same request's messages without looked-up excerpts; with them, a short reply that
     only says the excerpts do not answer is held back and retried once with those messages. on_retry
-    is called with the reason when a retry starts.
+    is called with the reason when a retry starts. sending, when given, is a function that returns a context
+    manager entered around the last look at the stop flag and the sending of each request (never around waiting for
+    or reading the reply); an error it raises ends the stream before anything is sent.
     """
-    attempt = _stream_attempt(args, messages, args.max_tokens, cancelled)
+    attempt = _stream_attempt(args, messages, args.max_tokens, cancelled, sending)
     if previous is not None and len(normalize(previous)) <= REPEAT_CHECK_LIMIT:
         attempt = _unless_repeat(attempt, previous)
     if without_excerpts is not None:
@@ -262,7 +264,7 @@ def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None
     if outcome == EXCERPTS_LACKING:
         if on_retry is not None:
             on_retry(outcome)
-        if (yield from _stream_attempt(args, without_excerpts, args.max_tokens, cancelled)) == CAP_NO_TEXT:
+        if (yield from _stream_attempt(args, without_excerpts, args.max_tokens, cancelled, sending)) == CAP_NO_TEXT:
             raise ReplyTruncated(NO_TEXT_LIMIT)
         return
     system, *conversation = messages
@@ -281,13 +283,23 @@ def stream_reply(args, messages, cancelled=None, *, previous=None, on_retry=None
             raise ReplyTruncated(NO_TEXT_LIMIT)
     if on_retry is not None:
         on_retry(outcome)
-    if (yield from _stream_attempt(args, retry_messages, num_predict, cancelled)) == CAP_NO_TEXT:
+    if (yield from _stream_attempt(args, retry_messages, num_predict, cancelled, sending)) == CAP_NO_TEXT:
         raise ReplyTruncated(NO_TEXT_LIMIT)
 
 
 def _check_cancelled(cancelled):
     if cancelled is not None and cancelled():
         raise ReplyCancelled
+
+
+@contextmanager
+def _holding(sending):
+    """Enter the context manager sending() returns, when there is one."""
+    if sending is None:
+        yield
+    else:
+        with sending():
+            yield
 
 
 def _wait_for_output(connection, cancelled):
@@ -306,7 +318,7 @@ def _wait_for_output(connection, cancelled):
         _check_cancelled(cancelled)
 
 
-def _stream_attempt(args, messages, num_predict, cancelled=None):
+def _stream_attempt(args, messages, num_predict, cancelled=None, sending=None):
     """Stream visible answer content and report how an attempt without any ended.
 
     Return REASONING_ONLY or CAP_NO_TEXT for those outcomes and None otherwise.
@@ -328,8 +340,9 @@ def _stream_attempt(args, messages, num_predict, cancelled=None):
     where = ollama_location(endpoint)
     connection = ollama_connection(CHAT_TIMEOUT, endpoint)
     try:
-        _check_cancelled(cancelled)
-        connection.request("POST", "/api/chat", body=body, headers={"Content-Type": "application/json"})
+        with _holding(sending):
+            _check_cancelled(cancelled)
+            connection.request("POST", "/api/chat", body=body, headers={"Content-Type": "application/json"})
         if cancelled is not None:
             _wait_for_output(connection, cancelled)
         with connection.getresponse() as response:

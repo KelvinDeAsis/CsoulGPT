@@ -1,6 +1,6 @@
 """Serve the CsoulGPT browser interface on loopback."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -245,6 +245,20 @@ class ChatHandler(BaseHTTPRequestHandler):
         if turn.stamp is not None and chat_store.stamp(self.saving_to(), turn.chat) != turn.stamp:
             raise ChatConflict(SAVED_COPY_CHANGED)
 
+    @contextmanager
+    def sending(self, turn):
+        """Held around the last look at the saved copy and the sending of one request to the model, for a request that
+        quotes from that copy: the folder is locked, so no program can commit a save or a delete between the look and the
+        bytes that carry the quoted text, and a copy that changed refuses the request. The lock is never held while the
+        reply is awaited or read."""
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(chat_store.locked(self.saving_to()))
+            except OSError as error:
+                raise ChatConflict(SAVED_COPY_CHANGED) from error  # a folder that cannot be locked cannot be trusted
+            self.check_still_saved(turn)
+            yield
+
     def save_turn(self, turn, reply, truncated):
         """Save a finished turn against the checked revision and return the new revision."""
         directory = self.saving_to()
@@ -453,30 +467,21 @@ class ChatHandler(BaseHTTPRequestHandler):
                     event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 has_text = False
                 chunks = []
-                unchecked = [True]  # whether the next request to the model has not yet had its look at the saved copy
 
                 def whole_reply():  # the browser joins a continuation to the text it had with a newline
                     text = "".join(chunks).strip()
                     return f"{turn.partial}\n{text}" if turn.partial is not None else text
 
                 def on_retry(outcome):
-                    unchecked[0] = True  # a retry is a new request to the model, with the same quoted text
                     if outcome == EXCERPTS_LACKING:  # nothing was shown yet, so the reply's note changes
                         event(sources=[], note=sources_note([]), without_excerpts=True)
 
-                def cancelled():
-                    """The stop flag, which the model call asks right before it sends each request: the first ask of every
-                    request also sees that the saved copy quoted from is still the one that was read."""
-                    if self.client_gone():
-                        return True
-                    if unchecked[0]:
-                        unchecked[0] = False
-                        self.check_still_saved(turn)
-                    return False
-
+                # A request that quotes from the saved copy is sent with the folder locked and the copy looked at again,
+                # every time one is sent (a retry too); any other request needs neither.
+                guard = {"sending": partial(self.sending, turn)} if turn.stamp is not None else {}
                 reply = stream_reply(
-                    self.args, messages, cancelled=cancelled, previous=previous, on_retry=on_retry,
-                    without_excerpts=without_excerpts,
+                    self.args, messages, cancelled=self.client_gone, previous=previous, on_retry=on_retry,
+                    without_excerpts=without_excerpts, **guard,
                 )
                 truncated = False
                 try:

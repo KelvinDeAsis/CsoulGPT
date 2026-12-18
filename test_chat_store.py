@@ -2809,17 +2809,107 @@ class BrowserRecallTests(TempDirTests):
         """
         sent = []
 
-        def attempt(args, messages, num_predict, cancelled=None):
+        def attempt(args, messages, num_predict, cancelled=None, sending=None):
             if not sent:
                 change()
-            replies._check_cancelled(cancelled)  # what the real attempt does just before connection.request
-            sent.append(messages)
+            with replies._holding(sending):  # what the real attempt does just before connection.request
+                replies._check_cancelled(cancelled)
+                sent.append(messages)
             outcome = script(len(sent))
             if outcome is None:
                 yield "ok"
             return outcome
 
         return sent, patch("csoulgpt.replies._stream_attempt", side_effect=attempt)
+
+    def wire(self, change=None, replies_=()):
+        """The real request to the model with a fake connection. `change` is a competing program's save, run in a thread
+        started the moment the first request begins. replies_ are the events each request is answered with (default: one
+        short reply). Returns (record, patcher): record has what was sent, whether the folder was held while each request
+        was sent, and where the competing save stood while the bytes were sent and while the reply was awaited."""
+        record = {"sent": [], "held": [], "writing": None, "during_reply": None, "order": []}
+        writer = threading.Thread(target=lambda: (change(), record["order"].append("committed"))) if change else None
+        answers = list(replies_) or [[{"message": {"content": "ok"}, "done": True, "done_reason": "stop"}]]
+
+        class Response:
+            status = 200
+
+            def __init__(self, events):
+                self.events = events
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exception):
+                return False
+
+            def __iter__(self):
+                return iter([json.dumps(event).encode() for event in self.events])
+
+        class Connection:
+            def request(self, method, path, body=None, headers=None):
+                record["held"].append(chat_store._lock_depth > 0)
+                if writer is not None and not writer.is_alive() and not record["sent"]:
+                    writer.start()
+                    writer.join(0.4)  # the bytes are being sent: a save must not commit now
+                    record["writing"] = writer.is_alive()
+                record["sent"].append(json.loads(body))
+                record["order"].append("sent")
+
+            def getresponse(self):
+                if writer is not None and writer.is_alive():
+                    writer.join(5)  # waiting for the reply: the folder is free, the save goes through
+                record["during_reply"] = writer is None or not writer.is_alive()
+                record["held_for_reply"] = chat_store._lock_depth > 0
+                return Response(answers.pop(0) if len(answers) > 1 else answers[0])
+
+            def close(self):
+                pass
+
+        return record, patch.multiple(
+            "csoulgpt.replies", ollama_connection=lambda *arguments, **keywords: Connection(), _wait_for_output=lambda *arguments: None,
+        )
+
+    def test_a_save_attempted_while_the_request_is_sent_waits_and_the_request_carries_the_old_copy(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            newer = chat_store.load_chat(self.dir, saved["id"])
+            chat_store.add_turn(newer, "Forget my sister.", "Done.")
+            chat_store.save_chat(self.dir, newer, written=True)
+
+        record, patched = self.wire(update)
+        with patched:
+            events = self.go(payload)
+        self.assertTrue(record["writing"])  # the save was held back while the bytes went out
+        self.assertTrue(record["during_reply"])  # and not while the reply was awaited or streamed
+        self.assertEqual(record["order"], ["sent", "committed"])
+        (body,) = record["sent"]
+        self.assertEqual(self.quoted(body["messages"]), [(0, self.FACT)])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])  # the chat moved on, so this reply is not saved over it
+
+    def test_every_request_to_the_model_including_a_retry_is_sent_under_the_lock_and_never_awaited_under_it(self):
+        saved = self.seed(self.FACT, "Noted.")
+        thinking = [{"message": {"thinking": "hmm"}, "done": True, "done_reason": "stop"}]
+        answer = [{"message": {"content": "ok"}, "done": True, "done_reason": "stop"}]
+        record, patched = self.wire(replies_=[thinking, answer])
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(len(record["sent"]), 2)  # the first had no visible text, so there was a retry
+        self.assertEqual(record["held"], [True, True])
+        self.assertFalse(record["held_for_reply"])
+        for body in record["sent"]:
+            self.assertEqual(self.quoted(body["messages"]), [(0, self.FACT)])
+
+    def test_a_request_with_nothing_quoted_from_disk_is_sent_without_the_lock(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
+        record, patched = self.wire()
+        with patched:
+            events = self.go(self.payload(saved, "Tell me about gardens.", offset=0))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(record["held"], [False])
 
     def go(self, payload, args=None):
         status, _, content = self.request("POST", "/api/chat", payload, args or self.recalling())
