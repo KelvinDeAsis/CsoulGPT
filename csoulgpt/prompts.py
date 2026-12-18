@@ -246,8 +246,12 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
                 recalled = [record]
         taken = start, remaining, reminded, list(recalled)
 
-        def settle(found):
-            """(recalled, start, remaining, reminded) when the quote of `found` (a Recall or None) is added to this request."""
+        def settle(found, at=None):
+            """(recalled, start, remaining, reminded) when the quote of `found` (a Recall or None) is added to this request.
+
+            With `at`, a request that carries a quote sends nothing from before history[at] (the suffix the quote was
+            worked out against), so it never sends more than that; the start it returns is at least `at`.
+            """
             quoted, left, again = list(taken[3]), taken[1], taken[2]
             if found:
                 limit = min(RECALL_TOKENS, left)
@@ -267,22 +271,26 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
                         quoted.append(quote)
             first = taken[0]
             if first == max(len(history) - 2, 0) or len(history) < 2:
-                first, left, again = _keep_exchanges(history, first, floor, left, again)
+                bound = floor if at is None or len(quoted) == len(taken[3]) else max(floor, at)
+                first, left, again = _keep_exchanges(history, first, bound, left, again)
             return quoted, first, left, again
 
-        # A correction or withdrawal settles a hidden claim only when the request sends it word for word. Start from
-        # the most the request could send if nothing were quoted; if the quote takes room that pushes an exchange out,
-        # read the claims again against what is left, and give up to the newest exchange alone, which is always sent.
+        # A correction or withdrawal settles a hidden claim only when the request sends it word for word, and a message
+        # the request does not send is read as hidden. Start from the most the request could send if nothing were
+        # quoted; if the quote takes room that pushes an exchange out, read the claims again against what is left. The
+        # request carries a quote only with exactly the suffix that quote was worked out against: when the quotes do
+        # not settle within RECALL_PASSES, it carries none.
         sent_from = settle(None)[1]
+        result = settle(None)
         for _ in range(RECALL_PASSES):
             found = memory.recall(history, prompt, visible=[m["content"] for m in [*taken[3], *history[sent_from:]]], start=sent_from)
-            result = settle(found)
-            if result[1] <= sent_from:
+            attempt = settle(found, sent_from)
+            if len(attempt[0]) == len(taken[3]):
+                break  # nothing to quote for this suffix: the request is the one without a quote
+            if attempt[1] == sent_from:
+                result = attempt
                 break
-            sent_from = result[1]
-        else:
-            found = memory.recall(history, prompt, visible=[m["content"] for m in [*taken[3], *history[taken[0]:]]], start=taken[0])
-            result = settle(found)
+            sent_from = attempt[1]
         recalled, start, remaining, reminded = result
     else:
         start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded)

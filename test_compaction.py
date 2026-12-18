@@ -29,7 +29,7 @@ from csoulgpt.prompts import (
     TRANSLATION_NOTE, _build_messages, _keep_exchanges, _mentions_name, _task_note, lookup_messages, message_cost,
     system_prompt,
 )
-from csoulgpt.recall import RECALL_RULE, Recall
+from csoulgpt.recall import RECALL_RULE, RECALL_SCAN_MESSAGES, Recall, Span
 
 
 # What main (68a27e3) did for English, with the translation path removed: with compaction off or not needed, the messages
@@ -1745,22 +1745,41 @@ class RecallDroppedCorrectionTests(unittest.TestCase):
         self.floor = self.view.floor(len(self.history))
         self.assertGreater(self.floor, 0)
 
-    def corrected(self, pad):
+    def corrected(self, pad, correction=None):
         """The history with the correction in the oldest message sent word for word, followed by `pad` characters."""
         history = [dict(message) for message in self.history]
-        history[self.floor]["content"] = self.CORRECTION + " " + "lorem " * (pad // 6)
+        history[self.floor]["content"] = (correction or self.CORRECTION) + " " + "lorem " * (pad // 6)
         return history
 
     def request(self, history, view=None):
         return _build_messages(history, ASKED, 2048, None, model=MODEL, memory=view or self.view)
 
-    def sent(self, messages):
-        return any(self.CORRECTION in message["content"] for message in messages if message["role"] != "system")
+    def sent(self, messages, correction=None):
+        return any((correction or self.CORRECTION) in message["content"] for message in messages if message["role"] != "system")
 
-    def test_a_correction_the_budget_drops_does_not_hide_the_claim(self):
-        messages = self.request(self.corrected(400_000))  # far more than the context holds
-        self.assertFalse(self.sent(messages))
-        self.assertIn(FACT, quote_of(messages)["content"])
+    @staticmethod
+    def entries(messages):
+        quote = quote_of(messages)
+        return [] if quote is None else [json.loads(line) for line in quote["content"].splitlines()[1:]]
+
+    def test_a_correction_the_budget_drops_is_quoted_and_the_claim_is_never_current(self):
+        for correction in (self.CORRECTION, "Actually my sister moved to Porto.", "No, my sister moved to Porto."):
+            with self.subTest(correction=correction):
+                messages = self.request(self.corrected(400_000, correction))  # far more than the context holds
+                self.assertFalse(self.sent(messages, correction))
+                entries = self.entries(messages)
+                # The correcting sentence is quoted as the latest value and nothing says the claim still holds.
+                self.assertTrue(any(correction in entry["text"] and "replaced_by" not in entry for entry in entries), entries)
+                for entry in entries:
+                    if FACT in entry["text"]:
+                        self.assertIn("replaced_by", entry)
+                self.assertLessEqual(len(entries), 2)
+                self.assertLessEqual(message_cost(quote_of(messages)), RECALL_TOKENS)
+
+    def test_a_dropped_correction_about_someone_else_leaves_the_claim_current(self):
+        messages = self.request(self.corrected(400_000, "Actually, her sister moved to Porto."))
+        entries = self.entries(messages)
+        self.assertTrue(any(FACT in entry["text"] and "replaced_by" not in entry for entry in entries), entries)
 
     def test_a_correction_that_is_sent_still_settles_the_claim(self):
         messages = self.request(self.corrected(0))
@@ -1785,6 +1804,88 @@ class RecallDroppedCorrectionTests(unittest.TestCase):
         self.assertEqual([m for m in messages if m["role"] != "system"][-3:-1], history[-2:])
 
 
+class ScriptedMemory:
+    """A memory that hides nothing but quotes something bigger every time it is asked, so the quote never settles."""
+
+    active = True
+    recallable = True
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.starts = []
+
+    def floor(self, length):
+        return 0
+
+    def message(self, history, *, room, available):
+        return None
+
+    def recall(self, history, prompt, *, visible=(), start=None):
+        number = len(self.starts)
+        self.starts.append(start)
+        text = self.texts[min(number, len(self.texts) - 1)]
+        return Recall(spans=(Span(0, "user", text),))
+
+
+class RecallSettleTests(unittest.TestCase):
+    """The request sends exactly the suffix its quote was worked out against, or no quote at all."""
+
+    PROMPT = "What was said about gardens?"
+
+    def sized(self, cost):
+        """A text whose rendered quote costs at least `cost` tokens."""
+        text = "garden "
+        while message_cost(Recall(spans=(Span(0, "user", text),)).render(10_000)) < cost:
+            text += "garden "
+        return text.strip()
+
+    def scenario(self, steps, exchanges=12):
+        history = conversation_of(exchanges, tokens=16)
+        each = exchange_costs(history)[0]
+        latest = [{"role": "user", "content": self.PROMPT}]
+        fixed = message_cost({"content": system_prompt(MODEL)}) + sum(message_cost(m) for m in latest)
+        fits = 9
+        max_tokens = CONTEXT_LENGTH - CONTEXT_RESERVE - fixed - fits * each - each // 4
+        texts = [self.sized(each * step + each // 2) for step in steps]
+        return history, ScriptedMemory(texts), max_tokens
+
+    def sent_from(self, history, messages):
+        return len(history) - (len([m for m in messages if m["role"] != "system"]) - 1)
+
+    def test_a_quote_that_keeps_growing_is_never_sent_with_a_suffix_it_was_not_worked_out_against(self):
+        history, memory, max_tokens = self.scenario([1, 2, 3, 4])
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        self.assertGreaterEqual(len(memory.starts), 3)  # it was asked again and again, and never settled
+        quote = quote_of(messages)
+        sent = self.sent_from(history, messages)
+        if quote is not None:
+            number = next(index for index, text in enumerate(memory.texts) if text in quote["content"])
+            self.assertEqual(memory.starts[number], sent)
+        self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE)
+
+    def test_a_quote_that_stops_growing_is_sent_with_the_suffix_it_was_worked_out_against(self):
+        history, memory, max_tokens = self.scenario([1, 1, 1])
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        self.assertIsNotNone(quote_of(messages))
+        self.assertEqual(memory.starts[-1], self.sent_from(history, messages))
+
+    def test_a_quote_that_shrinks_is_sent_with_the_suffix_it_was_worked_out_against(self):
+        history, memory, max_tokens = self.scenario([3, 1, 1])
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
+        number = next(index for index, text in enumerate(memory.texts) if text in quote["content"])
+        self.assertEqual(memory.starts[number], self.sent_from(history, messages))
+
+    def test_with_nothing_to_quote_the_request_is_the_one_without_recall(self):
+        history, memory, max_tokens = self.scenario([1])
+        memory.recall = lambda *arguments, **keywords: Recall()
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        self.assertIsNone(quote_of(messages))
+        plain = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=None)
+        self.assertEqual(messages, plain)
+
+
 class RecallCacheTests(unittest.TestCase):
     """The selection remembered for a turn follows the whole of the hidden messages, not just their ends."""
 
@@ -1802,6 +1903,42 @@ class RecallCacheTests(unittest.TestCase):
         self.assertEqual([span.index for span in second.spans], [2])
         self.assertIn("Porto", second.spans[0].text)
         self.assertEqual([span.index for span in view.recall(history, ASKED).spans], [0])
+
+    def test_a_message_recall_never_reads_does_not_change_the_selection_key(self):
+        count = RECALL_SCAN_MESSAGES + 10
+        prefix = [
+            {"role": "user" if number % 2 == 0 else "assistant", "content": f"Topic {number} is about gardening."}
+            for number in range(count)
+        ]
+        prefix[count - 100] = {"role": "user", "content": FACT}
+        page = conversation_of(2)
+        view = Compaction(base=count // 2, covered_until=count // 2, prefix=tuple(prefix), recalling=True)
+        with patch("csoulgpt.compaction.find_recall", wraps=compaction.find_recall) as spy:
+            first = view.recall(page, ASKED)
+            view.prefix = (dict(prefix[0], content="Something else entirely."), *prefix[1:])  # older than anything read
+            second = view.recall(page, ASKED)
+            view.prefix = (*prefix[:count - 100], dict(prefix[count - 100], content="My sister lives in Faro."), *prefix[count - 99:])
+            third = view.recall(page, ASKED)
+        self.assertEqual(spy.call_count, 2)  # the unread change was a hit; the read one was not
+        self.assertIs(first, second)
+        self.assertIn("Lisbon", first.spans[0].text)
+        self.assertIn("Faro", third.spans[0].text)
+
+    def test_preparing_the_key_of_huge_hidden_messages_asks_the_cancel_flag(self):
+        huge = "word " * 780_000  # just under what recall reads
+        prefix = ({"role": "user", "content": huge}, {"role": "assistant", "content": "Ok."})
+        asked = []
+
+        def cancelled():
+            asked.append(1)
+            return len(asked) > 5
+
+        view = Compaction(base=1, covered_until=1, prefix=prefix, recalling=True, cancelled=cancelled)
+        started = time.perf_counter()
+        with patch("csoulgpt.compaction.find_recall", side_effect=AssertionError("the key was made without a stop")):
+            with self.assertRaises(ReplyCancelled):
+                view.recall(conversation_of(2), ASKED)
+        self.assertLess(time.perf_counter() - started, 3.0)
 
     def test_a_changed_interior_prefix_message_is_read_again(self):
         prefix = (

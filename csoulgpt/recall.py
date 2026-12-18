@@ -951,12 +951,27 @@ def _resolve(units, sequence, query, later=()):
                 tied[id(piece)] = hit
 
     live = [unit for unit in facts if unit.index not in removed]
+    opens = {}  # index of a message -> whether it opens with a correction that gives a value
+
+    def corrects(earlier, later_unit):
+        """A later claim that opens with a correcting word and shares a distinctive word with an earlier one replaces it.
+
+        "Actually my sister moved to Porto." says nothing of "live", but it is the latest word on "my sister": the two
+        share "sister", and a common verb alone ("live") never counts.
+        """
+        if not (earlier.facts & later_unit.facts) - _WEAK:
+            return False
+        if later_unit.index not in opens:
+            opens[later_unit.index] = _reply_kind(later_unit.item)[0] == "value"
+        return opens[later_unit.index]
+
     for number, earlier in enumerate(live):
         for later_unit in live[number + 1:]:
             query.watch.tick(len(earlier.text) // 8 + 16)
             if (
-                later_unit.index == earlier.index or earlier.index in removed or not earlier.facts <= later_unit.facts
+                later_unit.index == earlier.index or earlier.index in removed
                 or not _same_owner(earlier.owners, later_unit.owners)  # a claim about someone else's thing is another subject
+                or not (earlier.facts <= later_unit.facts or corrects(earlier, later_unit))
             ):
                 continue
             if _plain(earlier.text) != _plain(later_unit.text) and _UNSURE.search(later_unit.text):

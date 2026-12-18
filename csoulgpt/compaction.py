@@ -26,7 +26,7 @@ import threading
 from .errors import ChatError
 from .ollama import certificate_error, ollama_connection, ollama_endpoint, ollama_location
 from .prompts import CONTEXT_LENGTH, CONTEXT_RESERVE, message_cost
-from .recall import Recall, RecallStats, find_recall
+from .recall import Recall, RecallStats, find_recall, fingerprint
 from .replies import CHAT_TIMEOUT, ThinkFilter, _check_cancelled, _wait_for_output
 
 
@@ -395,15 +395,6 @@ class Stats:
     unsupported: list = field(default_factory=list)  # the items the check found missing, in order
 
 
-def _digest(messages):
-    """A short hash of the roles and the whole text of messages, so a changed message is never mistaken for the old one."""
-    digest = hashlib.blake2b(digest_size=16)
-    for message in messages:
-        text = message["content"].encode("utf-8", "surrogatepass")
-        digest.update(message["role"].encode("ascii", "replace") + b"\0" + len(text).to_bytes(8, "big") + text)
-    return digest.digest()
-
-
 @dataclass
 class Compaction:
     """The older part of a chat as the model gets it: summaries for chunks below covered_until.
@@ -443,10 +434,13 @@ class Compaction:
         The history from the floor on may be sent word for word, so it is never quoted, but a correction or
         withdrawal in a message that is sent settles a hidden claim: a hidden claim it replaces or withdraws is not
         quoted. start is the first history message the request really sends (default: the floor, which is every
-        message above it); a message below start is not sent, so it settles nothing.
+        message above it). A message below start is not sent: when the budget leaves some above the floor out they
+        are hidden like the rest, so recall reads them, a correction in one is quoted with the claim it corrects, and
+        nothing the request does not send settles anything.
 
         Pure apart from remembering the selection for this view: a turn builds its request more than once (excerpts,
-        a retry without them), and every build asks the same question of the same messages.
+        a retry without them), and every build asks the same question of the same messages. The selection is keyed on
+        what recall reads, the newest messages within its caps (recall.fingerprint), and not on more.
         """
         if not self.recallable:
             return Recall()
@@ -456,18 +450,14 @@ class Compaction:
         # The messages sent word for word after the hidden ones may correct or withdraw a hidden claim, so the
         # selection is remembered for exactly those messages, and for the whole of the hidden ones.
         after = history[sent:]
-        key = (
-            prompt, floor, sent, _digest(earlier), _digest(history[:floor]),
-            tuple((message["role"], message["content"]) for message in after),
-        )
+        segments = [(self.prefix_start, earlier)] if earlier else []
+        if sent:
+            segments.append((self.base * 2, history[:sent]))
+        later = [(self.base * 2 + sent, after)] if after else []
+        key = (prompt, sent, fingerprint(segments, self.cancelled), fingerprint(later, self.cancelled))
         found = self._recalls.get(key)
         if found is None:
-            segments = [(self.prefix_start, earlier)] if earlier else []
-            if floor:
-                segments.append((self.base * 2, history[:floor]))
-            found = self._recalls[key] = find_recall(
-                prompt, segments, after=[(self.base * 2 + sent, after)] if after else (), cancelled=self.cancelled,
-            )
+            found = self._recalls[key] = find_recall(prompt, segments, after=later, cancelled=self.cancelled)
         self.recall_stats = found.stats
         return found.without_visible(visible)
 

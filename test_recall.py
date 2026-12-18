@@ -842,18 +842,33 @@ class BudgetDroppedCorrectionTests(unittest.TestCase):
     def spans(self, found):
         return [(span.index, span.text, span.replaced_by) for span in found.spans]
 
-    def test_a_short_correction_that_names_a_new_value_is_quoted_and_the_claim_marked_replaced(self):
+    def test_a_short_correction_that_names_a_new_value_is_quoted_and_the_claim_is_not(self):
         found = recall(self.ASKED, chat(self.CLAIM, "Noted.", self.MOVE, "Ok.", *filler(5)))
+        self.assertEqual(self.spans(found), [(2, self.MOVE, None)])
+
+    def test_a_correction_far_after_the_claim_still_replaces_it(self):
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", *filler(8), self.MOVE, "Ok.", *filler(3)))
+        self.assertEqual(self.spans(found), [(18, self.MOVE, None)])
+
+    def test_a_wording_request_keeps_the_old_claim_marked_as_replaced(self):
+        found = recall("What exactly did I say about where my sister lives, word for word?", chat(self.CLAIM, "Noted.", self.MOVE, "Ok.", *filler(5)))
         self.assertEqual(self.spans(found), [(0, self.CLAIM, 2), (2, self.MOVE, None)])
+
+    def test_a_later_claim_that_shares_only_a_common_verb_does_not_replace(self):
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", *filler(8), "Actually my brother lives in Porto.", "Ok.", *filler(3)))
+        self.assertEqual([index for index, _, _ in self.spans(found)], [0])
+        found = recall(self.ASKED, chat(self.CLAIM, "Noted.", "Anyway my sister likes tea.", "Ok.", *filler(5)))
+        self.assertEqual([(index, replaced) for index, _, replaced in self.spans(found)][:1], [(0, None)])
 
     def test_a_correction_that_opens_a_long_message_is_quoted_as_a_sentence(self):
         for opening in (self.MOVE, "No, my sister moved to Porto.", "Wait, my sister relocated to Porto."):
             with self.subTest(opening=opening):
                 long = opening + " " + "The weather report said more about rain and wind. " * 400
                 found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", *filler(5)))
-                self.assertEqual(self.spans(found), [(0, self.CLAIM, 2), (2, opening, None)])
+                self.assertEqual([(span.index, span.replaced_by) for span in found.spans], [(2, None)])
+                self.assertTrue(found.spans[0].text.startswith(opening))
                 self.assertIn(opening, found.render()["content"])
-                self.assertNotIn("weather report", found.render()["content"])
+                self.assertNotIn(self.CLAIM, found.render()["content"])
 
     def test_a_long_correction_that_restates_the_claim_replaces_it_as_before(self):
         long = "Wait, my sister lives in Porto. " + "The weather report said more about rain and wind. " * 400
