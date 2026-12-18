@@ -703,6 +703,14 @@ python -B .\evaluate_chat.py --phase2 all --out <run.json>
 python -B .\evaluate_chat.py --compare <parent.json> <candidate.json> --blind <both.json>
 ```
 
+## Phase 4 same-chat recall (December 19, 2026)
+
+The comparison uses `lfm2.5:8b`, parent product commit `bd666a5`, and candidate `09c2811`. Both arms use the same Phase 4 evaluator and fixture. The saved browser chat probes and controls run back to back in one batch, alternating which version goes first for each case. An independent reader grades the shuffled replies with the arm hidden before the final comparison. [Phase 4 evaluation protocol](evaluation.md#evaluate-phase-4-same-chat-recall)
+
+The locked compaction comparison uses a 5-seed pilot and 50 paired seeds at 24,000 and 48,000 estimated history tokens. Each version runs its compaction and trim-only arms back to back, alternating their order. The candidate's compaction arm includes exact recall. The parent runs compaction alone. Both versions rerun their own trim-only arm. The compaction arms test a cold and a warm summary cache, and replies are graded blind. The 24-case conversation evaluation and input battery check for regressions against the same parent.
+
+Results pending: Phase 4 live measurements (lead fills in).
+
 ## Benchmark (November 30, 2026)
 
 Measured on November 30, 2026, with an RTX 4060 Ti (8 GB) and Ollama 0.40.19. Each value is the median of the per-run medians from three consecutive runs:

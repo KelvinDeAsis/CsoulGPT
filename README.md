@@ -15,7 +15,7 @@ CsoulGPT is an offline chatbot for friendly conversation that can look facts up 
 
 - **Retrieval-augmented generation built from scratch.** Keyword search with SQLite FTS5 (BM25), re-ranking with a 46 MB local embedding model, a 250-word excerpt budget, a rule against instructions hidden in excerpts, a retry without excerpts when they do not answer, and a source credit on every lookup reply. There is no framework, vector database, or cloud API.
 - **Measured, not guessed.** Fixed development, test, and never-tuned question sets, decision rules written before the results, blind grading, back-to-back comparisons, and confidence intervals. Every result, including the misses, is in [docs/measurements.md](docs/measurements.md).
-- **Long chats keep their start.** Past about 30,000 tokens of history, CsoulGPT replaces the oldest messages, only in what it sends to the model, with your key sentences word for word and a checked summary. Your saved chat is never changed. `--no-compact` turns it off.
+- **Recall from earlier in the same chat.** In the terminal and browser, when older messages were summarized or left out by the page, CsoulGPT can give the model up to two short quotes from matching original messages in that chat. It selects the quotes without an extra model call or searching other chats. An older claim may appear alongside its update. The model is told to use the later message. Reworded questions with no matching words can miss. `--no-compact` keeps the old trim-only behavior with no recall. [Long chats and recall limits](docs/usage.md#long-chats)
 - **English replies.** You can write in any language. Requests to translate into another language usually get a short English reply instead of a translation. When you ask for a rating or review of a text, the prompt asks the model for a verdict and one specific detail in the requested format.
 - **Names stay in their chat.** CsoulGPT recognizes introductions like “im kelvin” and uses your latest correction. A direct “What's my name?” can get a fixed reply without Ollama. [Name recognition and shortcuts](docs/usage.md#your-name)
 - **Careful with model output.** The app hides the model's reasoning, retries once when a reply comes back empty, reasoning-only, or repeated, and keeps the newest messages that fit the 32,768-token context. In a chat longer than that, older messages are summarized automatically, with your own numbers and decisions kept word for word. Stop closes the Ollama request within 0.3 s, even while the model is still loading.
@@ -143,11 +143,13 @@ Terminal and browser chats are saved as small JSON files in `chats/` next to the
 
 - Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records whether it was a lookup.
 - Reopen and continue saved browser chats from the sidebar.
+- When a saved browser chat exceeds the page's 900 KiB request budget, recall can read the omitted messages from that chat's own file. Unsaved browser chats use only the history the page sends.
+- Saved chat files have a 64 MiB limit. The browser skips larger files, treats them as missing on open, reports a changed-copy conflict on send, and cannot delete them from the page. If a save would exceed the limit, the last saved copy stays on disk.
 - **Finish this answer** sends a follow-up from a reopened cut-off reply and keeps the original answer in the chat.
 - If the saved chat changed, use **Copy my message** to recover your prompt and draft. **Reload this chat** loads the saved messages and keeps your draft in the composer.
 - Each installation uses its own chat folder by default. Use `CSOULGPT_CHATS` or `--chats PATH` to choose a folder. `--no-save` turns saving off for a session.
 - One-shot `--prompt` and `--stdin` runs never save.
-- In a long chat, summaries of older messages go in a separate `summaries` field. The messages are never changed. `--no-compact` turns summarizing off; see [Long chats](docs/usage.md#long-chats).
+- In a long chat, summaries of older messages go in a separate `summaries` field. Compaction and recall leave the original messages intact. [Long chats](docs/usage.md#long-chats)
 - `python -B main.py chats list`, `chats show <id>` and `chats delete <id>` manage them. `python -B main.py chat --replay <id>` sends a saved chat's messages again.
 
 Details are in [docs/usage.md](docs/usage.md#saved-chats).
