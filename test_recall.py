@@ -643,12 +643,13 @@ class ClipTests(unittest.TestCase):
                     self.assertIn("lantern", text)
                     self.assertIn("password", text)
 
-    def test_matched_words_too_far_apart_to_keep_together_drop_the_span(self):
+    def test_matched_words_too_far_apart_to_keep_together_are_quoted_around_the_strongest_one(self):
+        # Changed with the seventh audit: the span used to be dropped, which lost the only best match.
         text = "The lantern is old " + "and so on, " * 600 + "the password is Harbor"
         found = recall("What was the lantern password?", chat(text, "Ok.", *filler(5)))
-        for span in found.spans:
-            self.assertIn("lantern", span.text)
-            self.assertIn("password", span.text)
+        self.assertEqual([span.index for span in found.spans], [0])
+        self.assertTrue("lantern" in found.spans[0].text or "password" in found.spans[0].text)
+        self.assertLessEqual(message_cost({"content": found.spans[0].text}), RECALL_SPAN_TOKENS)
 
 
 class SubjectOwnerTests(unittest.TestCase):
@@ -1280,6 +1281,74 @@ class SimplifiedSpanTests(unittest.TestCase):
         message = found.render()
         self.assertEqual(message.indices, (0,))
         self.assertIn(chr(0x2028), message["content"])
+
+
+class SeventhAuditTests(unittest.TestCase):
+    DOOR = "My workshop door is amber."
+    ASKED = "What color is my workshop door?"
+
+    def test_a_bare_reply_after_a_question_from_the_assistant_is_no_correction_of_the_claim(self):
+        asked = chat(self.DOOR, "What color is your neighbor's door?", "Actually, blue.", "Ok.", *filler(3))
+        self.assertEqual(shown(recall(self.ASKED, asked)), [(0, self.DOOR)])
+        self.assertEqual(shown(recall(self.ASKED, chat(self.DOOR, "Noted. Anything else?", "Actually, blue.", "Ok.", *filler(3)))), [(0, self.DOOR)])
+        plain = chat(self.DOOR, "Noted.", "Actually, blue.", "Ok.", *filler(3))
+        self.assertEqual(shown(recall(self.ASKED, plain)), [(0, self.DOOR), (2, "Actually, blue.")])
+
+    def test_a_reply_that_opens_with_a_name_of_several_words_and_a_verb_has_its_own_subject(self):
+        for reply in ("Actually, John Smith prefers blue.", "No, Mary Ann Jones paints it blue.", "Actually, Dr Ana Lima chose blue."):
+            with self.subTest(reply=reply):
+                found = recall(self.ASKED, chat(self.DOOR, "Ok.", reply, "Ok.", *filler(3)))
+                self.assertEqual(shown(found), [(0, self.DOOR)])
+        for reply in ("Actually, Santa Maria da Feira.", "Actually, New York City.", "No, John Smith."):
+            with self.subTest(reply=reply):
+                found = recall(self.ASKED, chat(self.DOOR, "Ok.", reply, "Ok.", *filler(3)))
+                self.assertEqual(shown(found), [(0, self.DOOR), (2, reply)])
+
+    def test_a_clipped_message_keeps_the_sentence_that_says_whose_it_is(self):
+        opening = "My neighbor described her house."
+        wind = "The weather report said more about rain and wind and the long grey clouds over the hills of the valley "
+        text = opening + " " + wind * 12 + ". The workshop door is amber. " + wind * 12 + "."
+        found = recall("What color is the workshop door?", chat(text, "Ok.", *filler(3)))
+        for limit in (RECALL_TOKENS, RECALL_SPAN_TOKENS + 40):
+            with self.subTest(limit=limit):
+                message = found.render(limit)
+                self.assertIsNotNone(message)
+                said = json.loads(message["content"].split("\n")[1])["text"]
+                self.assertTrue(said.startswith(opening + " … "), said[:100])
+                self.assertIn("amber", said)
+                self.assertNotIn("… …", said)
+                self.assertLessEqual(message_cost(message), limit)
+        self.assertLessEqual(message_cost({"content": found.spans[0].text}), RECALL_SPAN_TOKENS)
+
+    def test_the_opening_is_shortened_and_a_message_that_is_not_clipped_is_quoted_as_it_is(self):
+        opening = "My neighbor " + "who lives far away " * 40 + "described her house."
+        wind = "The weather report said more about rain and wind and the long grey clouds over the hills of the valley "
+        text = opening + " " + wind * 12 + ". The workshop door is amber. " + wind * 12 + "."
+        found = recall("What color is the workshop door?", chat(text, "Ok.", *filler(3)))
+        said = found.spans[0].text
+        self.assertTrue(said.startswith("My neighbor"))
+        self.assertLess(message_cost({"content": said[:said.index("…") + 1]}), 32 + 45)  # the opening, cut short
+        self.assertLessEqual(message_cost({"content": said}), RECALL_SPAN_TOKENS)
+        short = "My neighbor described her house. The workshop door is amber."
+        self.assertEqual(shown(recall("What color is the workshop door?", chat(short, "Ok.", *filler(3)))), [(0, short)])
+
+    def test_a_best_match_whose_matched_words_are_far_apart_is_still_quoted_around_its_strongest_word(self):
+        aside = " and ".join(["the rain fell on the gardens and the old wells of the village"] * 40)
+        text = "My workshop, " + aside + ", has a door of amber."
+        found = recall(self.ASKED, chat(text, "Ok.", *filler(3)))
+        self.assertEqual([span.index for span in found.spans], [0])
+        for limit in (RECALL_TOKENS, RECALL_SPAN_TOKENS + 40):
+            message = found.render(limit)
+            self.assertIsNotNone(message)
+            self.assertLessEqual(message_cost(message), limit)
+            self.assertTrue(re.search(r"workshop|door", json.loads(message["content"].split("\n")[1])["text"]))
+
+    def test_a_visible_message_of_another_speaker_never_hides_the_users_assertion(self):
+        hidden = chat(self.DOOR, "Ok.", *filler(3))
+        quoted = {"role": "assistant", "content": 'If you said "My workshop door is amber." I would paint it too.'}
+        self.assertEqual(shown(recall(self.ASKED, hidden, visible=[quoted])), [(0, self.DOOR)])
+        same = {"role": "user", "content": 'Reminder: "My workshop door is amber." Thanks.'}
+        self.assertEqual(shown(recall(self.ASKED, hidden, visible=[same])), [])
 
 
 if __name__ == "__main__":
