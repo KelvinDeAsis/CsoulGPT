@@ -289,10 +289,11 @@ class CorrectionTests(unittest.TestCase):
         found = recall("What exactly did I say about where my sister lives?", messages)
         self.assertEqual([index for index, _ in shown(found)], [0, 2])
 
-    def test_a_bare_denial_after_a_fact_is_quoted_after_it(self):
+    def test_a_bare_denial_after_a_fact_gives_nothing_to_quote(self):
+        # It names no value and replaces nothing here: a span is never spent on "No, that's wrong."
         messages = chat("My favorite color is green.", "Nice.", "No, that's wrong.", "Oh, sorry.", *filler(3))
         found = recall("What is my favorite color?", messages)
-        self.assertEqual([index for index, _ in shown(found)], [0, 2])
+        self.assertEqual([index for index, _ in shown(found)], [0])
 
     def test_claims_about_different_things_are_both_quoted(self):
         messages = chat("The hotel in Lisbon costs 120 euros.", "Ok.", "The flight to Lisbon costs 80 euros.", "Ok.", *filler(3))
@@ -1071,6 +1072,71 @@ class LinearTimeTests(unittest.TestCase):
                 with self.assertRaises(ReplyCancelled):
                     recall(self.ASKED, chat(text, "Ok.", *filler(2)), cancelled=lambda: time.perf_counter() - started > 0.05)
                 self.assertLess(time.perf_counter() - started, 2.0)
+
+
+class FifthAuditTests(unittest.TestCase):
+    """The best match is never displaced by its follow-up, the follow-up is about the same person, it is the end of a
+    chain of updates, and a name safeguard never drops a fact that matched on its own."""
+
+    ASKED = "Where does my sister live?"
+    PORTO = "My sister lives in Porto."
+
+    def indices(self, prompt, *texts):
+        return [index for index, _ in shown(recall(prompt, chat(*texts, *filler(3))))]
+
+    def test_with_room_for_one_quote_the_best_match_stays_and_the_follow_up_goes(self):
+        found = recall(self.ASKED, chat(self.PORTO, "Nice.", "My sister works nights.", "Ok.", *filler(3)))
+        self.assertEqual([index for index, _ in shown(found)], [0, 2])
+        for limit in (message_cost(recall_module._compose(found.spans[:1])), message_cost(recall_module._compose(found.spans[:1])) + 20):
+            message = recall(self.ASKED, chat(self.PORTO, "Nice.", "My sister works nights.", "Ok.", *filler(3))).render(limit)
+            self.assertIsNotNone(message)
+            self.assertIn("Porto", message["content"])
+            self.assertNotIn("works nights", message["content"])
+
+    def test_a_follow_up_is_shortened_before_the_best_match_is_touched(self):
+        long = "My sister works nights. " + "She also likes long walks along the river and old books. " * 12
+        found = recall(self.ASKED, chat(self.PORTO, "Nice.", long, "Ok.", *filler(3)))
+        full = message_cost(recall_module._compose(found.spans))
+        message = found.render(full - 30)
+        self.assertIn("Porto", message["content"])
+        self.assertLessEqual(message_cost(message), full - 30)
+        self.assertEqual(found.spans[0].text, self.PORTO)
+
+    def test_the_head_noun_of_the_owner_phrase_is_the_subject_not_an_adjective(self):
+        self.assertEqual(self.indices(self.ASKED, "My older sister lives in Porto.", "Nice.", "My older brother moved to Faro.", "Ok."), [0])
+        self.assertEqual(self.indices(self.ASKED, "My older sister lives in Porto.", "Nice.", "My younger sister moved to Faro.", "Ok."), [0, 2])
+        self.assertEqual(self.indices(self.ASKED, self.PORTO, "Nice.", "My older sister moved to Faro.", "Ok."), [0, 2])
+
+    def test_a_reply_that_names_its_own_subject_is_not_a_replacement_value(self):
+        for reply in ("Actually, Omar moved to Faro.", "Actually, the neighbor moved to Faro.", "No, Omar lives in Faro."):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.indices(self.ASKED, self.PORTO, "Nice.", reply, "Ok."), [0])
+        for reply in ("Actually, Lagos.", "Actually, Santa Maria da Feira.", "No, Faro and Porto.", "Actually, it is Faro."):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.indices(self.ASKED, self.PORTO, "Nice.", reply, "Ok."), [0, 2])
+
+    def test_a_chain_after_a_full_update_is_followed_to_its_end(self):
+        found = recall(self.ASKED, chat(self.PORTO, "Nice.", "My sister moved to Faro yesterday.", "Ok.", "Actually, Lagos.", "Ok.", *filler(3)))
+        self.assertEqual(shown(found), [(0, self.PORTO), (4, "Actually, Lagos.")])
+        longer = chat(self.PORTO, "Nice.", "My sister moved to Faro yesterday.", "Ok.", "Actually, Lagos.", "Ok.", "No, Braga.", "Ok.", *filler(3))
+        self.assertEqual([index for index, _ in shown(recall(self.ASKED, longer))], [0, 6])
+
+    def test_a_bare_denial_never_fills_a_span(self):
+        for reply in ("No.", "Nope.", "That's wrong.", "No, that is not right."):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.indices(self.ASKED, self.PORTO, "Nice.", reply, "Ok."), [0])
+                self.assertEqual(
+                    self.indices(self.ASKED, self.PORTO, "Nice.", "My sister moved to Faro yesterday.", "Ok.", reply, "Ok."), [0, 2],
+                )
+
+    def test_a_name_statement_never_drops_a_fact_that_matched_on_its_own(self):
+        job = "My name is Ana and I work at Acme."
+        found = recall("What is my name and where do I work?", chat(job, "Nice.", "Call me Bea.", "Hi Bea.", *filler(3)))
+        self.assertIn((0, job), shown(found))
+        self.assertIn(2, [index for index, _ in shown(found)])
+        # Only name evidence is adjusted: the withdrawn name alone is still not quoted.
+        found = recall("Do you remember my name?", chat("My name is Jo.", "Hi Jo.", "My name isn't Jo.", "Oh, sorry.", *filler(3)))
+        self.assertEqual(shown(found), [])
 
 
 if __name__ == "__main__":

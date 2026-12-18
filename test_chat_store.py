@@ -2714,7 +2714,7 @@ class BrowserRecallTests(TempDirTests):
         loaded = []
         real = chat_store.load_chat
 
-        def spy(directory, chat_id):
+        def spy(directory, chat_id, cancelled=None):
             loaded.append(chat_id)
             return real(directory, chat_id)
 
@@ -3126,7 +3126,7 @@ class BrowserRecallTests(TempDirTests):
         saved = self.seed(self.FACT, "Noted.")
         real = chat_store.load_chat
 
-        def without_stamp(directory, chat_id):
+        def without_stamp(directory, chat_id, cancelled=None):
             return dict(real(directory, chat_id))  # a plain dict: no stamp
 
         with patch("chat_store.load_chat", side_effect=without_stamp), patch("browser_chat.compaction.prepare", side_effect=AssertionError):
@@ -3220,6 +3220,97 @@ class BrowserRecallTests(TempDirTests):
             events = self.go(payload)
         self.assertEqual(len(sent), 1)
         self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_sending_to_an_oversize_chat_is_answered_exactly_like_sending_to_an_unknown_one(self):
+        saved = self.seed("Hi", "Hello", exchanges=3)
+        payload = self.payload(saved, "Next", offset=2)
+        unknown = {**payload, "chat": chat_store.new_id()}
+        before = self.bytes_of(saved)
+        with patch.object(chat_store, "MAX_CHAT_BYTES", 100), patch("chat_store.json.load", side_effect=AssertionError):
+            oversize, calls, _ = self.send(payload)
+            missing, other_calls, _ = self.send(unknown)
+        self.assertEqual((calls, other_calls), ([], []))
+        self.assertEqual(oversize, missing)
+        self.assertEqual(list(oversize[-1]), ["error", "conflict"])
+        self.assertEqual(self.bytes_of(saved), before)
+
+    def lookup_without_the_quote_on_the_first_request(self):
+        """Patches that make a lookup's first request carry no recall quote, while the request without excerpts has it."""
+        import browser_chat
+        import knowledge
+        from csoulgpt.recall import RECALL_RULE
+
+        real = browser_chat.lookup_messages
+
+        def bare(*arguments, **keywords):
+            messages, sources = real(*arguments, **keywords)
+            return [m for m in messages if not (m["role"] == "system" and m["content"].startswith(RECALL_RULE))], sources
+
+        passage = knowledge.Passage("Book", "", "Lisbon is the capital of Portugal.", 1.0)
+        return patch("browser_chat.lookup", return_value=[passage]), patch("browser_chat.lookup_messages", side_effect=bare)
+
+    def test_only_the_request_that_quotes_the_saved_copy_is_sent_under_the_lock(self):
+        lacking = [{"message": {"content": "The excerpts do not mention that."}, "done": True, "done_reason": "stop"}]
+        answer = [{"message": {"content": "Lisbon."}, "done": True, "done_reason": "stop"}]
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        payload = self.payload(saved, self.ASKED, offset=2, lookup=True)
+        record, patched = self.wire(replies_=[lacking, answer])
+        looked, bare = self.lookup_without_the_quote_on_the_first_request()
+        with patched, looked, bare:
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(len(record["sent"]), 2)
+        self.assertEqual([self.quoted(body["messages"]) for body in record["sent"]], [[], [(0, self.FACT)]])
+        self.assertEqual(record["held"], [False, True])  # the retry that quotes the copy is locked, the first request is not
+
+    def test_a_fallback_that_quotes_the_saved_copy_does_not_lock_a_request_that_does_not(self):
+        answer = [{"message": {"content": "Lisbon."}, "done": True, "done_reason": "stop"}]
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        payload = self.payload(saved, self.ASKED, offset=2, lookup=True)
+        record, patched = self.wire(replies_=[answer])
+        looked, bare = self.lookup_without_the_quote_on_the_first_request()
+        with patched, looked, bare:
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(self.quoted(record["sent"][0]["messages"]), [])
+        self.assertEqual(record["held"], [False])
+
+    def test_stop_while_the_first_read_waits_for_the_folder_frees_the_slot(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        args = self.recalling()
+        stopped = threading.Event()
+
+        class Stopped:
+            def __bool__(self):
+                return stopped.is_set()
+
+        record, patched = self.wire()
+        outcome = {}
+        _, release = self.hold_the_folder()
+
+        def other_save():  # holds this program's lock while it waits for the folder another program holds
+            with chat_store.locked(self.dir):
+                pass
+
+        blocker = threading.Thread(target=other_save)
+        blocker.start()
+        time.sleep(0.3)
+        with patched:
+            thread = threading.Thread(target=lambda: outcome.update(result=self.request("POST", "/api/chat", payload, args, gone=Stopped())))
+            started = time.monotonic()
+            thread.start()
+            time.sleep(0.5)
+            self.assertTrue(thread.is_alive())  # the first read of the saved chat is waiting
+            self.assertEqual(args.reply_slots._value, 1)
+            stopped.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(record["sent"], [])
+        self.assertEqual(args.reply_slots._value, 2)
+        release.touch()
+        blocker.join(timeout=20)
 
     def test_a_request_with_nothing_quoted_from_disk_is_not_checked_at_every_attempt(self):
         saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
@@ -3331,7 +3422,7 @@ class BrowserRecallTests(TempDirTests):
         loads = []
         started = []
 
-        def spy(directory, chat_id):
+        def spy(directory, chat_id, cancelled=None):
             loads.append(chat_id)
             return real(directory, chat_id)
 
@@ -3373,8 +3464,8 @@ class BrowserRecallTests(TempDirTests):
             self.assertEqual(self.request("GET", f"/api/chats/{saved['id']}")[0], 404)  # as an unknown chat, see below
             events, calls, _ = self.send(payload)
             self.assertEqual(calls, [])
-            self.assertEqual(list(events[-1]), ["error"])  # a plain error, not a conflict the page tries to reload
-            self.assertIn("too large", events[-1]["error"])
+            self.assertEqual(list(events[-1]), ["error", "conflict"])  # as for a chat that is gone: nothing shows its size
+            self.assertNotIn("large", events[-1]["error"])
             self.assertEqual(self.request("DELETE", f"/api/chats/{saved['id']}")[0], 404)
         self.assertEqual(self.bytes_of(saved), before)
         self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["id"], saved["id"])  # under the limit, as before

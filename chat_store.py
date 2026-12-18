@@ -541,9 +541,12 @@ class LoadedChat(dict):
     stamp = None
 
 
-def load_chat(directory, chat_id):
+def load_chat(directory, chat_id, cancelled=None):
+    """Read a saved chat. With `cancelled`, a function that says whether the caller was stopped, the wait for the
+    in-program lock (held by a save that is itself waiting for another program) raises LockCancelled instead."""
     path = _path(directory, chat_id)
-    with LOCK:  # a reader holding the file open would stop a save from replacing it on Windows
+    _take(LOCK, cancelled)  # a reader holding the file open would stop a save from replacing it on Windows
+    try:
         for attempt in range(REPLACE_TRIES):
             try:
                 with open(path, encoding="utf-8") as file:
@@ -565,6 +568,8 @@ def load_chat(directory, chat_id):
                 raise ChatUnreadable(f"Saved chat {chat_id} could not be read: {error}") from error
             except (ValueError, RecursionError) as error:  # bad JSON or bad UTF-8: the file is damaged
                 raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+    finally:
+        LOCK.release()
     if isinstance(chat, dict) and chat.get("format") == FORMAT and chat.get("deleted") is True:
         raise ChatDeleted(f"Saved chat {chat_id} was deleted.")
     _check(chat, chat_id)

@@ -4,7 +4,8 @@ Compaction replaces the oldest messages with pinned sentences and a summary, and
 ones out of its page. A summary can lose a detail, so when a question matches words in a message the model no
 longer sees, this module quotes the original wording: at most two short spans, in one system message. They are the
 best match and, after it, what the chat said next about the same thing (a short correction, or the latest hidden
-message about the same owner and subject), else the second best match. Nothing that matches is ever dropped as
+message about the same owner and subject, followed to the end of any short corrections of it), else the second best
+match. When the room is short the follow-up is shortened or dropped before the best match is touched. Nothing that matches is ever dropped as
 replaced: later messages, hidden ones quoted here and visible ones sent after the quote, replace earlier ones by the
 order of the conversation, which the trusted rule line says.
 
@@ -369,6 +370,7 @@ class Span:
     matched: tuple = ()  # the matched sentences, folded, for finding what is already visible
     terms: frozenset = frozenset()  # the query words the span matched, which a cut must keep
     need: int = 0  # how many of them must survive a cut
+    second: bool = False  # the follow-up beside the best match: the first to be shortened or dropped
 
 
 @dataclass
@@ -391,7 +393,8 @@ class Recall:
     def render(self, limit=RECALL_TOKENS):
         """The system message that quotes the spans, within `limit` estimated tokens, or None.
 
-        A span that does not fit is cut around its matched words, and dropped (oldest first) when little is left.
+        A span that does not fit is cut around its matched words, and dropped when little is left. The follow-up is
+        shortened or dropped before the best match is touched.
         The text is JSON-escaped one object per line, so quotes, line breaks or a forged "SYSTEM:" inside a message
         stay data.
         """
@@ -403,10 +406,10 @@ class Recall:
                 self.stats.spans, self.stats.tokens = len(spans), cost
                 self.stats.indices = [span.index for span in spans]
                 return message
-            biggest = max(spans, key=lambda span: len(span.text))
+            biggest = next((span for span in spans if span.second), None) or max(spans, key=lambda span: len(span.text))
             room = message_cost({"content": biggest.text}) - (cost - limit) - 8
             if room < MIN_SPAN_TOKENS:
-                spans.pop(0)
+                spans.remove(biggest) if biggest.second else spans.pop(0)
                 continue
             text, focus = _fit_text(biggest.text, biggest.focus, room)
             if not _survives(text, biggest.terms, biggest.need):
@@ -632,6 +635,7 @@ class _Unit:
     focus: int  # position of the matched sentence in the window text
     matched: tuple
     need: int = None  # how many of terms must survive a cut (default: two at most)
+    second: bool = False  # the follow-up beside the best match (see _choose)
 
     @property
     def index(self):
@@ -756,9 +760,12 @@ _ELLIPTICAL = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _DENIAL = frozenset("wrong incorrect right correct true false mistake mistaken not never untrue".split())
+_DETERMINERS = frozenset("the a an this that these those".split())
+_AUXILIARIES = frozenset("is are was were has have had will would does did can could".split())
 _NOT_A_VALUE = frozenset("thanks thank please ok okay yes sure fine cool great nice good alright".split())
 MAX_ELLIPSIS_WORDS = 8  # a longer reply is a statement of its own, not a short correction
 MAX_ELLIPSIS_CHARS = 200
+MAX_CHAIN = 4  # updates, each corrected by a short reply, followed to the end of a chain
 MAX_GAP = 3  # a correction must come within this many messages of what it corrects
 MAX_NAME_LOOKBACK = 300  # user messages searched for the one that gave the current name
 MAX_NAME_CHAIN = 6  # earlier messages a short name correction is read with
@@ -766,11 +773,12 @@ MAX_NAME_SENTENCES = 200  # sentences naming the name that are tried, newest fir
 MAX_DECLARATION_WORDS = 4  # words before a name that are tried as the start of the words that gave it
 CLAIM_WORDS = 64  # words of a sentence read for its subject
 CLAIM_CHARS = 1000  # characters of a sentence read for its subject
+_MODIFIERS = frozenset("older younger oldest youngest elder eldest big little best new old favorite favourite dear late former middle".split())
 _FIRST_PERSON_SUBJECT = re.compile(r"(?:i|we)(?:['’](?:m|ve|d|ll|re))?", re.IGNORECASE)
 
 
 def _subject_of(piece):
-    """What a sentence is about: the word after its first run of possessives ("sister" in "my sister lives in Lisbon"),
+    """What a sentence is about: the head noun after its first run of possessives ("sister" in "my sister lives in Lisbon"),
     "@i" for a first-person sentence that possesses nothing, else None ("Actually, blue." gives only a value)."""
     head = piece[:CLAIM_CHARS]
     cue = _ELLIPTICAL.match(head)
@@ -779,6 +787,8 @@ def _subject_of(piece):
         if _owner_of(token)[0]:
             while number < len(tokens) and _owner_of(tokens[number])[0]:
                 number += 1
+            while number + 1 < len(tokens) and tokens[number].casefold() in _MODIFIERS:
+                number += 1  # "my older sister" is about the sister
             return _key(tokens[number]) if number < len(tokens) else None
     return "@i" if tokens and _FIRST_PERSON_SUBJECT.fullmatch(tokens[0]) else None
 
@@ -855,7 +865,7 @@ def _next_user(sequence, positions, item):
 
 
 def _short_correction(item):
-    """"value" for a short reply that gives a new value, "denial" for one that only denies, else None."""
+    """"value" for a short reply that gives a new value, else None: a bare denial ("No.") gives nothing to quote."""
     text = item.text.strip()
     if len(text) > MAX_ELLIPSIS_CHARS or "?" in text or len(text.split()) > MAX_ELLIPSIS_WORDS:
         return None
@@ -893,19 +903,27 @@ def _reply_kind(item):
 
 
 def _correction_kind(text):
-    """"value", "denial" or None for the text of one short reply (see _short_correction)."""
+    """"value" or None for the text of one short reply (see _short_correction)."""
     match = _ELLIPTICAL.match(text)
     if match is None or any(
         pattern.search(text) for pattern in (_HYPOTHETICAL, _CONDITIONAL, _SETS_UP_PRETENDING, _INSTRUCTED)
     ):
         return None  # a game, a what-if or text to rework is no correction, however short
-    words = [word.casefold() for word in _TOKEN.findall(match["rest"])]
-    values = [word for word in words if _term(word) is not None and word not in _DENIAL and word not in _NOT_A_VALUE]
-    if values:
-        return "value"
-    if any(word in _DENIAL for word in words) or not words and re.match(r"\W*(?:no|nope|nah)\b", text, re.IGNORECASE):
-        return "denial"
-    return None
+    tokens = _TOKEN.findall(match["rest"])
+    values = [word for word in map(str.casefold, tokens) if _term(word) is not None and word not in _DENIAL and word not in _NOT_A_VALUE]
+    return "value" if values and not _own_subject(tokens) else None
+
+
+def _own_subject(tokens):
+    """Whether a reply opens with a subject of its own, a name or a noun phrase and then its verb ("Omar moved to Faro"):
+    that is another statement, not a new value for the claim before it. "I" and "it" are no such subject."""
+    first = tokens[0] if tokens else ""
+    if not first or _FIRST_PERSON_SUBJECT.fullmatch(first) or not (first[0].isupper() or first.casefold() in _DETERMINERS):
+        return False
+    return any(
+        word in _AUXILIARIES or len(word) > 4 and word.endswith("ed") or _stem(word) in _WEAK
+        for word in map(str.casefold, tokens[1:4])
+    )
 
 
 def _speaks(texts, name):
@@ -961,7 +979,14 @@ def _current_names(units, users, query):
                 if piece is not None:
                     units, keep = [*units, piece], [piece]
                 break
-    return [unit for unit in units if unit not in statements or unit in keep]
+    return [unit for unit in units if unit not in statements or unit in keep or _matched_beyond_names(unit, said[id(unit)])]
+
+
+def _matched_beyond_names(unit, said):
+    """Whether a name statement also matched a word that is no part of a name ("work" in "My name is Ana and I work at
+    Acme."): the safeguards only adjust name evidence, so such a message stays as the matched fact it is."""
+    names = {_key(word) for name in (said.name, *said.earlier) if name for word in _TOKEN.findall(name)}
+    return bool(unit.terms - _NAME_TERMS - names)
 
 
 # --- what is quoted with the best match -------------------------------------------------------------------------
@@ -1045,7 +1070,15 @@ def _follow_up(unit, sequence, query):
     if unit.item.role != "user" or not (claims := _claims(unit)):
         return None
     found = [piece for piece in (_reply(unit, claims, sequence, query), _later(unit, claims, sequence, query)) if piece]
-    return max(found, key=lambda piece: piece.index, default=None)
+    last = max(found, key=lambda piece: piece.index, default=None)
+    for _ in range(MAX_CHAIN):
+        # A full update ("My sister moved to Faro yesterday.") may be corrected in turn ("Actually, Lagos."): the follow-up
+        # is the end of the chain.
+        more = _reply(last, _claims(last), sequence, query) if last is not None else None
+        if more is None:
+            break
+        last = more
+    return last
 
 
 def _span(unit):
@@ -1054,7 +1087,7 @@ def _span(unit):
     need = min(len(unit.terms), 2) if unit.need is None else unit.need
     if not _survives(text, unit.terms, need):
         return None
-    return Span(unit.index, unit.item.role, text, focus, unit.matched, unit.terms, need)
+    return Span(unit.index, unit.item.role, text, focus, unit.matched, unit.terms, need, unit.second)
 
 
 def _choose(units, sequence, query):
@@ -1070,7 +1103,7 @@ def _choose(units, sequence, query):
     if second is None:
         rest = [unit for unit in units if unit.matched != best.matched and unit.score >= KEEP_SHARE * best.score]
         second = max(rest, key=lambda unit: (unit.score, unit.index), default=None)
-    return [best] if second is None else sorted([best, second], key=lambda unit: unit.index)
+    return [best] if second is None else sorted([best, replace(second, second=True)], key=lambda unit: unit.index)
 
 
 def find_recall(prompt, segments, *, visible=(), cancelled=None):
