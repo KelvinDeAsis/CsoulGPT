@@ -1714,11 +1714,11 @@ class RecallVisibleCorrectionPrefixTests(unittest.TestCase):
         page[0]["content"] = "Does my sister still live in Lisbon?"
         self.assertIn(FACT, quote_of(self.ask(page))["content"])
 
-    def test_a_later_message_of_the_prefix_is_quoted_with_the_claim(self):
-        prefix = (*self.prefix[:2], {"role": "user", "content": "My sister moved to Faro yesterday."}, self.prefix[3])
+    def test_a_later_message_of_the_prefix_that_scores_is_quoted_with_the_claim(self):
+        prefix = (*self.prefix[:2], {"role": "user", "content": "My sister now lives in Faro."}, self.prefix[3])
         view = Compaction(base=2, covered_until=2, prefix=prefix, recalling=True)
         entries = [json.loads(line) for line in quote_of(self.ask(conversation_of(2), view=view))["content"].splitlines()[1:]]
-        self.assertEqual([(entry["message"], entry["text"]) for entry in entries], [(1, FACT), (3, "My sister moved to Faro yesterday.")])
+        self.assertEqual([(entry["message"], entry["text"]) for entry in entries], [(1, FACT), (3, "My sister now lives in Faro.")])
 
 
 class RecallVisibleCorrectionTerminalTests(unittest.TestCase):
@@ -1785,7 +1785,7 @@ class RecallDroppedCorrectionTests(unittest.TestCase):
         return [] if quote is None else [json.loads(line) for line in quote["content"].splitlines()[1:]]
 
     def test_a_correction_the_budget_drops_is_quoted_beside_the_claim(self):
-        for correction in (self.CORRECTION, "Actually my sister moved to Porto.", "No, my sister moved to Porto."):
+        for correction in (self.CORRECTION, "Actually, my sister is living in Porto.", "No, my sister now lives in Porto."):
             with self.subTest(correction=correction):
                 messages = self.request(self.corrected(400_000, correction))  # far more than the context holds
                 self.assertFalse(self.sent(messages, correction))
@@ -1881,7 +1881,7 @@ class RecallBelowTriggerTests(unittest.TestCase):
 
     def test_a_later_message_the_budget_leaves_out_too_is_quoted_beside_the_claim(self):
         history = [dict(message) for message in self.history]
-        history[2]["content"] = "Actually, my sister moved to Faro. " + history[2]["content"]
+        history[2]["content"] = "Actually, my sister now lives in Faro. " + history[2]["content"]
         messages = self.request(self.long_prompt(), history=history, view=prepare(history, 0, args=self.args, recall=True))
         entries = [json.loads(line) for line in quote_of(messages)["content"].splitlines()[1:]]
         self.assertEqual([entry["message"] for entry in entries], [1, 3])

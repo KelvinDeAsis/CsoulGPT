@@ -3008,16 +3008,43 @@ class BrowserRecallTests(TempDirTests):
         self.assertEqual(self.quoted(record["sent"][0]["messages"]), [(0, self.FACT)])
         self.assertEqual(record["held"], [True])
 
-    def test_the_prefix_test_reads_the_message_numbers_of_the_quote(self):
+    def test_the_prefix_test_reads_the_indices_the_quote_holds_not_its_text(self):
         from browser_chat import quotes_the_prefix
-        from csoulgpt.recall import RECALL_RULE
+        from csoulgpt.recall import RECALL_RULE, Quote
 
-        quote = {"role": "system", "content": "\n".join([RECALL_RULE, json.dumps({"message": 3, "role": "user", "text": "x"})])}
+        line = json.dumps({"message": 3, "role": "user", "text": "x"})
+        quote = Quote({"role": "system", "content": "\n".join([RECALL_RULE, line])}, [2])
         self.assertTrue(quotes_the_prefix([quote], 3))
         self.assertTrue(quotes_the_prefix([None, [quote]][1], 4))
         self.assertFalse(quotes_the_prefix([quote], 2))
         self.assertFalse(quotes_the_prefix([{"role": "system", "content": "other"}], 10))
         self.assertFalse(quotes_the_prefix(None, 10))
+        # Only a quote that recall built counts: a message that merely looks like one is never read.
+        self.assertFalse(quotes_the_prefix([{"role": "system", "content": "\n".join([RECALL_RULE, line])}], 10))
+
+    def test_the_prefix_test_survives_line_separators_and_extra_lines_in_the_quote(self):
+        from browser_chat import quotes_the_prefix
+        from csoulgpt.recall import Quote, find_recall
+
+        for separator in ("\u2028", "\u2029", "\x85"):  # the ones json.dumps keeps as they are
+            with self.subTest(separator=separator):
+                hidden = [
+                    {"role": "user", "content": f"My sister lives in Lisbon.{separator}She works nights."},
+                    {"role": "assistant", "content": "Nice."},
+                ] + [
+                    {"role": "user" if number % 2 == 0 else "assistant", "content": f"Topic {number} is about gardening tools."}
+                    for number in range(6)
+                ]
+                quote = find_recall("Where does my sister live?", [(0, hidden)]).render()
+                self.assertIsInstance(quote, Quote)
+                self.assertIn(separator, quote["content"])
+                self.assertEqual(quote.indices, (0,))
+                self.assertTrue(quotes_the_prefix([quote], 1))
+                self.assertFalse(quotes_the_prefix([quote], 0))
+                # A line that is no JSON at all, as a later change to the message may add, changes nothing.
+                longer = Quote({**quote, "content": quote["content"] + "\nIf two quotes disagree, ask which is right."}, quote.indices)
+                self.assertTrue(quotes_the_prefix([longer], 1))
+                self.assertFalse(quotes_the_prefix([longer], 0))
 
     def hold_the_folder(self, seconds=15):
         """Another program that holds the folder lock until `release` is touched or `seconds` pass. Returns (process, release)."""

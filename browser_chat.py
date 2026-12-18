@@ -17,7 +17,7 @@ import webbrowser
 
 import chat_store
 from csoulgpt import compaction
-from csoulgpt.recall import RECALL_RULE
+from csoulgpt.recall import Quote
 from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
     EMPTY_REPLY, EXCERPTS_LACKING, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated,
@@ -76,11 +76,13 @@ class Turn(NamedTuple):
 
 
 def quotes_the_prefix(messages, offset):
-    """Whether a request carries a recall quote of one of the first `offset` messages of the chat: text from the saved copy."""
-    for message in messages or ():
-        if message["role"] == "system" and message["content"].startswith(RECALL_RULE):
-            return any(json.loads(line)["message"] <= offset for line in message["content"].splitlines()[1:])
-    return False
+    """Whether a request carries a recall quote of one of the first `offset` messages of the chat: text from the saved copy.
+
+    The quote says which messages it holds (recall.Quote.indices), so the text of the request is never read back.
+    """
+    return any(
+        isinstance(message, Quote) and any(index < offset for index in message.indices) for message in messages or ()
+    )
 
 
 def prepare_server(server, args):

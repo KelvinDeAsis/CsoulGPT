@@ -3,11 +3,11 @@
 Compaction replaces the oldest messages with pinned sentences and a summary, and the browser leaves the oldest
 ones out of its page. A summary can lose a detail, so when a question matches words in a message the model no
 longer sees, this module quotes the original wording: at most two short spans, in one system message. They are the
-best match and, after it, what the chat said next about the same thing (a short correction, or the latest hidden
-message about the same owner and subject, followed to the end of any short corrections of it), else the second best
-match. When the room is short the follow-up is shortened or dropped before the best match is touched. Nothing that matches is ever dropped as
-replaced: later messages, hidden ones quoted here and visible ones sent after the quote, replace earlier ones by the
-order of the conversation, which the trusted rule line says.
+best match and the second best match, oldest first; when the best match is a claim of the user's and the user's next
+message is a short bare correction of it ("Actually, blue."), that correction is quoted instead of the second best.
+When the room is short the second span is shortened or dropped before the best match is touched. Nothing that matches
+is ever dropped as replaced: later messages, hidden ones quoted here and visible ones sent after the quote, replace
+earlier ones by the order of the conversation, which the trusted rule line says.
 
 Everything here is pure. It reads messages it is handed, makes no model call and does no input or output. The
 selection is bounded keyword and phrase matching, not meaning: a question that shares no word with the message
@@ -38,7 +38,7 @@ from .prompts import RECALL_SPAN_TOKENS, RECALL_TOKENS, message_cost
 # Only the newest hidden messages are read, so a huge chat cannot make one request slow.
 RECALL_SCAN_MESSAGES = 4000
 RECALL_SCAN_CHARS = 4_000_000
-CANDIDATES = 40  # messages, best first, that are read sentence by sentence; also later messages looked at for one subject
+CANDIDATES = 40  # messages, best first, that are read sentence by sentence
 CANCEL_EVERY = 64  # messages between two looks at the cancel flag
 MIN_SPAN_TOKENS = 64  # a span cut shorter than this is dropped instead
 KEEP_SHARE = 0.5  # a span must score at least this share of the best one's score
@@ -370,30 +370,56 @@ class Span:
     matched: tuple = ()  # the matched sentences, folded, for finding what is already visible
     terms: frozenset = frozenset()  # the query words the span matched, which a cut must keep
     need: int = 0  # how many of them must survive a cut
-    second: bool = False  # the follow-up beside the best match: the first to be shortened or dropped
+    second: bool = False  # the span beside the best match: the first to be shortened or dropped
+    full: str = ""  # the whole message the span is part of, for finding the same message in the visible conversation
+
+
+class Quote(dict):
+    """The system message that quotes the spans, as a plain message dict that also knows which messages it quotes.
+
+    indices are their absolute places in the chat (from 0). A caller that needs to know what a request quotes reads
+    them here and never parses the text of the message.
+    """
+
+    __slots__ = ("indices",)
+
+    def __init__(self, message, indices):
+        super().__init__(message)
+        self.indices = tuple(indices)
 
 
 @dataclass
 class Recall:
     spans: tuple = ()
     stats: RecallStats = field(default_factory=RecallStats)
+    wording: bool = False  # the user asked for the original wording, which only the same message again makes redundant
 
     def __bool__(self):
         return bool(self.spans)
 
     def without_visible(self, visible):
-        """The recall minus spans whose matched sentences are already word for word in the request."""
-        texts = [_plain(text) for text in visible]
-        kept = tuple(
-            span for span in self.spans
-            if not span.matched or not all(any(sentence in text for text in texts) for sentence in span.matched)
-        )
+        """The recall minus spans that are already in the request. visible are the messages the request sends, as message
+        dicts or plain texts.
+
+        A span is dropped when its matched sentences are already word for word in some visible text. When the user asks for
+        the wording, only the very same message already visible, its exact text from the same speaker, makes a span
+        redundant: a paraphrase, a lowercase restatement or one sentence of it does not.
+        """
+        if self.wording:
+            same = {(item.get("role"), item.get("content")) for item in visible if isinstance(item, dict)}
+            kept = tuple(span for span in self.spans if (span.role, span.full) not in same)
+        else:
+            texts = [_plain(item["content"] if isinstance(item, dict) else item) for item in visible]
+            kept = tuple(
+                span for span in self.spans
+                if not span.matched or not all(any(sentence in text for text in texts) for sentence in span.matched)
+            )
         return replace(self, spans=kept) if len(kept) != len(self.spans) else self
 
     def render(self, limit=RECALL_TOKENS):
-        """The system message that quotes the spans, within `limit` estimated tokens, or None.
+        """The system message (a Quote) that quotes the spans, within `limit` estimated tokens, or None.
 
-        A span that does not fit is cut around its matched words, and dropped when little is left. The follow-up is
+        A span that does not fit is cut around its matched words, and dropped when little is left. The second span is
         shortened or dropped before the best match is touched.
         The text is JSON-escaped one object per line, so quotes, line breaks or a forged "SYSTEM:" inside a message
         stay data.
@@ -404,7 +430,7 @@ class Recall:
             cost = message_cost(message)
             if cost <= limit:
                 self.stats.spans, self.stats.tokens = len(spans), cost
-                self.stats.indices = [span.index for span in spans]
+                self.stats.indices = list(message.indices)
                 return message
             biggest = next((span for span in spans if span.second), None) or max(spans, key=lambda span: len(span.text))
             room = message_cost({"content": biggest.text}) - (cost - limit) - 8
@@ -423,7 +449,7 @@ class Recall:
 def _compose(spans):
     lines = [RECALL_RULE]
     lines.extend(json.dumps({"message": span.index + 1, "role": span.role, "text": span.text}, ensure_ascii=False) for span in spans)
-    return {"role": "system", "content": "\n".join(lines)}
+    return Quote({"role": "system", "content": "\n".join(lines)}, [span.index for span in spans])
 
 
 def _piece(text, focus, length):
@@ -635,7 +661,8 @@ class _Unit:
     focus: int  # position of the matched sentence in the window text
     matched: tuple
     need: int = None  # how many of terms must survive a cut (default: two at most)
-    second: bool = False  # the follow-up beside the best match (see _choose)
+    second: bool = False  # the second span beside the best match (see _choose)
+    synthetic: bool = False  # name evidence made up from the user's words about their name, not matched on the question
 
     @property
     def index(self):
@@ -752,7 +779,7 @@ def _units(sequence, query, stats, cancelled):
     return units
 
 
-# --- what comes after a claim -----------------------------------------------------------------------------------
+# --- the correction right after a claim ------------------------------------------------------------------------
 
 _ELLIPTICAL = re.compile(
     r"\W*(?:actually|sorry|no|nope|nah|wait|oops|correction|rather|i mean|i meant|make that|change (?:it|that) to|"
@@ -761,36 +788,18 @@ _ELLIPTICAL = re.compile(
 )
 _DENIAL = frozenset("wrong incorrect right correct true false mistake mistaken not never untrue".split())
 _DETERMINERS = frozenset("the a an this that these those".split())
+_SUBJECTS = frozenset("my our his her their your he she they".split())  # words that open a subject of someone else's
 _AUXILIARIES = frozenset("is are was were has have had will would does did can could".split())
 _NOT_A_VALUE = frozenset("thanks thank please ok okay yes sure fine cool great nice good alright".split())
+_QUOTE_MARKS = re.compile(r'["“”]')
 MAX_ELLIPSIS_WORDS = 8  # a longer reply is a statement of its own, not a short correction
 MAX_ELLIPSIS_CHARS = 200
-MAX_CHAIN = 4  # updates, each corrected by a short reply, followed to the end of a chain
 MAX_GAP = 3  # a correction must come within this many messages of what it corrects
 MAX_NAME_LOOKBACK = 300  # user messages searched for the one that gave the current name
 MAX_NAME_CHAIN = 6  # earlier messages a short name correction is read with
 MAX_NAME_SENTENCES = 200  # sentences naming the name that are tried, newest first, when looking for the one that gave it
 MAX_DECLARATION_WORDS = 4  # words before a name that are tried as the start of the words that gave it
-CLAIM_WORDS = 64  # words of a sentence read for its subject
-CLAIM_CHARS = 1000  # characters of a sentence read for its subject
-_MODIFIERS = frozenset("older younger oldest youngest elder eldest big little best new old favorite favourite dear late former middle".split())
 _FIRST_PERSON_SUBJECT = re.compile(r"(?:i|we)(?:['’](?:m|ve|d|ll|re))?", re.IGNORECASE)
-
-
-def _subject_of(piece):
-    """What a sentence is about: the head noun after its first run of possessives ("sister" in "my sister lives in Lisbon"),
-    "@i" for a first-person sentence that possesses nothing, else None ("Actually, blue." gives only a value)."""
-    head = piece[:CLAIM_CHARS]
-    cue = _ELLIPTICAL.match(head)
-    tokens = [match.group() for _, match in zip(range(CLAIM_WORDS), _TOKEN.finditer(cue["rest"] if cue else head))]
-    for number, token in enumerate(tokens):
-        if _owner_of(token)[0]:
-            while number < len(tokens) and _owner_of(tokens[number])[0]:
-                number += 1
-            while number + 1 < len(tokens) and tokens[number].casefold() in _MODIFIERS:
-                number += 1  # "my older sister" is about the sister
-            return _key(tokens[number]) if number < len(tokens) else None
-    return "@i" if tokens and _FIRST_PERSON_SUBJECT.fullmatch(tokens[0]) else None
 
 
 def _declaration(item, sentences, name, query):
@@ -856,73 +865,61 @@ def _whole_message(item, query, score, name=None):
     return _Unit(item, sentences, 0, len(sentences) - 1, anchor, score, focus, plain, need)
 
 
-def _next_user(sequence, positions, item):
-    """The first user message after item, when it comes soon enough to be a reply to it."""
-    for later in sequence[positions[item.index] + 1:positions[item.index] + 1 + MAX_GAP]:
+def _next_user(sequence, position):
+    """The first user message after sequence[position], when it comes soon enough to be a reply to it."""
+    for later in sequence[position + 1:position + 1 + MAX_GAP]:
         if later.role == "user":
             return later
     return None
 
 
-def _short_correction(item):
-    """"value" for a short reply that gives a new value, else None: a bare denial ("No.") gives nothing to quote."""
-    text = item.text.strip()
-    if len(text) > MAX_ELLIPSIS_CHARS or "?" in text or len(text.split()) > MAX_ELLIPSIS_WORDS:
-        return None
-    return _correction_kind(text)
+def _bare_correction(text):
+    """Whether the text of a user message is a short bare correction value ("Actually, blue.", "I meant Faro.").
 
-
-def _opening_correction(item):
-    """(start, end) of the first sentence of a long user message when that sentence is a short correction, else None.
-
-    "Actually my sister moved to Porto." followed by pages of other text: the message is no short reply, but its opening
-    is one. Only a reply that gives a value counts, never a bare "No." that opens a long answer.
+    It opens with a correction cue and gives a value with no subject of its own. It is no question, quotation,
+    hypothetical or text to rework, and no bare denial ("No, that's wrong." gives nothing to quote).
     """
-    text = item.text
-    head = text[:2 * MAX_ELLIPSIS_CHARS]
-    start = len(head) - len(head.lstrip())
-    line = head[start:].split("\n", 1)[0]
-    unfinished = len(text) > len(head) and "\n" not in head[start:]  # the line goes on past the part read
-    for first, end in _split(line):
-        if end >= len(line) and unfinished:
-            return None  # the sentence has no end in the part read: it is no short reply
-        sentence = line[first:end]
-        if len(sentence) > MAX_ELLIPSIS_CHARS or "?" in sentence or len(sentence.split()) > MAX_ELLIPSIS_WORDS:
-            return None
-        return (start + first, start + end) if _correction_kind(sentence) == "value" else None
-    return None
-
-
-def _reply_kind(item):
-    """(kind, span): how a reply corrects, and which part of it does. span is None when the whole message is the reply."""
-    kind = _short_correction(item)
-    if kind is not None:
-        return kind, None
-    opening = _opening_correction(item)
-    return ("value", opening) if opening else (None, None)
-
-
-def _correction_kind(text):
-    """"value" or None for the text of one short reply (see _short_correction)."""
+    text = text.strip()
+    if (
+        len(text) > MAX_ELLIPSIS_CHARS or len(text.split()) > MAX_ELLIPSIS_WORDS or "?" in text
+        or _QUOTE_MARKS.search(text) or text.startswith(">")
+    ):
+        return False
     match = _ELLIPTICAL.match(text)
     if match is None or any(
         pattern.search(text) for pattern in (_HYPOTHETICAL, _CONDITIONAL, _SETS_UP_PRETENDING, _INSTRUCTED)
     ):
-        return None  # a game, a what-if or text to rework is no correction, however short
-    tokens = _TOKEN.findall(match["rest"])
+        return False
+    rest = match["rest"]
+    if (again := _ELLIPTICAL.match(rest)) is not None:
+        rest = again["rest"]  # "Actually, I meant blue."
+    tokens = _TOKEN.findall(rest)
     values = [word for word in map(str.casefold, tokens) if _term(word) is not None and word not in _DENIAL and word not in _NOT_A_VALUE]
-    return "value" if values and not _own_subject(tokens) else None
+    return bool(values) and not _own_subject(tokens)
 
 
 def _own_subject(tokens):
-    """Whether a reply opens with a subject of its own, a name or a noun phrase and then its verb ("Omar moved to Faro"):
-    that is another statement, not a new value for the claim before it. "I" and "it" are no such subject."""
+    """Whether a reply opens with a subject of its own, "I" or a name or a noun phrase and then its verb ("I moved to Faro",
+    "Omar prefers blue", "the sister moved"): that is another statement, not a new value for the claim before it."""
     first = tokens[0] if tokens else ""
-    if not first or _FIRST_PERSON_SUBJECT.fullmatch(first) or not (first[0].isupper() or first.casefold() in _DETERMINERS):
+    if not first:
         return False
-    return any(
+    low = first.casefold()
+    if low in _SUBJECTS or _FIRST_PERSON_SUBJECT.fullmatch(first):
+        return True
+    if first[0].isupper():
+        # A name followed by a lowercase word that is no stopword ("Omar prefers"), not a name of several words.
+        return len(tokens) > 1 and tokens[1][0].islower() and _term(tokens[1]) is not None
+    return low in _DETERMINERS and any(map(_clause_word, tokens[1:4]))
+
+
+def _clause_word(token):
+    """Whether a word looks like the verb of a clause: an auxiliary, a past form, an everyday verb, or a form in -s
+    ("prefers"). A plural noun looks the same, which at worst turns a bare value down."""
+    word = token.casefold()
+    return (
         word in _AUXILIARIES or len(word) > 4 and word.endswith("ed") or _stem(word) in _WEAK
-        for word in map(str.casefold, tokens[1:4])
+        or len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is"))
     )
 
 
@@ -950,7 +947,9 @@ def _gives_name(users, position, current):
 def _current_names(units, users, query):
     """Drop name statements the name safeguards no longer count: only the message that gave the current name stays.
 
-    It is quoted around the words that gave the name, whatever else the message says about names.
+    It is quoted around the words that gave the name, unless it matched something else the question asked about: then
+    its own best window stays as it was, so the name evidence never clips away what matched on its own. A message that
+    gave the name without matching the question's words is added as synthetic evidence, ranked after every real match.
     """
     if not _NAME_TERMS & set(query.terms):
         return units
@@ -964,7 +963,7 @@ def _current_names(units, users, query):
     ]
     keep = gave[-1:]
     if keep:
-        piece = _whole_message(keep[0].item, query, keep[0].score, current)
+        piece = None if _matched_beyond_names(keep[0], said[id(keep[0])]) else _whole_message(keep[0].item, query, keep[0].score, current)
         if piece is not None:
             units = [piece if unit is keep[0] else unit for unit in units]
             keep = [piece]
@@ -977,6 +976,7 @@ def _current_names(units, users, query):
             if _gives_name(users, position, current):
                 piece = _whole_message(item, query, max((unit.score for unit in units), default=1.0), current)
                 if piece is not None:
+                    piece = replace(piece, synthetic=True)
                     units, keep = [*units, piece], [piece]
                 break
     return [unit for unit in units if unit not in statements or unit in keep or _matched_beyond_names(unit, said[id(unit)])]
@@ -989,96 +989,19 @@ def _matched_beyond_names(unit, said):
     return bool(unit.terms - _NAME_TERMS - names)
 
 
-# --- what is quoted with the best match -------------------------------------------------------------------------
+# --- what is quoted ---------------------------------------------------------------------------------------------
 
 
-def _reply_text(reply, span):
-    """The text of a short reply: its correcting sentence, or the whole short message."""
-    return reply.text.strip() if span is None else reply.text[span[0]:span[1]]
-
-
-def _claims(unit):
-    """(owners, subject) of each asserting sentence in the unit's window."""
-    text = unit.item.text
-    return [
-        (each.owners, _subject_of(text[each.start:each.end]))
-        for each in unit.sentences[unit.low:unit.high + 1] if each.facts
-    ]
-
-
-def _answers(claims, text, query):
-    """Whether a short reply is about a claim it follows: it names no owner or the claim's, and no subject or the claim's."""
-    owners, subject = _owners(text, query.watch), _subject_of(text)
-    return any((not owners or owners == claimed) and subject in (None, about) for claimed, about in claims)
-
-
-def _span_unit(item, span, score):
-    """A unit that quotes one sentence of a long message, given where it starts and ends."""
-    start, end = span
-    sentence = _Sentence(start, end, _NONE, _NONE, ())
-    return _Unit(item, [sentence], 0, 0, frozenset(), score, 0, (_plain(item.text[start:end]),))
-
-
-def _reply(unit, claims, sequence, query):
-    """The short correction the user's next message makes ("Actually, blue."), as a unit, or None."""
-    positions = {item.index: number for number, item in enumerate(sequence)}
-    reply = _next_user(sequence, positions, unit.item)
-    kind, span = _reply_kind(reply) if reply is not None else (None, None)
-    if kind is None or not _answers(claims, _reply_text(reply, span), query):
+def _correction(unit, sequence, query):
+    """The user's next message as a unit when the unit is a claim of the user's and that message is a short bare
+    correction of it ("Actually, blue."), else None. No other message is ever looked for as a follow-up."""
+    if unit.item.role != "user" or not any(each.facts for each in unit.sentences[unit.low:unit.high + 1]):
         return None
-    if kind == "value" and span is None:
-        # "Actually, blue." then "No, green.": the last of the short replies that follow each other is what stands.
-        while (
-            (following := _next_user(sequence, positions, reply)) is not None
-            and _short_correction(following) == "value" and _answers(claims, _reply_text(following, None), query)
-        ):
-            reply = following
-    return _whole_message(reply, query, unit.score) if span is None else _span_unit(reply, span, unit.score)
-
-
-def _later(unit, claims, sequence, query):
-    """The latest later hidden message that asserts something about the claim's own owner and subject, as a unit, or None.
-
-    It is found by what it is about, not by the question's words ("My sister moved to Faro yesterday." for "Where does my
-    sister live?"). A claim that is only about "I" has too broad a subject, and a later "her sister" is another subject.
-    """
-    wanted = {claim for claim in claims if claim[1] not in (None, "@i")}
-    if not wanted:
+    position = next((number for number, item in enumerate(sequence) if item.index == unit.index), None)
+    reply = _next_user(sequence, position) if position is not None else None
+    if reply is None or not _bare_correction(reply.text):
         return None
-    probe = replace(
-        query, terms=dict.fromkeys((subject for _, subject in wanted), "word"), order=(), phrases=(), self_fact=False,
-        assistant=False, wording=False, owners=frozenset(),
-    )
-    looked = 0
-    for item in reversed(sequence):
-        if item.index <= unit.index or looked >= CANDIDATES:
-            break
-        if item.role != "user" or not _terms_in(item.text, probe):
-            continue
-        looked += 1
-        sentences = _sentences(item.text, "user", probe)
-        for center in range(len(sentences) - 1, -1, -1):
-            each = sentences[center]
-            if each.facts and (each.owners, _subject_of(item.text[each.start:each.end])) in wanted:
-                return _unit_at(item, sentences, center, each.facts, unit.score, query, lambda sentence: sentence.facts)
-    return None
-
-
-def _follow_up(unit, sequence, query):
-    """What the chat said next about the unit's claim, hidden like it: the later of a short correction right after it
-    and the latest message about the same owner and subject. None when it has no claim or nothing follows."""
-    if unit.item.role != "user" or not (claims := _claims(unit)):
-        return None
-    found = [piece for piece in (_reply(unit, claims, sequence, query), _later(unit, claims, sequence, query)) if piece]
-    last = max(found, key=lambda piece: piece.index, default=None)
-    for _ in range(MAX_CHAIN):
-        # A full update ("My sister moved to Faro yesterday.") may be corrected in turn ("Actually, Lagos."): the follow-up
-        # is the end of the chain.
-        more = _reply(last, _claims(last), sequence, query) if last is not None else None
-        if more is None:
-            break
-        last = more
-    return last
+    return _whole_message(reply, query, unit.score)
 
 
 def _span(unit):
@@ -1087,22 +1010,25 @@ def _span(unit):
     need = min(len(unit.terms), 2) if unit.need is None else unit.need
     if not _survives(text, unit.terms, need):
         return None
-    return Span(unit.index, unit.item.role, text, focus, unit.matched, unit.terms, need, unit.second)
+    return Span(unit.index, unit.item.role, text, focus, unit.matched, unit.terms, need, unit.second, unit.item.text)
 
 
 def _choose(units, sequence, query):
-    """The units to quote, oldest first: the best match, then what came after it about the same claim, else the next best.
+    """The units to quote, oldest first: the best match, then the user's short correction right after it, else the
+    second best match, which must score at least half of the best.
 
     Nothing that matches is ever dropped as replaced: the later message is quoted beside the claim and the trusted rule
-    says later messages replace earlier ones. The second best must score at least half of the best.
+    says later messages replace earlier ones. Name evidence made up from what the user said about their name ranks
+    after every message that matched the question's own words, so it never takes the place of one.
     """
     if not units:
         return []
-    best = max(units, key=lambda unit: (unit.score, unit.index))
-    second = _follow_up(best, sequence, query)
+    rank = lambda unit: (not unit.synthetic, unit.score, unit.index)
+    best = max(units, key=rank)
+    second = _correction(best, sequence, query)
     if second is None:
         rest = [unit for unit in units if unit.matched != best.matched and unit.score >= KEEP_SHARE * best.score]
-        second = max(rest, key=lambda unit: (unit.score, unit.index), default=None)
+        second = max(rest, key=rank, default=None)
     return [best] if second is None else sorted([best, replace(second, second=True)], key=lambda unit: unit.index)
 
 
@@ -1110,7 +1036,8 @@ def find_recall(prompt, segments, *, visible=(), cancelled=None):
     """Select the earlier messages that answer a prompt.
 
     segments are the hidden original messages as (index of the first message, list of messages) pairs, oldest first;
-    the index is the message's place in the whole chat counted from 0. visible is text already in the request. The
+    the index is the message's place in the whole chat counted from 0. visible is what the request already sends: message
+    dicts, or plain texts (see Recall.without_visible). The
     result is always a Recall: its spans are empty when nothing matched, and its stats say what was read. cancelled
     is asked about every 64 messages and raises ReplyCancelled once it is true.
     """
@@ -1129,7 +1056,7 @@ def find_recall(prompt, segments, *, visible=(), cancelled=None):
         spans = tuple(span for unit in chosen if (span := _span(unit)) is not None)
     finally:
         _MEMO.reset(scope)
-    found = Recall(spans, stats).without_visible(visible)
+    found = Recall(spans, stats, query.wording).without_visible(visible)
     stats.milliseconds = (time.perf_counter() - started) * 1000
     return found
 

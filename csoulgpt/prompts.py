@@ -284,7 +284,7 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         sent_from = result[1]
         attempts, accepted = [], None
         for _ in range(RECALL_PASSES if memory.hides(sent_from) else 0):
-            found = memory.recall(history, prompt, visible=[m["content"] for m in [*taken[3], *history[sent_from:]]], start=sent_from)
+            found = memory.recall(history, prompt, visible=[*taken[3], *history[sent_from:]], start=sent_from)
             attempts.append(found)
             attempt = settle(found, sent_from)
             if len(attempt[0]) == len(taken[3]):

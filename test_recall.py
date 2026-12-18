@@ -268,10 +268,11 @@ class CorrectionTests(unittest.TestCase):
         self.assertEqual(shown(found)[-1], (4, "My car is a Fiat."))
         self.assertLessEqual(len(found.spans), 2)
 
-    def test_an_unrelated_later_statement_about_the_same_subject_is_quoted_beside_it(self):
+    def test_a_later_statement_about_the_same_subject_is_not_looked_for(self):
+        # Only a message that scores on the question can be the second span; "likes tennis" shares only "sister".
         messages = chat("My sister lives in Lisbon.", "Nice.", "My sister likes tennis.", "Fun.", *filler(3))
         found = recall("Where does my sister live?", messages)
-        self.assertEqual([index for index, _ in shown(found)], [0, 2])
+        self.assertEqual([index for index, _ in shown(found)], [0])
 
     def test_a_shared_generic_word_alone_matches_nothing(self):
         messages = chat("My sister lives in Lisbon.", "Nice.", "My brother lives in Madrid.", "Fun.", *filler(3))
@@ -317,15 +318,21 @@ class CorrectionTests(unittest.TestCase):
 
 
 class LaterMessageTests(unittest.TestCase):
-    """The best match is quoted with the latest later hidden message about its own owner and subject, found by what it
-    is about and not by the question's words. Nothing is removed, so a true fact is never lost to a look-alike."""
+    """A later hidden message is quoted beside the best match only when it scores on the question, or is the short
+    correction right after the claim. It is never searched for by its owner and subject, so another person's fact is
+    never pulled in as a follow-up. Nothing is removed, so a true fact is never lost to a look-alike."""
 
     ASKED = "Where does my sister live?"
     CLAIM = "My sister lives in Lisbon."
 
-    def test_a_move_that_shares_no_question_word_is_quoted_with_the_claim(self):
+    def test_a_move_that_does_not_score_as_second_best_is_not_quoted_with_the_claim(self):
+        # The accepted trade-off of dropping the same-subject search: it is found only when it scores on the question.
         messages = chat(self.CLAIM, "Nice.", *filler(3), "My sister moved to Faro yesterday.", "Ok.", *filler(2, 20))
-        self.assertEqual(shown(recall(self.ASKED, messages)), [(0, self.CLAIM), (8, "My sister moved to Faro yesterday.")])
+        self.assertEqual(shown(recall(self.ASKED, messages)), [(0, self.CLAIM)])
+
+    def test_a_move_that_scores_on_the_question_is_the_second_span(self):
+        messages = chat(self.CLAIM, "Nice.", *filler(3), "My sister now lives in Faro.", "Ok.", *filler(2, 20))
+        self.assertEqual(shown(recall(self.ASKED, messages)), [(0, self.CLAIM), (8, "My sister now lives in Faro.")])
 
     def test_a_sentence_about_work_does_not_displace_the_employer(self):
         messages = chat("My sister works at Acme.", "Nice.", "My sister works nights.", "Ok.", *filler(3))
@@ -337,26 +344,24 @@ class LaterMessageTests(unittest.TestCase):
         found = recall(self.ASKED, messages)
         self.assertEqual(shown(found), [(0, self.CLAIM), (2, "My sister will live in Faro next year.")])
 
-    def test_correcting_one_sentence_keeps_the_unrelated_fact_of_the_same_message(self):
+    def test_a_message_with_two_facts_is_quoted_whole_whatever_follows_it(self):
         both = "My sister lives in Lisbon and works at Acme."
         found = recall(self.ASKED, chat(both, "Nice.", "Actually, my sister moved to Faro.", "Ok.", *filler(3)))
-        self.assertEqual(shown(found), [(0, both), (2, "Actually, my sister moved to Faro.")])
+        self.assertEqual(shown(found), [(0, both)])
 
     def test_one_message_with_two_facts_is_quoted_whole(self):
         both = "My sister lives in Lisbon. She works at Acme."
         self.assertEqual(shown(recall(self.ASKED, chat(both, "Nice.", *filler(3)))), [(0, both)])
 
-    def test_the_latest_of_several_later_messages_is_the_one_quoted(self):
-        messages = chat(self.CLAIM, "Nice.", "My sister moved to Faro.", "Ok.", "My sister moved to Oslo.", "Ok.", *filler(3))
-        self.assertEqual([index for index, _ in shown(recall(self.ASKED, messages))], [0, 4])
-
-    def test_a_chain_of_short_replies_is_quoted_up_to_its_last_hidden_link(self):
+    def test_only_the_reply_right_after_the_claim_is_quoted_as_its_correction(self):
         red = "My cat's collar color is red."
         messages = chat(red, "Nice.", "Actually, blue.", "Ok.", *filler(3))
         found = recall("What color is my cat's collar?", messages)
         self.assertEqual(shown(found), [(0, red), (2, "Actually, blue.")])
-        # The visible conversation after the quote may go on ("No, green."): the model reads it after the quote.
-        self.assertEqual(shown(recall("What color is my cat's collar?", chat(red, "Nice.", "Actually, blue.", "Ok.", "No, green.", "Ok."))), [(0, red), (4, "No, green.")])
+        # A chain is not followed: "No, green." comes after the correction, not after the claim. The visible
+        # conversation may hold it, and the model reads that after the quote.
+        chain = chat(red, "Nice.", "Actually, blue.", "Ok.", "No, green.", "Ok.")
+        self.assertEqual(shown(recall("What color is my cat's collar?", chain)), [(0, red), (2, "Actually, blue.")])
 
     def test_a_correction_about_another_thing_does_not_hide_the_claim(self):
         messages = chat(self.CLAIM, "Nice.", "Actually, Lisbon is rainy.", "Ok.", *filler(3))
@@ -382,10 +387,10 @@ class LaterMessageTests(unittest.TestCase):
         messages = chat("I live in Lisbon.", "Nice.", "I went to the market.", "Ok.", *filler(3))
         self.assertEqual(shown(recall("Do I live in Lisbon?", messages)), [(0, "I live in Lisbon.")])
 
-    def test_the_later_of_a_short_reply_and_a_later_message_is_quoted(self):
+    def test_the_short_reply_takes_the_second_span_before_a_later_message_that_scores(self):
         red = "My cat's collar color is red."
         messages = chat(red, "Nice.", "Actually, blue.", "Ok.", "My cat's collar is new.", "Ok.", *filler(3))
-        self.assertEqual(shown(recall("What color is my cat's collar?", messages)), [(0, red), (4, "My cat's collar is new.")])
+        self.assertEqual(shown(recall("What color is my cat's collar?", messages)), [(0, red), (2, "Actually, blue.")])
 
     def test_a_later_message_is_only_looked_for_among_the_hidden_ones(self):
         # The visible conversation is not passed in: a claim it holds is read by the model after the quote.
@@ -396,7 +401,7 @@ class LaterMessageTests(unittest.TestCase):
         self.assertEqual(shown(recall("What is the boiling point of water?", chat(self.CLAIM, "Nice.", "My sister moved to Faro.", "Ok."))), [])
 
     def test_the_two_span_and_size_caps_hold_with_a_long_later_message(self):
-        long = "My sister moved to Faro. " + "The weather report said more about rain and wind. " * 400
+        long = "My sister lives in Faro. " + "The weather report said more about rain and wind. " * 400
         found = recall(self.ASKED, chat(self.CLAIM, "Nice.", long, "Ok.", *filler(3)))
         self.assertEqual([index for index, _ in shown(found)], [0, 2])
         self.assertLessEqual(message_cost(found.render()), RECALL_TOKENS)
@@ -589,11 +594,11 @@ class ShortReplyTests(unittest.TestCase):
         hidden = chat(self.RED, "Nice.", "Forget my cat's collar color.", "Okay.", *filler(3))
         self.assertEqual([index for index, _ in shown(recall(self.COLLAR, hidden))], [0, 2])
 
-    def test_a_chain_of_short_corrections_is_quoted_up_to_the_last(self):
+    def test_a_chain_of_short_corrections_is_not_followed(self):
         hidden = chat(self.RED, "Nice.", "Actually, blue.", "Ok.", "No, green.", "Ok.", *filler(3))
-        self.assertEqual(shown(recall(self.COLLAR, hidden)), [(0, self.RED), (4, "No, green.")])
+        self.assertEqual(shown(recall(self.COLLAR, hidden)), [(0, self.RED), (2, "Actually, blue.")])
         wording = recall("What exactly did I say about my cat's collar color, word for word?", hidden)
-        self.assertEqual([span.index for span in wording.spans], [0, 4])
+        self.assertEqual([span.index for span in wording.spans], [0, 2])
 
 
 class NameCorrectionTests(unittest.TestCase):
@@ -706,11 +711,11 @@ class SubjectOwnerTests(unittest.TestCase):
 
 
 class LongCorrectionTests(unittest.TestCase):
-    """A correction that opens a long message is quoted as its opening sentence, beside the claim it follows."""
+    """Only a short bare value right after the claim is its correction. A correction that opens a long message is not."""
 
     ASKED = "Where does my sister live?"
     CLAIM = "My sister lives in Lisbon."
-    MOVE = "Actually my sister moved to Porto."
+    MOVE = "Actually, Porto."
 
     def spans(self, found):
         return [(span.index, span.text) for span in found.spans]
@@ -719,21 +724,20 @@ class LongCorrectionTests(unittest.TestCase):
         found = recall(self.ASKED, chat(self.CLAIM, "Noted.", self.MOVE, "Ok.", *filler(5)))
         self.assertEqual(self.spans(found), [(0, self.CLAIM), (2, self.MOVE)])
 
-    def test_a_correction_far_after_the_claim_is_still_quoted_with_it(self):
+    def test_a_correction_far_after_the_claim_is_not_its_correction(self):
         found = recall(self.ASKED, chat(self.CLAIM, "Noted.", *filler(8), self.MOVE, "Ok.", *filler(3)))
-        self.assertEqual(self.spans(found), [(0, self.CLAIM), (18, self.MOVE)])
+        self.assertEqual(self.spans(found), [(0, self.CLAIM)])
 
     def test_a_later_claim_that_shares_only_a_common_verb_is_not_quoted(self):
         found = recall(self.ASKED, chat(self.CLAIM, "Noted.", *filler(8), "Actually my brother lives in Porto.", "Ok.", *filler(3)))
         self.assertEqual([index for index, _ in self.spans(found)], [0])
 
-    def test_a_correction_that_opens_a_long_message_is_quoted_as_a_sentence(self):
-        for opening in (self.MOVE, "No, my sister moved to Porto.", "Wait, my sister relocated to Porto."):
+    def test_a_correction_that_opens_a_long_message_is_no_short_reply(self):
+        for opening in (self.MOVE, "No, Porto.", "Wait, Faro."):
             with self.subTest(opening=opening):
                 long = opening + " " + "The weather report said more about rain and wind. " * 400
                 found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", *filler(5)))
-                self.assertEqual(self.spans(found), [(0, self.CLAIM), (2, opening)])
-                self.assertIn(opening, found.render()["content"])
+                self.assertEqual(self.spans(found), [(0, self.CLAIM)])
 
     def test_a_long_message_that_does_not_open_with_a_correction_is_no_short_reply(self):
         for opening in (
@@ -757,7 +761,7 @@ class LongCorrectionTests(unittest.TestCase):
         self.assertEqual(self.spans(found), [(0, self.CLAIM)])
 
     def test_the_two_span_and_size_caps_hold(self):
-        long = self.MOVE + " " + "The weather report said more about rain and wind. " * 400
+        long = "My sister lives in Porto now. " + "The weather report said more about rain and wind. " * 400
         found = recall(self.ASKED, chat(self.CLAIM, "Noted.", long, "Ok.", "Actually, Faro.", "Ok.", *filler(3)))
         self.assertLessEqual(len(found.spans), 2)
         self.assertLessEqual(message_cost(found.render()), RECALL_TOKENS)
@@ -883,21 +887,25 @@ class NoSuppressionTests(unittest.TestCase):
 
     def test_a_weak_actually_far_after_the_claim_does_not_displace_it(self):
         found = recall(self.ASKED, chat(self.CLAIM, "Nice.", *filler(8), "Actually, my sister likes tea.", "Ok.", *filler(3)))
-        self.assertEqual([index for index, _ in shown(found)], [0, 18])
+        self.assertEqual([index for index, _ in shown(found)], [0])
         found = recall("Does my sister still live in Lisbon?", chat(self.CLAIM, "Nice.", *filler(8), "Actually, I visited Lisbon last year.", "Ok.", *filler(3)))
         self.assertEqual([index for index, _ in shown(found)], [0])  # too weak a match to be quoted at all
 
     def test_a_weak_actually_right_after_the_claim_does_not_displace_it_either(self):
         found = recall(self.ASKED, chat(self.CLAIM, "Nice.", "Actually, my sister likes tea.", "Ok.", *filler(5)))
-        self.assertEqual([index for index, _ in shown(found)], [0, 2])
+        self.assertEqual([index for index, _ in shown(found)], [0])  # it has a subject of its own: no bare correction
         found = recall("Does my sister still live in Lisbon?", chat(self.CLAIM, "Nice.", "Actually, I visited Lisbon last year.", "Ok.", *filler(5)))
         self.assertEqual([index for index, _ in shown(found)], [0])
 
     def test_a_restatement_of_the_same_kind_of_fact_is_quoted_beside_the_claim(self):
         hidden = chat(*filler(3), self.CLAIM, "Nice.")
-        for text in (self.MOVED, "My sister now lives in Faro.", "My sister is living in Faro.", "Actually, my sister relocated to Faro."):
+        for text in ("My sister now lives in Faro.", "My sister is living in Faro."):
             with self.subTest(text=text):
                 self.assertEqual([index for index, _ in shown(recall(self.ASKED, hidden + chat(text, "Ok.")))], [6, 8])
+        # A move that shares no word with the question but "sister" is not found: the known cost of no follow-up search.
+        for text in (self.MOVED, "Actually, my sister relocated to Faro."):
+            with self.subTest(text=text):
+                self.assertEqual([index for index, _ in shown(recall(self.ASKED, hidden + chat(text, "Ok.")))], [6])
 
     def test_another_subject_or_owner_is_never_quoted_for_the_claim(self):
         hidden = chat(*filler(3), self.CLAIM, "Nice.")
@@ -908,18 +916,23 @@ class NoSuppressionTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual([index for index, _ in shown(recall(self.ASKED, hidden + chat(text, "Ok.")))], [6])
 
-    def test_a_name_and_its_replacement_are_both_quoted(self):
+    def test_a_replacement_with_a_subject_of_its_own_is_not_a_bare_correction(self):
         hidden = chat(*filler(3), "My dog is named Rex.", "Nice.", "Actually, my dog is called Max.", "Ok.")
+        self.assertEqual([index for index, _ in shown(recall("What is my dog named?", hidden))], [6])
+        hidden = chat(*filler(3), "My dog is named Rex.", "Nice.", "Actually, Max.", "Ok.")
         self.assertEqual([index for index, _ in shown(recall("What is my dog named?", hidden))], [6, 8])
 
     def test_a_claim_with_no_kind_of_fact_is_quoted_with_its_later_message(self):
         hidden = chat(*filler(3), "My sister, Maria.", "Nice.", "Actually, my sister, Ana.", "Ok.")
         self.assertEqual([index for index, _ in shown(recall("Who is my sister?", hidden))], [6, 8])
 
-    def test_a_first_person_claim_is_quoted_with_the_correction_right_after_it_only(self):
-        hidden = chat(*filler(3), "I live in Lisbon.", "Nice.", "Actually, I moved to Faro.", "Ok.")
+    def test_a_first_person_claim_is_quoted_with_the_bare_correction_right_after_it_only(self):
+        hidden = chat(*filler(3), "I live in Lisbon.", "Nice.", "Actually, Faro.", "Ok.")
         self.assertEqual([index for index, _ in shown(recall("Do I live in Lisbon?", hidden))], [6, 8])
-        hidden = chat(*filler(3), "I live in Lisbon.", "Nice.", "I like tea.", "Ok.", "Actually, I moved to Faro.", "Ok.")
+        # "I moved to Faro" is a statement with a subject of its own, however it begins.
+        hidden = chat(*filler(3), "I live in Lisbon.", "Nice.", "Actually, I moved to Faro.", "Ok.")
+        self.assertEqual([index for index, _ in shown(recall("Do I live in Lisbon?", hidden))], [6])
+        hidden = chat(*filler(3), "I live in Lisbon.", "Nice.", "I like tea.", "Ok.", "Actually, Faro.", "Ok.")
         self.assertEqual([index for index, _ in shown(recall("Do I live in Lisbon?", hidden))], [6])
 
 
@@ -1075,8 +1088,8 @@ class LinearTimeTests(unittest.TestCase):
 
 
 class FifthAuditTests(unittest.TestCase):
-    """The best match is never displaced by its follow-up, the follow-up is about the same person, it is the end of a
-    chain of updates, and a name safeguard never drops a fact that matched on its own."""
+    """The best match is never displaced by the second span, the second span is a score-ranked match or the bare
+    correction right after the claim, and a name safeguard never drops a fact that matched on its own."""
 
     ASKED = "Where does my sister live?"
     PORTO = "My sister lives in Porto."
@@ -1084,28 +1097,26 @@ class FifthAuditTests(unittest.TestCase):
     def indices(self, prompt, *texts):
         return [index for index, _ in shown(recall(prompt, chat(*texts, *filler(3))))]
 
-    def test_with_room_for_one_quote_the_best_match_stays_and_the_follow_up_goes(self):
-        found = recall(self.ASKED, chat(self.PORTO, "Nice.", "My sister works nights.", "Ok.", *filler(3)))
+    def test_with_room_for_one_quote_the_best_match_stays_and_the_second_goes(self):
+        found = recall(self.ASKED, chat(self.PORTO, "Nice.", "Actually, Faro.", "Ok.", *filler(3)))
         self.assertEqual([index for index, _ in shown(found)], [0, 2])
         for limit in (message_cost(recall_module._compose(found.spans[:1])), message_cost(recall_module._compose(found.spans[:1])) + 20):
-            message = recall(self.ASKED, chat(self.PORTO, "Nice.", "My sister works nights.", "Ok.", *filler(3))).render(limit)
+            message = recall(self.ASKED, chat(self.PORTO, "Nice.", "Actually, Faro.", "Ok.", *filler(3))).render(limit)
             self.assertIsNotNone(message)
             self.assertIn("Porto", message["content"])
-            self.assertNotIn("works nights", message["content"])
+            self.assertNotIn("Faro", message["content"])
 
-    def test_a_follow_up_is_shortened_before_the_best_match_is_touched(self):
-        long = "My sister works nights. " + "She also likes long walks along the river and old books. " * 12
-        found = recall(self.ASKED, chat(self.PORTO, "Nice.", long, "Ok.", *filler(3)))
+    def test_the_second_span_is_shortened_before_the_best_match_is_touched(self):
+        asked = "Where does my sister live and work?"
+        best = "My sister lives in Porto and works at Acme."
+        long = "My sister lives in Faro. " + "She also likes long walks along the river and old books. " * 12
+        found = recall(asked, chat(best, "Nice.", long, "Ok.", *filler(3)))
+        self.assertEqual([index for index, _ in shown(found)], [0, 2])
         full = message_cost(recall_module._compose(found.spans))
         message = found.render(full - 30)
         self.assertIn("Porto", message["content"])
         self.assertLessEqual(message_cost(message), full - 30)
-        self.assertEqual(found.spans[0].text, self.PORTO)
-
-    def test_the_head_noun_of_the_owner_phrase_is_the_subject_not_an_adjective(self):
-        self.assertEqual(self.indices(self.ASKED, "My older sister lives in Porto.", "Nice.", "My older brother moved to Faro.", "Ok."), [0])
-        self.assertEqual(self.indices(self.ASKED, "My older sister lives in Porto.", "Nice.", "My younger sister moved to Faro.", "Ok."), [0, 2])
-        self.assertEqual(self.indices(self.ASKED, self.PORTO, "Nice.", "My older sister moved to Faro.", "Ok."), [0, 2])
+        self.assertEqual(found.spans[0].text, best)
 
     def test_a_reply_that_names_its_own_subject_is_not_a_replacement_value(self):
         for reply in ("Actually, Omar moved to Faro.", "Actually, the neighbor moved to Faro.", "No, Omar lives in Faro."):
@@ -1115,18 +1126,21 @@ class FifthAuditTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.assertEqual(self.indices(self.ASKED, self.PORTO, "Nice.", reply, "Ok."), [0, 2])
 
-    def test_a_chain_after_a_full_update_is_followed_to_its_end(self):
+    def test_a_chain_of_updates_is_not_special_cased(self):
+        # Porto, then a move to Faro, then "Actually, Lagos.": the move does not score as second best, and the bare
+        # correction is only the reply right after the claim, so the claim alone is quoted. The model reads the
+        # visible conversation after the quote.
         found = recall(self.ASKED, chat(self.PORTO, "Nice.", "My sister moved to Faro yesterday.", "Ok.", "Actually, Lagos.", "Ok.", *filler(3)))
-        self.assertEqual(shown(found), [(0, self.PORTO), (4, "Actually, Lagos.")])
+        self.assertEqual(shown(found), [(0, self.PORTO)])
         longer = chat(self.PORTO, "Nice.", "My sister moved to Faro yesterday.", "Ok.", "Actually, Lagos.", "Ok.", "No, Braga.", "Ok.", *filler(3))
-        self.assertEqual([index for index, _ in shown(recall(self.ASKED, longer))], [0, 6])
+        self.assertEqual([index for index, _ in shown(recall(self.ASKED, longer))], [0])
 
     def test_a_bare_denial_never_fills_a_span(self):
         for reply in ("No.", "Nope.", "That's wrong.", "No, that is not right."):
             with self.subTest(reply=reply):
                 self.assertEqual(self.indices(self.ASKED, self.PORTO, "Nice.", reply, "Ok."), [0])
                 self.assertEqual(
-                    self.indices(self.ASKED, self.PORTO, "Nice.", "My sister moved to Faro yesterday.", "Ok.", reply, "Ok."), [0, 2],
+                    self.indices(self.ASKED, self.PORTO, "Nice.", "My sister now lives in Faro.", "Ok.", reply, "Ok."), [0, 2],
                 )
 
     def test_a_name_statement_never_drops_a_fact_that_matched_on_its_own(self):
@@ -1137,6 +1151,126 @@ class FifthAuditTests(unittest.TestCase):
         # Only name evidence is adjusted: the withdrawn name alone is still not quoted.
         found = recall("Do you remember my name?", chat("My name is Jo.", "Hi Jo.", "My name isn't Jo.", "Oh, sorry.", *filler(3)))
         self.assertEqual(shown(found), [])
+
+
+class SimplifiedSpanTests(unittest.TestCase):
+    """The spans are the best match and the second best, or the bare correction right after the claim. Nothing is
+    searched for by owner or subject, so no other person's fact is pulled in as a follow-up."""
+
+    DOOR = "My workshop door is amber."
+    ASKED_DOOR = "What color is my workshop door?"
+    ALICE = "My daughter Alice lives in Porto."
+    BEA = "My daughter Bea moved to Faro yesterday."
+
+    def test_a_question_about_alice_never_gets_beas_move_as_a_follow_up(self):
+        found = recall("Where does my daughter Alice live?", chat(self.ALICE, "Nice.", self.BEA, "Ok.", *filler(3)))
+        self.assertEqual(shown(found), [(0, self.ALICE)])
+
+    def test_beas_message_appears_only_when_it_scores_and_is_labelled_by_its_own_words(self):
+        found = recall(
+            "Where does my daughter Alice live, and where does Bea live?", chat(self.ALICE, "Nice.", self.BEA, "Ok.", *filler(3)),
+        )
+        self.assertEqual(shown(found), [(0, self.ALICE), (2, self.BEA)])
+        self.assertIn("Bea", json.loads(found.render()["content"].split("\n")[2])["text"])
+
+    def test_actually_omar_prefers_blue_is_never_the_adjacency_correction(self):
+        for reply in (
+            "Actually, Omar prefers blue.", "Actually, Omar likes blue.", "No, Omar paints it blue.", "Actually, the neighbor prefers blue.",
+            "Actually, my neighbor's door is blue.", "Actually, she prefers blue.", "Actually, I moved the door.",
+        ):
+            with self.subTest(reply=reply):
+                found = recall(self.ASKED_DOOR, chat(self.DOOR, "Ok.", reply, "Ok.", *filler(3)))
+                self.assertEqual(shown(found), [(0, self.DOOR)])
+
+    def test_a_bare_value_right_after_the_claim_is_still_quoted(self):
+        for reply in ("Actually, blue.", "No, blue.", "I meant blue.", "Actually, I meant blue.", "Make that dark blue.", "Actually, 42."):
+            with self.subTest(reply=reply):
+                found = recall(self.ASKED_DOOR, chat(self.DOOR, "Ok.", reply, "Ok.", *filler(3)))
+                self.assertEqual(shown(found), [(0, self.DOOR), (2, reply)])
+
+    def test_the_bare_correction_is_no_question_quotation_hypothetical_or_denial(self):
+        for reply in ("Actually, blue?", 'Actually, "blue".', "Actually, suppose blue.", "No.", "No, that is wrong.", "Actually, thanks."):
+            with self.subTest(reply=reply):
+                found = recall(self.ASKED_DOOR, chat(self.DOOR, "Ok.", reply, "Ok.", *filler(3)))
+                self.assertEqual(shown(found), [(0, self.DOOR)])
+
+    def test_the_bare_correction_must_be_the_very_next_user_message_of_a_user_claim(self):
+        found = recall(self.ASKED_DOOR, chat(self.DOOR, "Ok.", "I like hiking.", "Fun.", "Actually, blue.", "Ok.", *filler(3)))
+        self.assertEqual(shown(found), [(0, self.DOOR)])
+        said = chat("Hello there.", "The workshop door is amber.", "Actually, blue.", "Ok.", *filler(3))
+        self.assertEqual([index for index, _ in shown(recall("Is the workshop door amber?", said))], [1])  # not a claim of the user's
+
+    def test_a_correction_never_replaces_the_best_match_or_a_stronger_second(self):
+        found = recall(self.ASKED_DOOR, chat(self.DOOR, "Ok.", "Actually, blue.", "Ok.", "My workshop door is green.", "Ok.", *filler(3)))
+        self.assertEqual([index for index, _ in shown(found)], [0, 4])  # the latest of equal matches is best; it has no reply
+
+    def test_one_message_that_names_the_user_and_their_work_keeps_the_work_when_asked_for_both(self):
+        job = "I'm Ana and I work at Acme."
+        found = recall("What is my name and where do I work at Acme?", chat(job, "Hi.", *filler(3)))
+        self.assertEqual(shown(found), [(0, job)])
+        self.assertIn("I work at Acme", found.render()["content"])
+
+    def test_a_long_message_keeps_the_independently_matched_terms_when_it_is_clipped(self):
+        wind = "The weather report said more about rain and wind. "
+        for name_first, text in (
+            (True, "My name is Ana. " + wind * 80 + "I work at Acme."),
+            (False, "I work at Acme. " + wind * 80 + "My name is Ana."),
+            (True, "Call me Ana. " + wind * 80 + "I work at Acme."),
+        ):
+            with self.subTest(text=text[:30]):
+                found = recall("What is my name and where do I work at Acme?", chat(text, "Hi.", *filler(3)))
+                for limit in (RECALL_TOKENS, RECALL_SPAN_TOKENS + 40):
+                    message = found.render(limit)
+                    self.assertIsNotNone(message)
+                    self.assertIn("Acme", message["content"])
+                    self.assertLessEqual(message_cost(message), limit)
+
+    def test_name_evidence_made_up_from_the_users_words_never_takes_a_stronger_matched_span(self):
+        # "Call me Ana." matches no word of the question; the work message and its correction are what matched.
+        hidden = chat("I work at Acme.", "Ok.", "Actually, Zeta.", "Ok.", "Call me Ana.", "Hi Ana.", *filler(3))
+        found = recall("What is my name and where do I work at Acme?", hidden)
+        self.assertEqual([index for index, _ in shown(found)], [0, 2])
+        # With nothing matched on its own, the name evidence is the best match.
+        found = recall("What is my name?", chat("Call me Ana.", "Hi Ana.", *filler(3)))
+        self.assertEqual([index for index, _ in shown(found)], [0])
+
+    def test_wording_requests_drop_a_span_only_for_the_exact_message_from_the_same_speaker(self):
+        asked = "Quote my workshop door exactly."
+        hidden = chat(self.DOOR, "Ok.", *filler(3))
+        same = {"role": "user", "content": self.DOOR}
+        self.assertEqual(shown(recall(asked, hidden, visible=[same])), [])
+        for visible in (
+            {"role": "user", "content": "my workshop door is amber."},  # lowercase restatement
+            {"role": "user", "content": "The user said your workshop door is amber."},  # paraphrase around it
+            {"role": "user", "content": self.DOOR + " "},  # not byte-for-byte
+            {"role": "user", "content": "Notes: " + self.DOOR + " End."},  # contains it
+            {"role": "assistant", "content": self.DOOR},  # another speaker
+            {"role": "user", "content": self.DOOR[:-1]},
+        ):
+            with self.subTest(visible=visible):
+                self.assertEqual(shown(recall(asked, hidden, visible=[visible])), [(0, self.DOOR)])
+        self.assertEqual(shown(recall(asked, hidden, visible=[self.DOOR])), [(0, self.DOOR)])  # plain text has no speaker
+
+    def test_other_requests_still_drop_a_span_the_request_already_shows_in_other_case(self):
+        hidden = chat(self.DOOR, "Ok.", *filler(3))
+        found = recall(self.ASKED_DOOR, hidden, visible=[{"role": "system", "content": "The user said: my workshop door is amber."}])
+        self.assertEqual(shown(found), [])
+
+    def test_the_quote_knows_which_messages_it_holds(self):
+        found = find_recall(self.ASKED_DOOR, [(40, chat(self.DOOR, "Ok.", "Actually, blue.", "Ok.", *filler(3)))])
+        message = found.render()
+        self.assertIsInstance(message, recall_module.Quote)
+        self.assertEqual(message.indices, (40, 42))
+        self.assertEqual(found.stats.indices, [40, 42])
+        self.assertEqual(dict(message), {"role": "system", "content": message["content"]})  # a plain message to the model
+        self.assertEqual(json.loads(json.dumps(message)), dict(message))
+
+    def test_a_line_separator_inside_a_quoted_message_changes_nothing(self):
+        text = "My workshop door is amber." + chr(0x2028) + "She works nights." + chr(0x2029)
+        found = recall(self.ASKED_DOOR, chat(text, "Ok.", *filler(3)))
+        message = found.render()
+        self.assertEqual(message.indices, (0,))
+        self.assertIn(chr(0x2028), message["content"])
 
 
 if __name__ == "__main__":

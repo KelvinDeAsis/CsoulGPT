@@ -436,6 +436,9 @@ class Compaction:
     def recall(self, history, prompt, *, visible=(), start=None):
         """The Recall of hidden originals that answer the prompt, minus what the request already shows word for word.
 
+        visible are the messages the request sends (dicts with a role and content; plain texts also work, with no
+        speaker). When the prompt asks for the wording, only the same message from the same speaker counts as shown.
+
         The history from the floor on may be sent word for word, so it is never quoted. start is the first history
         message the request really sends (default: the floor, which is every message above it). A message below start
         is not sent: when the budget leaves some above the floor out they are hidden like the rest, so recall reads
