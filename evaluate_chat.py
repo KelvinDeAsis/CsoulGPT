@@ -3403,7 +3403,8 @@ def _recall_quoted(attempt, evidence):
     for message in attempt["request"] or ():
         if not _is_recall_message(message):
             continue
-        for line in message["content"].splitlines()[1:]:
+        # The formatter separates lines with "\n" only; splitlines() would also split inside a quote at U+2028.
+        for line in message["content"].split("\n")[1:]:
             if not line.startswith("{"):
                 continue
             try:
