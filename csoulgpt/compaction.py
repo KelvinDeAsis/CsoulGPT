@@ -395,6 +395,15 @@ class Stats:
     unsupported: list = field(default_factory=list)  # the items the check found missing, in order
 
 
+def _digest(messages):
+    """A short hash of the roles and the whole text of messages, so a changed message is never mistaken for the old one."""
+    digest = hashlib.blake2b(digest_size=16)
+    for message in messages:
+        text = message["content"].encode("utf-8", "surrogatepass")
+        digest.update(message["role"].encode("ascii", "replace") + b"\0" + len(text).to_bytes(8, "big") + text)
+    return digest.digest()
+
+
 @dataclass
 class Compaction:
     """The older part of a chat as the model gets it: summaries for chunks below covered_until.
@@ -428,11 +437,13 @@ class Compaction:
         """Whether exact recall was asked for and some original message is hidden from the model."""
         return self.recalling and (self.active or bool(self.prefix))
 
-    def recall(self, history, prompt, *, visible=()):
+    def recall(self, history, prompt, *, visible=(), start=None):
         """The Recall of hidden originals that answer the prompt, minus what the request already shows word for word.
 
-        The history from the floor on is sent word for word, so it is never quoted, but a correction or withdrawal in
-        it settles a hidden claim: a hidden claim it replaces or withdraws is not quoted.
+        The history from the floor on may be sent word for word, so it is never quoted, but a correction or
+        withdrawal in a message that is sent settles a hidden claim: a hidden claim it replaces or withdraws is not
+        quoted. start is the first history message the request really sends (default: the floor, which is every
+        message above it); a message below start is not sent, so it settles nothing.
 
         Pure apart from remembering the selection for this view: a turn builds its request more than once (excerpts,
         a retry without them), and every build asks the same question of the same messages.
@@ -440,12 +451,13 @@ class Compaction:
         if not self.recallable:
             return Recall()
         floor = self.floor(len(history))
+        sent = floor if start is None else min(max(start, floor), len(history))
         earlier = self.prefix[:max(0, self.base * 2 - self.prefix_start)]
         # The messages sent word for word after the hidden ones may correct or withdraw a hidden claim, so the
-        # selection is remembered for exactly those messages.
-        after = history[floor:]
+        # selection is remembered for exactly those messages, and for the whole of the hidden ones.
+        after = history[sent:]
         key = (
-            prompt, floor, len(earlier), history[0]["content"] if floor else "", history[floor - 1]["content"] if floor else "",
+            prompt, floor, sent, _digest(earlier), _digest(history[:floor]),
             tuple((message["role"], message["content"]) for message in after),
         )
         found = self._recalls.get(key)
@@ -454,7 +466,7 @@ class Compaction:
             if floor:
                 segments.append((self.base * 2, history[:floor]))
             found = self._recalls[key] = find_recall(
-                prompt, segments, after=[(self.base * 2 + floor, after)] if after else (), cancelled=self.cancelled,
+                prompt, segments, after=[(self.base * 2 + sent, after)] if after else (), cancelled=self.cancelled,
             )
         self.recall_stats = found.stats
         return found.without_visible(visible)

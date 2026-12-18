@@ -1733,5 +1733,88 @@ class RecallVisibleCorrectionTerminalTests(unittest.TestCase):
 
 
 
+class RecallDroppedCorrectionTests(unittest.TestCase):
+    """A correction only settles a hidden claim when the request really sends the correcting message."""
+
+    CORRECTION = "Actually, my sister lives in Porto now."
+
+    def setUp(self):
+        self.args = arguments()
+        self.history = recall_history(30)
+        self.view = prepare(self.history, 0, args=self.args, recall=True)
+        self.floor = self.view.floor(len(self.history))
+        self.assertGreater(self.floor, 0)
+
+    def corrected(self, pad):
+        """The history with the correction in the oldest message sent word for word, followed by `pad` characters."""
+        history = [dict(message) for message in self.history]
+        history[self.floor]["content"] = self.CORRECTION + " " + "lorem " * (pad // 6)
+        return history
+
+    def request(self, history, view=None):
+        return _build_messages(history, ASKED, 2048, None, model=MODEL, memory=view or self.view)
+
+    def sent(self, messages):
+        return any(self.CORRECTION in message["content"] for message in messages if message["role"] != "system")
+
+    def test_a_correction_the_budget_drops_does_not_hide_the_claim(self):
+        messages = self.request(self.corrected(400_000))  # far more than the context holds
+        self.assertFalse(self.sent(messages))
+        self.assertIn(FACT, quote_of(messages)["content"])
+
+    def test_a_correction_that_is_sent_still_settles_the_claim(self):
+        messages = self.request(self.corrected(0))
+        self.assertTrue(self.sent(messages))
+        self.assertIsNone(quote_of(messages))
+
+    def test_the_claim_is_quoted_exactly_when_its_correction_is_not_sent(self):
+        # Sweep the size of the correcting message across the point where the budget stops holding it.
+        outcomes = set()
+        for pad in range(0, 160_000, 4_000):
+            with self.subTest(pad=pad):
+                messages = self.request(self.corrected(pad))
+                quoted = quote_of(messages) is not None
+                outcomes.add(self.sent(messages))
+                self.assertEqual(quoted, not self.sent(messages))
+                self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+        self.assertEqual(outcomes, {True, False})  # the sweep did cross the boundary
+
+    def test_the_newest_exchange_is_always_sent(self):
+        history = self.corrected(400_000)
+        messages = self.request(history)
+        self.assertEqual([m for m in messages if m["role"] != "system"][-3:-1], history[-2:])
+
+
+class RecallCacheTests(unittest.TestCase):
+    """The selection remembered for a turn follows the whole of the hidden messages, not just their ends."""
+
+    def test_a_changed_interior_message_is_read_again(self):
+        args = arguments()
+        history = recall_history()
+        view = prepare(history, 0, args=args, recall=True)
+        floor = view.floor(len(history))
+        self.assertGreater(floor, 4)
+        first = view.recall(history, ASKED)
+        self.assertEqual([span.index for span in first.spans], [0])
+        changed = [dict(message) for message in history]
+        changed[2]["content"] = "Actually, my sister lives in Porto now."
+        second = view.recall(changed, ASKED)
+        self.assertEqual([span.index for span in second.spans], [2])
+        self.assertIn("Porto", second.spans[0].text)
+        self.assertEqual([span.index for span in view.recall(history, ASKED).spans], [0])
+
+    def test_a_changed_interior_prefix_message_is_read_again(self):
+        prefix = (
+            {"role": "user", "content": FACT}, {"role": "assistant", "content": "Lovely."},
+            {"role": "user", "content": "I also like tea."}, {"role": "assistant", "content": "Nice."},
+            {"role": "user", "content": "I like jam."}, {"role": "assistant", "content": "Nice."},
+        )
+        page = conversation_of(2)
+        view = Compaction(base=3, covered_until=3, prefix=prefix, recalling=True)
+        self.assertEqual([span.index for span in view.recall(page, ASKED).spans], [0])
+        view.prefix = (prefix[0], prefix[1], {"role": "user", "content": "My sister lives in Porto."}, *prefix[3:])
+        self.assertEqual([span.index for span in view.recall(page, ASKED).spans], [2])
+
+
 if __name__ == "__main__":
     unittest.main()

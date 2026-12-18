@@ -19,6 +19,7 @@ MAX_REPLY_TOKENS = 7168
 # Exact recall of earlier messages (recall.py): the rendered message and each quoted span are held to these sizes.
 RECALL_TOKENS = 512
 RECALL_SPAN_TOKENS = 256
+RECALL_PASSES = 3  # times the quote is worked out again when it pushes out an exchange its choice depended on
 
 
 MESSAGE_TOO_LONG = "That message is too long for the chat context. Shorten it and try again."
@@ -243,25 +244,46 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
             if record is not None:
                 remaining -= record_cost
                 recalled = [record]
-        found = memory.recall(history, prompt, visible=[message["content"] for message in [*recalled, *history[start:]]])
-        if found:
-            limit = min(RECALL_TOKENS, remaining)
-            quote = found.render(limit)
-            if quote is not None:
-                quote_cost = message_cost(quote)
-                if not reminded and needs_reminder([quote]):
-                    # Same as the record: the quote and the reminder it brings must fit together.
-                    quote = found.render(limit - message_cost(ENGLISH_REMINDER))
-                    if quote is not None:
-                        quote_cost = message_cost(quote)
-                        if needs_reminder([quote]):
-                            quote_cost += message_cost(ENGLISH_REMINDER)
-                            reminded = True
+        taken = start, remaining, reminded, list(recalled)
+
+        def settle(found):
+            """(recalled, start, remaining, reminded) when the quote of `found` (a Recall or None) is added to this request."""
+            quoted, left, again = list(taken[3]), taken[1], taken[2]
+            if found:
+                limit = min(RECALL_TOKENS, left)
+                quote = found.render(limit)
                 if quote is not None:
-                    remaining -= quote_cost
-                    recalled.append(quote)
-        if start == max(len(history) - 2, 0) or len(history) < 2:
-            start, remaining, reminded = _keep_exchanges(history, start, floor, remaining, reminded)
+                    quote_cost = message_cost(quote)
+                    if not again and needs_reminder([quote]):
+                        # Same as the record: the quote and the reminder it brings must fit together.
+                        quote = found.render(limit - message_cost(ENGLISH_REMINDER))
+                        if quote is not None:
+                            quote_cost = message_cost(quote)
+                            if needs_reminder([quote]):
+                                quote_cost += message_cost(ENGLISH_REMINDER)
+                                again = True
+                    if quote is not None:
+                        left -= quote_cost
+                        quoted.append(quote)
+            first = taken[0]
+            if first == max(len(history) - 2, 0) or len(history) < 2:
+                first, left, again = _keep_exchanges(history, first, floor, left, again)
+            return quoted, first, left, again
+
+        # A correction or withdrawal settles a hidden claim only when the request sends it word for word. Start from
+        # the most the request could send if nothing were quoted; if the quote takes room that pushes an exchange out,
+        # read the claims again against what is left, and give up to the newest exchange alone, which is always sent.
+        sent_from = settle(None)[1]
+        for _ in range(RECALL_PASSES):
+            found = memory.recall(history, prompt, visible=[m["content"] for m in [*taken[3], *history[sent_from:]]], start=sent_from)
+            result = settle(found)
+            if result[1] <= sent_from:
+                break
+            sent_from = result[1]
+        else:
+            found = memory.recall(history, prompt, visible=[m["content"] for m in [*taken[3], *history[taken[0]:]]], start=taken[0])
+            result = settle(found)
+        recalled, start, remaining, reminded = result
     else:
         start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded)
     if reminded:
