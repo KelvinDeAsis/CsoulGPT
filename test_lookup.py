@@ -6,6 +6,7 @@ No test reaches Ollama or a real knowledge pack: packs are built from a few made
 import io
 import json
 import os
+import threading
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ from local_chat import (
     system_prompt,
 )
 from test_knowledge import Embedder, TempDirectory, page, write_dump
-from test_local_chat import auto_arguments, chat_stream, ollama_replies, patched_connections, reasoning_only, reply, sent_body
+from test_local_chat import KEY, auto_arguments, chat_stream, ollama_replies, patched_connections, reasoning_only, reply, sent_body
 
 
 PAGES = (
@@ -184,7 +185,7 @@ class PackTestCase(TempDirectory):
     def arguments(self, prompt=None, **changes):
         return SimpleNamespace(**{
             "prompt": prompt, "model": DEFAULT_MODEL, "max_tokens": 256, "temperature": 0.7, "think": True,
-            "pack": self.pack, **changes,
+            "pack": self.pack, "api_key": KEY, "reply_slots": threading.BoundedSemaphore(2), **changes,
         })
 
     def found(self, question=QUESTION):
@@ -464,15 +465,16 @@ class BrowserLookupTests(PackTestCase):
         body = json.dumps({"prompt": QUESTION, "history": [], **payload}).encode()
         request = (
             "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: http://127.0.0.1:8000\r\n"
-            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+            f"X-CsoulGPT-Key: {KEY}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
         ).encode() + body
         with patch("browser_chat.stream_reply", side_effect=stream):
             headers, events = self.handle(request, self.arguments(**changes))
         self.assertIn("200 OK", headers)
         return [json.loads(line) for line in events.splitlines()], sent
 
-    def get(self, host="127.0.0.1:8000", **changes):
-        request = f"GET /api/knowledge HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+    def get(self, host="127.0.0.1:8000", key=True, **changes):
+        sent = f"X-CsoulGPT-Key: {KEY}\r\n" if key else ""
+        request = f"GET /api/knowledge HTTP/1.1\r\nHost: {host}\r\n{sent}\r\n".encode()
         return self.handle(request, self.arguments(**changes))
 
     def sources_event(self, found):
@@ -608,7 +610,7 @@ class BrowserLookupTests(PackTestCase):
         body = json.dumps({"prompt": QUESTION, "history": [], **payload}).encode()
         request = (
             "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: http://127.0.0.1:8000\r\n"
-            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+            f"X-CsoulGPT-Key: {KEY}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
         ).encode() + body
         with patch("browser_chat.stream_reply", side_effect=stream):
             _, events = self.handle(request, self.arguments(**changes))

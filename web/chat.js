@@ -1,5 +1,80 @@
 'use strict';
 
+const SESSION_KEY_STORAGE = 'csoulgpt.sessionKey';
+
+function validSessionKey(key) {
+  return typeof key === 'string' && /^[A-Za-z0-9_-]{20,100}$/.test(key) ? key : null;
+}
+
+function sessionKeyFromHash(hash) {
+  const keys = new URLSearchParams(hash.slice(1)).getAll('key');
+  return keys.length === 1 ? validSessionKey(keys[0]) : null;
+}
+
+function readSessionKey(location, history, getStorage) {
+  const {hash, pathname, search} = location;
+  const key = sessionKeyFromHash(hash);
+  if (hash) history.replaceState(null, '', pathname + search);
+  try {
+    if (key) getStorage().setItem(SESSION_KEY_STORAGE, key);
+    else if (!hash) return validSessionKey(getStorage().getItem(SESSION_KEY_STORAGE));
+  } catch {
+    // Keep the launch key in memory when the browser blocks storage.
+  }
+  return key;
+}
+
+// Added when the page cannot reach the server at all: after a restart it listens on a new address.
+const REOPEN_HINT = ' If you closed CsoulGPT, open it again from its window.';
+
+function isConnectionError(error) {
+  return /failed to fetch|networkerror|load failed|connection refused|econnrefused|fetch failed/i.test(error?.message ?? '') ||
+    error?.cause?.code === 'ECONNREFUSED';
+}
+
+function createApiSession(key, fetchRequest = globalThis.fetch, onSessionLost = () => {}) {
+  let sessionLost = !key;
+  let hasConnected = false;
+
+  function expireSession() {
+    if (sessionLost) return;
+    sessionLost = true;
+    onSessionLost();
+  }
+
+  async function apiFetch(path, options = {}) {
+    if (sessionLost) throw new Error('The CsoulGPT session has expired.');
+    const headers = new Headers(options.headers);
+    headers.set('X-CsoulGPT-Key', key);
+    const request = {...options, headers, redirect: 'error'};
+    if ((options.method ?? 'GET').toUpperCase() === 'GET') request.cache = 'no-store';
+    let response;
+    try {
+      response = await fetchRequest(path, request);
+    } catch (error) {
+      // A refused connection can be a brief outage, so it never expires the page; only a refused key (403) does.
+      if (hasConnected && !options.signal?.aborted && isConnectionError(error) && path !== '/api/knowledge') {
+        await checkConnection();
+      }
+      throw error;
+    }
+    if (response.status === 403) expireSession();
+    else if (response.ok) hasConnected = true;
+    return response;
+  }
+
+  async function checkConnection() {
+    if (!hasConnected || sessionLost) return;
+    try {
+      await apiFetch('/api/knowledge', {signal: AbortSignal.timeout(5000)});
+    } catch {
+      // apiFetch handles session loss. Other probe failures leave the session usable.
+    }
+  }
+
+  return {apiFetch, checkConnection, get sessionLost() { return sessionLost; }};
+}
+
 function clipTitle(prompt, segmenter = titleSegmenter) {
   const title = prompt.replace(/\s+/g, ' ');
   const units = segmenter ? segmenter.segment(title) : title;
@@ -212,6 +287,7 @@ function matchingSavedTurn(saved, turn, revision) {
 
 if (typeof module !== 'undefined') {
   module.exports = {
+    sessionKeyFromHash, readSessionKey, createApiSession,
     buildRequestBody, busyStatus, clipTitle, newChatId, HISTORY_CAP_BYTES, mergeChatRows,
     chatRowLabels, reconstructSavedTurns, isCurrentSavedSelection, isSavedChatDetail,
     buildTurnRequest, isSavedCutoff, captureConflict, restoreSavedChat, matchingSavedTurn, savedTurnIsBehind,
@@ -219,6 +295,9 @@ if (typeof module !== 'undefined') {
 } else startChat();
 
 function startChat() {
+  const key = readSessionKey(location, history, () => sessionStorage);
+  const apiSession = createApiSession(key, fetch, render);
+  const {apiFetch, checkConnection} = apiSession;
   const chatList = document.querySelector('#chat-list');
   const listStatus = document.querySelector('#history-status');
   const listRetry = document.querySelector('#history-retry');
@@ -231,6 +310,7 @@ function startChat() {
   const lookupButton = document.querySelector('#lookup');
   const send = document.querySelector('.send');
   const status = document.querySelector('#status-text');
+  const sessionBanner = document.querySelector('#session-banner');
   const detailRetry = document.querySelector('#detail-retry');
   const conflictPanel = document.querySelector('#conflict-panel');
   const reloadChat = document.querySelector('#reload-chat');
@@ -271,10 +351,10 @@ function startChat() {
     active = chat;
     openedTitle = title;
     input.value = chat.draft;
-    unsavedExchange.open = false;
+    unsavedExchange.open = apiSession.sessionLost && Boolean(chat.recovery);
     hideSidebar();
     render();
-    if (chat.conflict && !chat.reloading) reloadChat.focus();
+    if (chat.conflict && !reloadChat.disabled) reloadChat.focus();
     else if (title || chat.readOnly) {
       thread.focus({preventScroll: true});
       scroll.scrollTop = chat.readOnly ? 0 : scroll.scrollHeight;
@@ -299,6 +379,7 @@ function startChat() {
       button.type = 'button';
       button.dataset.chatId = row.id;
       button.textContent = title;
+      button.disabled = apiSession.sessionLost && !row.chat;
       if (row.id === active.savedId) button.setAttribute('aria-current', 'true');
       button.addEventListener('click', () => {
         if (row.chat) selectChat(row.chat, title);
@@ -312,13 +393,15 @@ function startChat() {
   }
 
   async function loadSavedChats() {
-    if (listLoading) return;
+    if (apiSession.sessionLost || listLoading) return;
     listLoading = true;
     listStatus.textContent = 'Loading saved chats…';
+    let response;
     try {
-      const response = await fetch('/api/chats');
+      response = await apiFetch('/api/chats');
       if (!response.ok) throw new Error();
       const {saving, chats, problem, skipped} = await response.json();
+      if (apiSession.sessionLost) return;
       if (typeof saving !== 'boolean' || !Array.isArray(chats)) throw new Error();
       savingEnabled = saving;
       savedRows = saving && !problem ? chats : [];
@@ -328,15 +411,20 @@ function startChat() {
       listRetry.hidden = !saving || problem !== 'unreadable';
       listSkipped.textContent = saving && skipped > 0 ? `${skipped} saved files could not be read.` : '';
       renderSidebar();
-    } catch {
-      listStatus.textContent = 'Saved chats could not be loaded. Try again.';
-      listRetry.hidden = false;
+    } catch (error) {
+      if (response && isConnectionError(error)) await checkConnection();
+      if (!apiSession.sessionLost) {
+        listStatus.textContent = 'Saved chats could not be loaded. Try again.' + (isConnectionError(error) ? REOPEN_HINT : '');
+        listRetry.hidden = false;
+      }
     } finally {
       listLoading = false;
+      if (apiSession.sessionLost) listStatus.textContent = '';
     }
   }
 
   function openSavedChat(row) {
+    if (apiSession.sessionLost) return;
     const chat = {
       ...newChat(row.id), title: row.title, readOnly: true,
     };
@@ -345,7 +433,7 @@ function startChat() {
   }
 
   async function fetchSavedChat(id, signal) {
-    const response = await fetch('/api/chats/' + encodeURIComponent(id), {signal, cache: 'no-store'});
+    const response = await apiFetch('/api/chats/' + encodeURIComponent(id), {signal});
     if (response.status === 404) return null;
     if (!response.ok) throw new Error();
     const saved = await response.json();
@@ -354,7 +442,7 @@ function startChat() {
   }
 
   async function loadChatDetail(chat) {
-    if (chat.reloading) return;
+    if (apiSession.sessionLost || chat.reloading) return;
     const token = selection;
     const isCurrent = () => isCurrentSavedSelection(token, selection, active, chat);
     const recovering = Boolean(chat.conflict);
@@ -364,7 +452,7 @@ function startChat() {
     syncComposer();
     try {
       const saved = await fetchSavedChat(chat.savedId);
-      if (!isCurrent()) return;
+      if (apiSession.sessionLost || !isCurrent()) return;
       if (!saved) {
         if (recovering) chat.conflict = missing;
         else {
@@ -380,18 +468,19 @@ function startChat() {
       render();
       scroll.scrollTop = recovering ? scroll.scrollHeight : 0;
       if (recovering) input.focus();
-    } catch {
-      if (!isCurrent()) return;
-      if (recovering) chat.conflict = 'This chat could not be reloaded. Try again.';
+    } catch (error) {
+      if (apiSession.sessionLost || !isCurrent()) return;
+      const hint = isConnectionError(error) ? REOPEN_HINT : '';
+      if (recovering) chat.conflict = 'This chat could not be reloaded. Try again.' + hint;
       else {
-        chat.historyStatus = 'This saved chat could not be read. Try again.';
+        chat.historyStatus = 'This saved chat could not be read. Try again.' + hint;
         chat.historyRetry = true;
       }
     } finally {
       chat.reloading = false;
       if (active === chat) {
         syncComposer();
-        if (recovering && isCurrent() && chat.conflict && document.activeElement === document.body) reloadChat.focus();
+        if (recovering && isCurrent() && chat.conflict && !reloadChat.disabled && document.activeElement === document.body) reloadChat.focus();
       }
     }
   }
@@ -559,11 +648,11 @@ function startChat() {
           note.lang = 'en';
           note.textContent = 'This answer was cut off when it was saved.';
           reply.append(note);
-          if (!chat.conflict && isSavedCutoff(turn, last)) {
+          if (!apiSession.sessionLost && !chat.conflict && isSavedCutoff(turn, last)) {
             reply.append(messageAction('Finish this answer', () => sendTurn('Continue your previous answer.', false)));
           }
         }
-        if (!turn.saved && !chat.conflict && turn === last && (turn.truncated || turn.stopped || turn.error)) {
+        if (!apiSession.sessionLost && !turn.saved && !chat.conflict && turn === last && (turn.truncated || turn.stopped || turn.error)) {
           const retry = turn.error || !turn.answer;
           reply.append(messageAction(retry ? 'Retry' : 'Continue', () => requestReply(chat, turn)));
         }
@@ -576,22 +665,28 @@ function startChat() {
   function syncComposer() {
     const last = active.turns.at(-1);
     const blocked = active.readOnly || Boolean(active.conflict);
-    input.disabled = blocked;
+    const {sessionLost} = apiSession;
+    sessionBanner.hidden = !sessionLost;
+    input.disabled = blocked && !sessionLost;
+    input.readOnly = sessionLost;
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight + 1, 150) + 'px';
     const hasDraft = Boolean(active.draft.trim());
-    send.disabled = blocked || Boolean(last?.reconciling) || (!active.busy && !hasDraft);
-    lookupButton.disabled = blocked || !lookupAvailable || active.busy || !hasDraft;
+    send.disabled = sessionLost || blocked || Boolean(last?.reconciling) || (!active.busy && !hasDraft);
+    lookupButton.disabled = sessionLost || blocked || !lookupAvailable || active.busy || !hasDraft;
     send.classList.toggle('stop', active.busy);
     send.setAttribute('aria-label', active.busy ? 'Stop reply' : 'Send message');
+    listRetry.disabled = sessionLost;
     detailRetry.hidden = !active.historyRetry;
-    detailRetry.disabled = active.reloading;
+    detailRetry.disabled = sessionLost || active.reloading;
     conflictPanel.hidden = !active.recovery;
     reloadChat.hidden = !active.conflict;
-    reloadChat.disabled = active.reloading;
+    reloadChat.disabled = sessionLost || active.reloading;
     copyText.hidden = !active.copyText;
     if (copyText.value !== (active.copyText || '')) copyText.value = active.copyText || '';
-    unsavedExchange.hidden = !active.recovery || Boolean(active.conflict);
+    const hideRecovery = !active.recovery || (Boolean(active.conflict) && !sessionLost);
+    if (sessionLost && !hideRecovery && unsavedExchange.hidden) unsavedExchange.open = true;
+    unsavedExchange.hidden = hideRecovery;
     unsavedPrompt.textContent = unsavedExchange.hidden ? '' : active.recovery.prompt;
     unsavedAnswer.textContent = unsavedExchange.hidden ? '' : active.recovery.answer;
     unsavedAnswer.hidden = !active.recovery?.answer;
@@ -601,7 +696,7 @@ function startChat() {
         (last?.stopped ? 'Reply stopped.' : !last?.saved && last?.truncated ? 'Reply reached the token limit.' : '');
     const announcement = openedTitle ? 'Opened chat: ' + openedTitle : '';
     const mainStatus = active.reloading ? 'Loading saved chat…' : active.conflict || active.historyStatus;
-    const message = [mainStatus || announcement, mainStatus ? '' : replyStatus, last?.saveUnconfirmed, active.copyStatus]
+    const message = [mainStatus || announcement, mainStatus || sessionLost ? '' : replyStatus, last?.saveUnconfirmed, active.copyStatus]
       .filter(Boolean).join(' ');
     if (status.textContent !== message) status.textContent = message;
   }
@@ -617,7 +712,7 @@ function startChat() {
   }
 
   async function requestReply(chat, turn) {
-    if (turn.saved || chat.readOnly || chat.busy || chat.conflict) return;
+    if (apiSession.sessionLost || turn.saved || chat.readOnly || chat.busy || chat.conflict) return;
     if (active === chat) openedTitle = '';
     chat.busy = true;
     const controller = new AbortController();
@@ -638,18 +733,20 @@ function startChat() {
 
     let checkSave = false;
     let conflicted = false;
+    let streamStarted = false;
     try {
       const body = buildTurnRequest(chat, turn);
       checkSave = true;
-      const response = await fetch('/api/chat', {
+      const response = await apiFetch('/api/chat', {
         method: 'POST',
         signal: controller.signal,
         headers: {'Content-Type': 'application/json'},
         body,
       });
       if (!response.ok) checkSave = false;
-      if (!response.ok || !response.body) throw new Error('Could not connect to CsoulGPT. Try again.');
+      if (!response.ok || !response.body) throw new Error('Could not connect to CsoulGPT. If you closed it, open it again from its window, then try again.');
       const reader = response.body.getReader();
+      streamStarted = true;
       const decoder = new TextDecoder();
       let buffer = '';
       let finished = false;
@@ -683,7 +780,7 @@ function startChat() {
               turn.truncated = Boolean(event.truncated);
               if (typeof event.chat === 'string') chat.savedId = event.chat;
               if (typeof event.revision === 'string') chat.revision = event.revision;
-              chat.recovery = null;  // the saved chat now holds what was recovered, or the person sent something new
+              if (!apiSession.sessionLost) chat.recovery = null;
               chat.updated = new Date().toISOString();
               finished = true;
               break;
@@ -711,13 +808,14 @@ function startChat() {
       if (!finished) throw new Error('The reply was interrupted. Try again.');
     } catch (error) {
       if (conflicted) Object.assign(chat, captureConflict(turn, chat.draft, chat.recovery, chat.turns.filter(item => typeof item.historyAnswer !== 'string')));
-      if (checkSave && savingEnabled && chat.savedId && turn.id) {
+      if (checkSave && streamStarted && !controller.signal.aborted) await checkConnection();
+      if (!apiSession.sessionLost && checkSave && savingEnabled && chat.savedId && turn.id) {
         turn.reconciling = true;
         if (active === chat) syncComposer();
         try {
           const saved = await fetchSavedChat(chat.savedId, AbortSignal.timeout(5000));
           const match = saved && matchingSavedTurn(saved, turn, chat.revision);
-          if (match) {
+          if (match && !apiSession.sessionLost) {
             turn.answer = turn.historyAnswer = match.answer;
             turn.truncated = match.truncated;
             turn.unsaved = '';
@@ -744,7 +842,7 @@ function startChat() {
         }
       } else {
         if (turn.stream.trim()) turn.unsaved = turn.stream.trim();
-        turn.error = chat.conflict || (error.message === 'Failed to fetch' ? 'Could not connect to CsoulGPT. Try again.' : error.message);
+        turn.error = chat.conflict || (isConnectionError(error) ? 'Could not connect to CsoulGPT. If you closed it, open it again from its window, then try again.' : error.message);
       }
     } finally {
       turn.stream = '';
@@ -753,7 +851,7 @@ function startChat() {
       chat.busy = false;
       if (active === chat) {
         render();
-        if (chat.conflict) reloadChat.focus();
+        if (chat.conflict && !reloadChat.disabled) reloadChat.focus();
         else input.focus();
       } else renderSidebar();
     }
@@ -789,7 +887,7 @@ function startChat() {
   }
 
   function sendTurn(prompt, lookup, consumesDraft = false) {
-    if (active.readOnly || active.busy || active.conflict) return;
+    if (apiSession.sessionLost || active.readOnly || active.busy || active.conflict) return;
     liveChats.add(active);
     active.updated = new Date().toISOString();
     const turn = {
@@ -811,9 +909,10 @@ function startChat() {
   });
 
   async function checkKnowledge() {
+    if (apiSession.sessionLost) return;
     const unavailable = 'Offline lookup is unavailable.';
     try {
-      const response = await fetch('/api/knowledge');
+      const response = await apiFetch('/api/knowledge');
       if (!response.ok) throw new Error(unavailable);
       const {available, message} = await response.json();
       lookupAvailable = available === true;

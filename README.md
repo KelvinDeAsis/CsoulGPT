@@ -116,6 +116,8 @@ Clone this repository and open PowerShell in the `CsoulGPT` folder.
 
 The launcher checks Python, Ollama, and the model, then starts the local server and opens the browser. To chat in the terminal instead, run `python .\main.py chat`. Every browser feature and command-line option is described in [docs/usage.md](docs/usage.md).
 
+The launcher opens the browser page with a private key that stays in the tab when you refresh. After you close the server, open CsoulGPT again from its window or launcher. Other programs on your PC need the key to read chats through the app. CsoulGPT can stream up to two replies at once. To view saved terminal chats, use the `chats` command.
+
 ## Offline knowledge
 
 The optional pack lets CsoulGPT look up recent events and obscure facts from a local copy of Simple English Wikipedia. Normal chat is the default and works without a pack. Lookup never downloads anything at runtime. Results depend on the dump date and the articles the search finds.
@@ -140,7 +142,7 @@ In the browser, select **Look it up** beside Send. In the terminal, type `/looku
 Terminal and browser chats are saved as small JSON files in `chats/` next to the app. Git ignores the folder, and the files never leave the computer.
 
 - Each file holds the messages with their timestamps, the model and the settings. Each of your messages also records whether it was a lookup.
-- Reopen and continue browser chats from the sidebar after a refresh or restart. Terminal chats are available through the CLI.
+- Reopen and continue saved browser chats from the sidebar.
 - **Finish this answer** sends a follow-up from a reopened cut-off reply and keeps the original answer in the chat.
 - If the saved chat changed, use **Copy my message** to recover your prompt and draft. **Reload this chat** loads the saved messages and keeps your draft in the composer.
 - Each installation uses its own chat folder by default. Use `CSOULGPT_CHATS` or `--chats PATH` to choose a folder. `--no-save` turns saving off for a session.

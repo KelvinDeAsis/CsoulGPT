@@ -1758,6 +1758,26 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(len(saved[0]["messages"]), 6)
                 self.assertIsNotNone(traces[-1].first_text)
 
+    def test_the_browser_driver_starts_its_server_with_a_key_and_sends_it(self):
+        import hmac
+
+        import browser_chat
+
+        compared = []
+        real = hmac.compare_digest  # captured first: patching browser_chat.hmac patches the module itself
+
+        def spy(sent, expected):
+            compared.append((sent, expected))
+            return real(sent, expected)
+
+        steps = [Step("say", "hi im kelvin", "Hi Kelvin, nice to meet you."), Step("say", "write an essay", "An essay.")]
+        with unittest.mock.patch.object(browser_chat.hmac, "compare_digest", side_effect=spy):
+            traces, saved = drive_browser(PHASE2_ARGS, [steps], FakeLive(says_your_name))
+        self.assertEqual([trace.failure for trace in traces], [None, None])  # no 403, so the key was accepted
+        self.assertEqual(len(compared), 2)
+        self.assertTrue(all(sent == expected and len(expected) >= 32 for sent, expected in compared))
+        self.assertEqual(len({expected for _, expected in compared}), 1)  # one key for the whole run
+
     def test_a_shortcut_is_reported_and_saved_once(self):
         for client in self.clients:
             with self.subTest(client=client):
