@@ -477,16 +477,29 @@ def _check(chat, chat_id):
         raise ChatStoreError(f"Saved chat {chat_id} is damaged.")
 
 
+def _stamp_of(status):
+    return status.st_size, status.st_mtime_ns, status.st_ino, status.st_dev
+
+
 def stamp(directory, chat_id):
     """(size, modification time, file identity) of a saved chat's file, or None when it is gone.
 
     A cheap way to see that the file is still the one that was read: every save and delete replaces the file.
     """
     try:
-        status = _path(directory, chat_id).stat()
+        return _stamp_of(_path(directory, chat_id).stat())
     except OSError:
         return None
-    return status.st_size, status.st_mtime_ns, status.st_ino, status.st_dev
+
+
+class LoadedChat(dict):
+    """A saved chat as load_chat() read it: an ordinary chat that also holds the stamp of the very file it came from.
+
+    The stamp is taken from the open file, not from a second look at its path, so a path that cannot be examined later
+    cannot leave a chat without one. It is not part of the chat and is never saved.
+    """
+
+    stamp = None
 
 
 def load_chat(directory, chat_id):
@@ -495,8 +508,9 @@ def load_chat(directory, chat_id):
         for attempt in range(REPLACE_TRIES):
             try:
                 with open(path, encoding="utf-8") as file:
-                    # The size of the file just opened, so the check and the read are about the same file.
-                    if os.fstat(file.fileno()).st_size > MAX_CHAT_BYTES:
+                    # The size of the file just opened, so the check, the stamp and the read are about the same file.
+                    status = os.fstat(file.fileno())
+                    if status.st_size > MAX_CHAT_BYTES:
                         raise ChatTooLarge(
                             f"Saved chat {chat_id} is too large to open: it is over {MAX_CHAT_BYTES // (1024 * 1024)} MiB."
                         )
@@ -515,7 +529,9 @@ def load_chat(directory, chat_id):
     if isinstance(chat, dict) and chat.get("format") == FORMAT and chat.get("deleted") is True:
         raise ChatDeleted(f"Saved chat {chat_id} was deleted.")
     _check(chat, chat_id)
-    return chat
+    loaded = LoadedChat(chat)
+    loaded.stamp = _stamp_of(status)
+    return loaded
 
 
 SUMMARY_KEY = re.compile(r"[0-9a-f]{64}")

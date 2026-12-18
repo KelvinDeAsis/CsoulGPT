@@ -40,6 +40,7 @@ KEY_FORMAT = re.compile(r"[A-Za-z0-9_-]{43}")  # exactly what secrets.token_urls
 REPLY_SLOTS = 2  # replies that may stream at once, across every tab
 BUSY = "CsoulGPT is already answering in two other tabs. Wait for one to finish, then try again."
 CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+SAVED_COPY_CHANGED = "This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting."
 
 
 class ChatConflict(ChatError):
@@ -56,8 +57,8 @@ class Turn(NamedTuple):
 
     partial is the cut-off reply being continued, if any. revision is the saved state the page
     based its request on, or None for a new chat. summaries are pending compaction entries. stamp is set when the
-    request quotes from the saved copy (chat_store.stamp of the file that was checked), to see before the model is
-    asked that it was not deleted or replaced meanwhile.
+    request quotes from the saved copy: the stamp of the file that was read, taken from its own handle (LoadedChat),
+    to see before every request to the model that the file was not deleted or replaced meanwhile.
     """
 
     chat: str | None
@@ -235,13 +236,14 @@ class ChatHandler(BaseHTTPRequestHandler):
         else:
             if saved["source"] == "browser" and turn.revision == chat_store.revision(saved):
                 return saved
-        raise ChatConflict("This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting.")
+        raise ChatConflict(SAVED_COPY_CHANGED)
 
     def check_still_saved(self, turn):
-        """Refuse to ask the model with text quoted from a saved copy that was deleted or replaced while this request was
-        being prepared (summaries can take a long while): the page is told, as for any other change of the saved chat."""
+        """Refuse to ask the model with text quoted from a saved copy that was deleted or replaced since it was read
+        (summaries can take a long while): the page is told, as for any other change of the saved chat. A copy whose
+        stamp cannot be read now counts as changed."""
         if turn.stamp is not None and chat_store.stamp(self.saving_to(), turn.chat) != turn.stamp:
-            raise ChatConflict("This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting.")
+            raise ChatConflict(SAVED_COPY_CHANGED)
 
     def save_turn(self, turn, reply, truncated):
         """Save a finished turn against the checked revision and return the new revision."""
@@ -348,7 +350,6 @@ class ChatHandler(BaseHTTPRequestHandler):
         if self.saving_to() is not None and chat_id is not None:
             if "revision" not in request or turn_id is None:
                 raise ChatConflict("Refresh CsoulGPT before sending from this page.")
-            before = chat_store.stamp(self.saving_to(), chat_id) if offset else None
             saved = self.checked_chat(turn)
             expected = []
             if saved is not None:
@@ -364,7 +365,12 @@ class ChatHandler(BaseHTTPRequestHandler):
             # continued begins, so that turn is never quoted. No other chat or file is read for it.
             prefix = expected[:offset]
             if prefix:
-                turn = turn._replace(stamp=before)
+                # The stamp of the file that was read, taken from that file's own handle. Without one nothing can show
+                # later that the copy quoted from is still the saved one, so the request is refused.
+                stamp = getattr(saved, "stamp", None)
+                if stamp is None:
+                    raise ChatConflict(SAVED_COPY_CHANGED)
+                turn = turn._replace(stamp=stamp)
         if incomplete is None and not looking:
             # The user's words in this page's chat, and no other: a different chat starts with an empty history.
             # With older messages left out of the history, the name may be among them, so "unknown" is not claimed.
@@ -447,17 +453,29 @@ class ChatHandler(BaseHTTPRequestHandler):
                     event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 has_text = False
                 chunks = []
+                unchecked = [True]  # whether the next request to the model has not yet had its look at the saved copy
 
                 def whole_reply():  # the browser joins a continuation to the text it had with a newline
                     text = "".join(chunks).strip()
                     return f"{turn.partial}\n{text}" if turn.partial is not None else text
 
                 def on_retry(outcome):
+                    unchecked[0] = True  # a retry is a new request to the model, with the same quoted text
                     if outcome == EXCERPTS_LACKING:  # nothing was shown yet, so the reply's note changes
                         event(sources=[], note=sources_note([]), without_excerpts=True)
 
+                def cancelled():
+                    """The stop flag, which the model call asks right before it sends each request: the first ask of every
+                    request also sees that the saved copy quoted from is still the one that was read."""
+                    if self.client_gone():
+                        return True
+                    if unchecked[0]:
+                        unchecked[0] = False
+                        self.check_still_saved(turn)
+                    return False
+
                 reply = stream_reply(
-                    self.args, messages, cancelled=self.client_gone, previous=previous, on_retry=on_retry,
+                    self.args, messages, cancelled=cancelled, previous=previous, on_retry=on_retry,
                     without_excerpts=without_excerpts,
                 )
                 truncated = False

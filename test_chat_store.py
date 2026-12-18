@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import chat_store
 from chat_store import ChatStoreError
-from csoulgpt import compaction
+from csoulgpt import compaction, replies
 from local_chat import (
     ChatError, DEFAULT_MODEL, ENGLISH_ONLY, ENGLISH_REMINDER, ENGLISH_RULE, MEMORY_HEADER, ReplyTruncated, SummaryCache,
     chat, chat_messages, system_prompt,
@@ -2798,6 +2798,166 @@ class BrowserRecallTests(TempDirTests):
             events, calls, _ = self.send(payload)
         self.assertEqual(len(calls), 1)  # nothing saved was quoted, so the model may be asked; the save then conflicts
         self.assertIn("error", events[-1])
+
+    # The stamp comes from the file that was read, and is looked at again before every request to the model.
+
+    def real_attempt(self, change, script):
+        """A stand-in for one request to the model that, like the real one, asks the stop flag right before it sends.
+
+        `change` runs once, in the first attempt, in the time between the last check and that ask. script is called with
+        the attempt number and returns the outcome of the attempt ("ok" text, or a retry reason).
+        """
+        sent = []
+
+        def attempt(args, messages, num_predict, cancelled=None):
+            if not sent:
+                change()
+            replies._check_cancelled(cancelled)  # what the real attempt does just before connection.request
+            sent.append(messages)
+            outcome = script(len(sent))
+            if outcome is None:
+                yield "ok"
+            return outcome
+
+        return sent, patch("csoulgpt.replies._stream_attempt", side_effect=attempt)
+
+    def go(self, payload, args=None):
+        status, _, content = self.request("POST", "/api/chat", payload, args or self.recalling())
+        self.assertEqual(status, 200)
+        return [json.loads(line) for line in content.splitlines()]
+
+    def test_a_loaded_chat_carries_the_stamp_of_the_file_it_was_read_from(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=3, size=200)
+        loaded = chat_store.load_chat(self.dir, saved["id"])
+        self.assertEqual(loaded.stamp, chat_store.stamp(self.dir, saved["id"]))
+        self.assertEqual(loaded, saved)  # still an ordinary chat in every other way
+        with patch("chat_store.stamp", return_value=None):  # a failing separate stat changes nothing about what was read
+            self.assertEqual(chat_store.load_chat(self.dir, saved["id"]).stamp, loaded.stamp)
+        self.assertEqual(json.loads(json.dumps(loaded)), saved)
+
+    def test_the_stamp_is_the_one_fstat_of_the_open_file_read(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=3, size=200)
+        with patch("chat_store.os.fstat", wraps=os.fstat) as fstat, patch.object(Path, "stat", side_effect=OSError("no stat")):
+            loaded = chat_store.load_chat(self.dir, saved["id"])
+        self.assertIsNotNone(loaded.stamp)
+        self.assertEqual(fstat.call_count, 1)  # the size check and the stamp are one look at the same handle
+
+    def test_a_stamp_that_cannot_be_read_refuses_the_request_with_the_conflict_error(self):
+        saved = self.seed(self.FACT, "Noted.")
+        with patch("browser_chat.chat_store.stamp", return_value=None):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertTrue(events[-1]["conflict"])
+
+    def test_a_chat_without_a_readable_stamp_is_a_conflict_before_anything_is_prepared(self):
+        saved = self.seed(self.FACT, "Noted.")
+        real = chat_store.load_chat
+
+        def without_stamp(directory, chat_id):
+            return dict(real(directory, chat_id))  # a plain dict: no stamp
+
+        with patch("chat_store.load_chat", side_effect=without_stamp), patch("browser_chat.compaction.prepare", side_effect=AssertionError):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_a_failed_separate_stat_cannot_switch_the_recheck_off(self):
+        saved = self.seed(self.FACT, "Noted.")
+        real = chat_store.stamp
+        looks = []  # the first look at the file by its path fails; the later ones work
+
+        def stamp(directory, chat_id):
+            looks.append(1)
+            return None if len(looks) == 1 else real(directory, chat_id)
+
+        with patch("browser_chat.chat_store.stamp", side_effect=stamp), self.mid_prepare(lambda: chat_store.delete_chat(self.dir, saved["id"])):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_a_change_between_the_last_check_and_the_request_is_refused(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            newer = chat_store.load_chat(self.dir, saved["id"])
+            chat_store.add_turn(newer, "Forget my sister.", "Done.")
+            chat_store.save_chat(self.dir, newer, written=True)
+
+        sent, patched = self.real_attempt(update, lambda number: None)
+        with patched:
+            events = self.go(payload)
+        self.assertEqual(sent, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"][-2]["content"], "Forget my sister.")
+
+    def test_a_change_between_the_last_check_and_the_request_by_a_delete_is_refused(self):
+        saved = self.seed(self.FACT, "Noted.")
+        sent, patched = self.real_attempt(lambda: chat_store.delete_chat(self.dir, saved["id"]), lambda number: None)
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED))
+        self.assertEqual(sent, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_an_unchanged_chat_sends_one_request_and_a_retry_sends_a_second(self):
+        saved = self.seed(self.FACT, "Noted.")
+        sent, patched = self.real_attempt(lambda: None, lambda number: replies.REASONING_ONLY if number == 1 else None)
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED))
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(events[-1].get("done"), events)
+        for messages in sent:
+            self.assertEqual(self.quoted(messages), [(0, self.FACT)])
+
+    def test_a_retry_is_checked_before_it_is_sent_too(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            pass
+
+        def script(number):
+            if number == 1:  # the first attempt had no visible text; while it ended the chat was deleted
+                chat_store.delete_chat(self.dir, saved["id"])
+                return replies.REASONING_ONLY
+            return None
+
+        sent, patched = self.real_attempt(update, script)
+        with patched:
+            events = self.go(payload)
+        self.assertEqual(len(sent), 1)  # the retry was never sent
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertEqual(events[-1]["conflict"], True)
+
+    def test_an_excerpts_retry_is_checked_before_it_is_sent_too(self):
+        import knowledge
+
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        payload = self.payload(saved, self.ASKED, offset=2, lookup=True)
+        passage = knowledge.Passage("Book", "", "Lisbon is the capital of Portugal.", 1.0)
+
+        def script(number):
+            if number == 1:
+                chat_store.delete_chat(self.dir, saved["id"])
+                return replies.EXCERPTS_LACKING
+            return None
+
+        sent, patched = self.real_attempt(lambda: None, script)
+        with patched, patch("browser_chat.lookup", return_value=[passage]):
+            events = self.go(payload)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_a_request_with_nothing_quoted_from_disk_is_not_checked_at_every_attempt(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
+        payload = self.payload(saved, "Tell me about gardens.", offset=0)
+        with patch("browser_chat.chat_store.stamp", side_effect=AssertionError("no stamp is needed")):
+            sent, patched = self.real_attempt(lambda: None, lambda number: replies.REASONING_ONLY if number == 1 else None)
+            with patched:
+                events = self.go(payload)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(events[-1].get("done"), events)
 
     # Requests that must not change.
 
