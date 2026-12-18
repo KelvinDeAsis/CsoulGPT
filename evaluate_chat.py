@@ -1074,7 +1074,7 @@ def run_compact_recall(
                             "dispatched": False,
                         }
                     answer = "".join(stream(options, messages, previous=history[-1]["content"])).strip()
-                    if attempt in record.recall:
+                    if record.recall.get(attempt) is not None:
                         # Built is not sent: only a request the model answered counts as having carried the quote.
                         record.recall[attempt]["dispatched"] = True
                     if not answer:
