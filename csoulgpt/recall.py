@@ -24,7 +24,7 @@ import unicodedata
 from .errors import ReplyCancelled
 from .language import (
     _BLOCKQUOTE, _HYPOTHETICAL, _INSTRUCTED, _QUESTION, _SETS_UP_PRETENDING, _blank_code, _introduces_paste, _lines,
-    _quoted_mask,
+    _UNSURE, _quoted_mask, speaker,
 )
 from .prompts import RECALL_SPAN_TOKENS, RECALL_TOKENS, message_cost
 
@@ -117,7 +117,7 @@ _NOT_ABOUT_ME = frozenset("remind tell show give let help get send find read say
 # "What did you tell me about X": the answer is in the assistant's own words, even though the question says "me".
 _ASSISTANT_WORDING = re.compile(
     r"\byou\b.{0,40}\b(?:said|say|told|tell|gave|give|suggested|suggest|recommended|recommend|answered|replied|wrote|"
-    r"mentioned|explained|called|named|described)\b|\b(?:your|the assistant['’]?s?)\s+(?:last\s+|previous\s+|earlier\s+)?"
+    r"mentioned|explained|described)\b|\b(?:your|the assistant['’]?s?)\s+(?:last\s+|previous\s+|earlier\s+)?"
     r"(?:answer|reply|response|suggestion|recommendation|message|advice)\b",
     re.IGNORECASE,
 )
@@ -250,7 +250,8 @@ class Recall:
             if room < MIN_SPAN_TOKENS:
                 spans.pop(0)
                 continue
-            spans[spans.index(biggest)] = replace(biggest, text=_fit_text(biggest.text, biggest.focus, room))
+            text, focus = _fit_text(biggest.text, biggest.focus, room)
+            spans[spans.index(biggest)] = replace(biggest, text=text, focus=focus)
         self.stats.spans, self.stats.tokens, self.stats.indices = 0, 0, []
         return None
 
@@ -268,19 +269,20 @@ def _compose(spans, conflict):
 
 
 def _piece(text, focus, length):
+    """length characters of text around focus, with an ellipsis at each cut end, and where focus lands in the piece."""
     start = min(max(0, focus - length // 4), max(0, len(text) - length))
     end = start + length
-    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""), focus - start + (1 if start else 0)
 
 
 def _fit_text(text, focus, cap):
-    """The longest piece of text, cut around focus, whose estimated cost is at most cap."""
+    """(piece, focus): the longest piece of text, cut around focus, whose estimated cost is at most cap."""
     if message_cost({"content": text}) <= cap:
-        return text
+        return text, focus
     low, high = 0, len(text)
     while low < high:
         middle = (low + high + 1) // 2
-        if message_cost({"content": _piece(text, focus, middle)}) <= cap:
+        if message_cost({"content": _piece(text, focus, middle)[0]}) <= cap:
             low = middle
         else:
             high = middle - 1
@@ -346,6 +348,7 @@ class _Sentence:
     terms: frozenset  # query terms in the sentence
     facts: frozenset  # the same, when the sentence is the user's own assertion and the words are not quoted
     order: tuple  # every content term, in order
+    assertion: bool = False  # the user's own statement: not a question, hypothetical, quotation or text to rework
 
 
 def _question(sentence):
@@ -384,7 +387,9 @@ def _sentences(text, role, query):
                     terms.add(term)
                     if assertion and not mask[sentence.start() + token.start()]:
                         facts.add(term)
-            found.append(_Sentence(base + sentence.start(), base + sentence.end(), frozenset(terms), frozenset(facts), tuple(order)))
+            found.append(_Sentence(
+                base + sentence.start(), base + sentence.end(), frozenset(terms), frozenset(facts), tuple(order), bool(assertion),
+            ))
             pretending = _SETS_UP_PRETENDING.search(piece) is not None
         pasted_below = _introduces_paste(line)
     return found
@@ -407,6 +412,7 @@ class _Unit:
     focus: int  # position of the matched sentence in the window text
     matched: tuple
     replaced_by: int = None
+    forced: bool = False  # a correction or withdrawal that must be quoted with what it corrects
 
     @property
     def index(self):
@@ -431,7 +437,7 @@ def _qualifies(terms, phrase, role, query, df, count):
     if query.terms[term] != "word":
         return True  # a number or a capitalized name
     # A rare lowercase subject: only the user's own words (or the assistant's, when the user asks for them) count.
-    return (role == "user" or query.assistant) and df[term] <= max(2, count // 25)
+    return (role == "user" or query.assistant) and df[term] <= max(3, count // 50)
 
 
 def _window(item, query, idf, df, count):
@@ -488,28 +494,191 @@ def _units(sequence, query, stats, cancelled):
     return units
 
 
+# --- corrections ------------------------------------------------------------------------------------------------
+
+_WITHDRAWAL = re.compile(
+    r"\b(?:forget|ignore|disregard|never\s*mind|scratch (?:that|it)|take (?:that|it) back|retract|strike (?:that|it))\b",
+    re.IGNORECASE,
+)
+_ELLIPTICAL = re.compile(
+    r"\W*(?:actually|sorry|no|nope|nah|wait|oops|correction|rather|i mean|i meant|make that|change (?:it|that) to|"
+    r"on second thought|well)\b[\s,:;.!\-—]*(?P<rest>.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+_DENIAL = frozenset("wrong incorrect right correct true false mistake mistaken not never untrue".split())
+_NOT_A_VALUE = frozenset("thanks thank please ok okay yes sure fine cool great nice good alright".split())
+MAX_ELLIPSIS_WORDS = 8  # a longer reply is a statement of its own, not a short correction
+MAX_GAP = 3  # a correction must come within this many messages of what it corrects
+
+
+def _content(text):
+    return {term for token in _TOKEN.findall(text) if (term := _term(token)) is not None}
+
+
+def _whole_message(item, query, score):
+    """A unit that quotes the whole of a short message."""
+    sentences = _sentences(item.text, item.role, query)
+    if not sentences:
+        return None
+    plain = (_plain(item.text),)
+    return _Unit(item, sentences, 0, len(sentences) - 1, frozenset(), frozenset(), score, 0, plain, forced=True)
+
+
+def _withdrawals(users, query):
+    """(message, subject words) for each user message that takes back something it names, or what came just before."""
+    found = []
+    for item in users:
+        if _WITHDRAWAL.search(item.text) is None:
+            continue
+        for sentence in _sentences(item.text, "user", query):
+            piece = item.text[sentence.start:sentence.end]
+            if sentence.assertion and _WITHDRAWAL.search(piece):
+                found.append((item, _content(_WITHDRAWAL.sub(" ", piece)), sentence))
+                break
+    return found
+
+
+def _next_user(sequence, positions, item):
+    """The first user message after item, when it comes soon enough to be a reply to it."""
+    for later in sequence[positions[item.index] + 1:positions[item.index] + 1 + MAX_GAP]:
+        if later.role == "user":
+            return later
+    return None
+
+
+def _short_correction(item):
+    """("value", None) for a short reply that gives a new value, ("denial", None) for one that only denies, else None."""
+    text = item.text.strip()
+    match = _ELLIPTICAL.match(text)
+    if match is None or "?" in text or len(text.split()) > MAX_ELLIPSIS_WORDS:
+        return None
+    words = [word.casefold() for word in _TOKEN.findall(match["rest"])]
+    values = [word for word in words if _term(word) is not None and word not in _DENIAL and word not in _NOT_A_VALUE]
+    if values:
+        return "value"
+    if any(word in _DENIAL for word in words) or not words and re.match(r"\W*(?:no|nope|nah)\b", text, re.IGNORECASE):
+        return "denial"
+    return None
+
+
+def _current_names(units, users, query):
+    """Drop name statements the name safeguards no longer count: only the message that gave the current name stays."""
+    if not _NAME_TERMS & set(query.terms):
+        return units
+    current = speaker([item.text for item in users]).name
+    said = {id(unit): speaker([unit.item.text]) for unit in units if unit.item.role == "user"}
+    statements = [unit for unit in units if id(unit) in said and (said[id(unit)].name or said[id(unit)].earlier)]
+    gave = [
+        unit for unit in statements
+        if current is not None and said[id(unit)].name and said[id(unit)].name.casefold() == current.casefold()
+    ]
+    keep = gave[-1:] if gave else []
+    return [unit for unit in units if unit not in statements or unit in keep]
+
+
+def _resolve(units, sequence, query):
+    """Settle what the user's later words say about earlier ones. Returns (units, conflict).
+
+    Only the user's own assertions can be corrected. In order: names follow the existing name rules; a withdrawal
+    removes the claims it names (or the message before it, when it names none) and is quoted in their place; a later
+    assertion that covers all the query words an earlier one matched replaces it, unless it is hedged ("I think",
+    "maybe"), which cannot be settled; a short reply right after an assertion ("Actually, blue.") is quoted beside
+    it, and a bare denial ("No, that's wrong.") is a conflict. A wording request keeps the old text and marks what
+    corrects it. A word two statements merely share, such as "live", never makes one a correction of the other.
+    """
+    users = [item for item in sequence if item.role == "user"]
+    units = units if query.wording else _current_names(units, users, query)
+    facts = sorted((unit for unit in units if unit.item.role == "user" and unit.facts), key=lambda unit: unit.index)
+    positions = {item.index: number for number, item in enumerate(sequence)}
+    conflict = False
+    removed = set()  # message indices of units that are replaced or withdrawn
+    added = []
+
+    for number, (item, anchors, sentence) in enumerate(_withdrawals(users, query)):
+        before = [user for user in users if user.index < item.index][-1:]
+        hit = [
+            unit for unit in facts if unit.index < item.index and unit.index not in removed
+            and (anchors <= _content(unit.item.text) if anchors else bool(before) and unit.index == before[0].index)
+        ]
+        if not hit:
+            continue
+        for unit in hit:
+            if query.wording:
+                unit.replaced_by, unit.forced = item.index, True
+            else:
+                removed.add(unit.index)
+        removed.add(item.index)  # the withdrawal is quoted below, not as a claim of its own
+        # A claim made after the withdrawal stands on its own, so the withdrawal need not be quoted.
+        if query.wording or not any(unit.index > item.index and unit.index not in removed for unit in facts):
+            piece = _sentence_unit(item, query, sentence, max(unit.score for unit in hit))
+            if piece is not None:
+                added.append(piece)
+
+    live = [unit for unit in facts if unit.index not in removed]
+    for number, earlier in enumerate(live):
+        for later in live[number + 1:]:
+            if later.index == earlier.index or earlier.index in removed or not earlier.facts <= later.facts:
+                continue
+            if _plain(earlier.text) != _plain(later.text) and _UNSURE.search(later.text):
+                conflict = True  # a hedged later claim neither confirms nor replaces the earlier one
+                earlier.forced = later.forced = True
+            elif query.wording and _plain(earlier.text) != _plain(later.text):
+                earlier.replaced_by, earlier.forced, later.forced = later.index, True, True
+            else:
+                removed.add(earlier.index)
+
+    for unit in [unit for unit in live if unit.index not in removed]:
+        reply = _next_user(sequence, positions, unit.item)
+        kind = _short_correction(reply) if reply is not None else None
+        if kind is None or any(other.index == reply.index for other in facts):
+            continue
+        piece = _whole_message(reply, query, unit.score)
+        if piece is None:
+            continue
+        unit.forced = True
+        added.append(piece)
+        if kind == "value":
+            unit.replaced_by = reply.index
+        else:
+            conflict = True
+
+    return [unit for unit in units if unit.index not in removed] + added, conflict
+
+
+def _sentence_unit(item, query, sentence, score):
+    """A unit that quotes one sentence of a message."""
+    sentences = _sentences(item.text, item.role, query)
+    for number, each in enumerate(sentences):
+        if each.start == sentence.start:
+            return _Unit(item, sentences, number, number, frozenset(), frozenset(), score, 0, (_plain(item.text[each.start:each.end]),), forced=True)
+    return None
+
+
 def _span(unit):
-    return Span(
-        unit.index, unit.item.role, _fit_text(unit.text, unit.focus, RECALL_SPAN_TOKENS), unit.focus,
-        unit.replaced_by, unit.matched,
-    )
+    text, focus = _fit_text(unit.text, unit.focus, RECALL_SPAN_TOKENS)
+    return Span(unit.index, unit.item.role, text, focus, unit.replaced_by, unit.matched)
 
 
 def _choose(units):
-    """The units to quote, oldest first: the best two, none far behind the best, a repeated sentence once."""
+    """The units to quote, oldest first: corrections with what they correct, then the best, two in all.
+
+    Beyond the forced ones a unit must score at least half of the best, and a repeated sentence is quoted once.
+    """
     if not units:
         return []
-    ranked = sorted(units, key=lambda unit: (unit.score, unit.index), reverse=True)
-    best = ranked[0].score
+    ranked = sorted(units, key=lambda unit: (unit.forced, unit.score, unit.index), reverse=True)
+    best = max(unit.score for unit in units)
     chosen, seen = [], set()
     for unit in ranked:
-        if unit.score < KEEP_SHARE * best or unit.matched in seen:
+        if (unit.score < KEEP_SHARE * best and not unit.forced) or unit.matched in seen:
             continue
         seen.add(unit.matched)
         chosen.append(unit)
-        if len(chosen) == MAX_SPANS:
-            break
-    return sorted(chosen, key=lambda unit: unit.index)
+    forced = [unit for unit in chosen if unit.forced]
+    if len(forced) > MAX_SPANS:  # the latest corrections matter most
+        forced = sorted(forced, key=lambda unit: unit.index)[-MAX_SPANS:]
+    chosen = forced + [unit for unit in chosen if not unit.forced]
+    return sorted(chosen[:MAX_SPANS], key=lambda unit: unit.index)
 
 
 def find_recall(prompt, segments, *, visible=(), cancelled=None):
@@ -524,7 +693,10 @@ def find_recall(prompt, segments, *, visible=(), cancelled=None):
     stats = RecallStats()
     query = _parse_query(prompt)
     sequence = _scan(segments, cancelled, stats)
-    units = _units(sequence, query, stats, cancelled) if query.terms else []
-    found = Recall(tuple(_span(unit) for unit in _choose(units)), False, stats).without_visible(visible)
+    units, conflict = [], False
+    if query.terms:
+        units, conflict = _resolve(_units(sequence, query, stats, cancelled), sequence, query)
+    chosen = _choose(units)
+    found = Recall(tuple(_span(unit) for unit in chosen), conflict and bool(chosen), stats).without_visible(visible)
     stats.milliseconds = (time.perf_counter() - started) * 1000
     return found
