@@ -3877,3 +3877,120 @@ class RequestNoteClassificationTests(unittest.TestCase):
 
     def test_at_least_fifteen_real_requests_are_covered(self):
         self.assertGreaterEqual(len(self.TRANSLATION) + len(self.RATING), 15)
+
+
+class TerminalRecallTests(IsolatedEnvironmentTests):
+    """A long terminal chat quotes what compaction hid, through the real chat loop with a fake stream and summarizer."""
+
+    FACT = "My sister lives in Lisbon."
+    ASKED = "Where does my sister live?"
+
+    def filler(self, count, first=0):
+        # One long word: about 800 estimated tokens, and it matches no question.
+        return ["x" * (1000 + first + index) for index in range(count)]
+
+    def run_chat(self, inputs, replay=None, **changes):
+        sent = []
+        calls = []
+
+        def stream(args, messages, **_):
+            sent.append(messages)
+            yield "Reply"
+
+        def summarize(args, messages, **_):
+            calls.append(len(messages))
+            return "They discussed alpha and beta."
+
+        values = {
+            **vars(arguments()), "max_tokens": 16384, "compact": True, "compaction_cache": SummaryCache(),
+            "summarizer": summarize, "replay_lines": replay, **changes,
+        }
+        with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=stream), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(chat(SimpleNamespace(**values)), 0)
+        return sent, calls
+
+    @staticmethod
+    def quote(messages):
+        found = [m for m in messages if m["role"] == "system" and m["content"].startswith("Exact earlier messages")]
+        return found[0] if found else None
+
+    def long_chat(self):
+        return [self.FACT, *self.filler(18), self.ASKED, "/exit"]
+
+    def test_a_long_chat_quotes_the_message_compaction_hid(self):
+        sent, calls = self.run_chat(self.long_chat())
+        self.assertTrue(calls, "the chat should have been long enough to summarize")
+        request = sent[-1]
+        quote = self.quote(request)
+        self.assertIsNotNone(quote)
+        self.assertTrue(request[1]["content"].startswith("Record of earlier messages"))
+        self.assertIs(request[2], quote)
+        self.assertEqual(json.loads(quote["content"].splitlines()[1]), {"message": 1, "role": "user", "text": self.FACT})
+        self.assertNotIn(self.FACT, json.dumps(request[3:]))  # compaction hid it, so the quote is the only place it is
+        self.assertEqual(request[-1], {"role": "user", "content": self.ASKED})
+        self.assertLessEqual(sum(message_cost(m) for m in request), CONTEXT_LENGTH - 16384 - CONTEXT_RESERVE)
+
+    def test_a_question_that_matches_nothing_gets_no_quote(self):
+        sent, _ = self.run_chat([self.FACT, *self.filler(18), "What is the boiling point of water?", "/exit"])
+        self.assertIsNone(self.quote(sent[-1]))
+        self.assertTrue(sent[-1][1]["content"].startswith("Record of earlier messages"))
+
+    def test_a_short_chat_has_nothing_hidden_and_sends_the_plain_request(self):
+        sent, calls = self.run_chat([self.FACT, "Hi", "Hello again", self.ASKED, "/exit"])
+        self.assertEqual(calls, [])
+        history = [
+            {"role": "user", "content": self.FACT}, {"role": "assistant", "content": "Reply"},
+            {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Reply"},
+            {"role": "user", "content": "Hello again"}, {"role": "assistant", "content": "Reply"},
+        ]
+        self.assertEqual(sent[-1], chat_messages(history, self.ASKED, 16384, model=DEFAULT_MODEL))
+
+    def test_no_compact_keeps_the_old_trimming_and_never_quotes(self):
+        sent, calls = self.run_chat(self.long_chat(), compact=False)
+        self.assertEqual(calls, [])
+        for request in sent:
+            self.assertIsNone(self.quote(request))
+        self.assertNotIn(self.FACT, json.dumps(sent[-1]))  # trimmed away, as before
+        self.assertFalse(sent[-1][1]["content"].startswith("Record of earlier messages"))
+
+    def test_reset_starts_clean(self):
+        inputs = [self.FACT, *self.filler(18), "/reset", self.ASKED, "/exit"]
+        sent, _ = self.run_chat(inputs)
+        self.assertEqual(sent[-1], chat_messages([], self.ASKED, 16384, model=DEFAULT_MODEL))
+
+    def test_a_replay_quotes_the_same_way_and_a_second_chat_starts_clean(self):
+        lines = [self.FACT, *self.filler(18), self.ASKED]
+        sent, calls = self.run_chat(["/exit"], replay=lines)
+        self.assertIsNotNone(self.quote(sent[-1]))
+        # A new chat in the same process has none of that history, so nothing is quoted or reused.
+        again, _ = self.run_chat([self.ASKED, "/exit"], compaction_cache=SummaryCache())
+        self.assertEqual(again, [chat_messages([], self.ASKED, 16384, model=DEFAULT_MODEL)])
+
+    def test_continuing_a_cut_off_reply_quotes_for_the_original_question(self):
+        def stream(args, messages, **_):
+            sent.append(messages)
+            yield "Part"
+            if len(sent) == len(inputs) - 2:
+                raise ReplyTruncated()
+
+        inputs = [self.FACT, *self.filler(18), self.ASKED, "/continue", "/exit"]
+        sent = []
+        values = {
+            **vars(arguments()), "max_tokens": 16384, "compact": True, "compaction_cache": SummaryCache(),
+            "summarizer": lambda args, messages, **_: "They discussed alpha and beta.",
+        }
+        with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=stream), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(chat(SimpleNamespace(**values)), 0)
+        self.assertIsNotNone(self.quote(sent[-2]))
+        self.assertEqual(self.quote(sent[-1]), self.quote(sent[-2]))
+        self.assertEqual(sent[-1][-1], {"role": "user", "content": CONTINUE_PROMPT})
+
+    def test_a_correction_in_the_chat_is_what_the_quote_gives(self):
+        inputs = [
+            self.FACT, "Actually, my sister lives in Porto.", *self.filler(18), self.ASKED, "/exit",
+        ]
+        sent, _ = self.run_chat(inputs)
+        entries = [json.loads(line) for line in self.quote(sent[-1])["content"].splitlines()[1:]]
+        self.assertEqual([(entry["message"], entry["text"]) for entry in entries], [(3, "Actually, my sister lives in Porto.")])

@@ -176,9 +176,11 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
     """Build a request, with the excerpt block, if any, on the question and its rule on the system message.
 
     The reminder check reads the user's own words, never the excerpts. memory is a compaction.Compaction: with
-    memory None, or one that covers nothing, the request is exactly what it is without compaction. Otherwise
+    memory None, or one that hides nothing, the request is exactly what it is without compaction. Otherwise
     the older part of the history may be replaced by one memory message that takes only the room left after
-    everything else, so it never raises an error and never displaces anything.
+    everything else, so it never raises an error and never displaces anything. After it may come one more
+    message quoting hidden original messages that answer the prompt (recall.py), within RECALL_TOKENS and the room
+    left; it too never raises an error, and is only added when something matches.
     """
     system = {"role": "system", "content": system_prompt(model)}
     latest = [{"role": "user", "content": prompt}]
@@ -220,25 +222,44 @@ def _build_messages(history, prompt, max_tokens, partial, *, model, excerpts="",
         raise ChatError(MESSAGE_TOO_LONG)
     start = len(history)
     recalled = []
-    if memory is not None and memory.active:
+    if memory is not None and memory.recallable:
         floor = memory.floor(len(history))
         room = remaining
-        # In this order: the newest exchange word for word, the memory (pins, then summaries), then more exchanges.
+        # In this order: the newest exchange word for word, the memory (pins, then summaries), exact quotes of the
+        # hidden originals that answer the prompt, then more exchanges. A quote takes only its own rendered cost, and
+        # nothing at all when nothing matches, so a miss leaves the request exactly as it was.
         start, remaining, reminded = _keep_exchanges(history, start, max(floor, len(history) - 2), remaining, reminded)
-        recall = memory.message(history, room=room, available=remaining)
-        if recall is not None:
-            recall_cost = message_cost(recall)
-            if not reminded and needs_reminder([recall]):
+        record = memory.message(history, room=room, available=remaining)
+        if record is not None:
+            record_cost = message_cost(record)
+            if not reminded and needs_reminder([record]):
                 # The record has non-English letters, so it brings the reminder, which also needs room.
-                recall = memory.message(history, room=room, available=remaining - message_cost(ENGLISH_REMINDER))
-                if recall is not None and needs_reminder([recall]):
-                    recall_cost = message_cost(recall) + message_cost(ENGLISH_REMINDER)
+                record = memory.message(history, room=room, available=remaining - message_cost(ENGLISH_REMINDER))
+                if record is not None and needs_reminder([record]):
+                    record_cost = message_cost(record) + message_cost(ENGLISH_REMINDER)
                     reminded = True
-                elif recall is not None:
-                    recall_cost = message_cost(recall)
-            if recall is not None:
-                remaining -= recall_cost
-                recalled = [recall]
+                elif record is not None:
+                    record_cost = message_cost(record)
+            if record is not None:
+                remaining -= record_cost
+                recalled = [record]
+        found = memory.recall(history, prompt, visible=[message["content"] for message in [*recalled, *history[start:]]])
+        if found:
+            limit = min(RECALL_TOKENS, remaining)
+            quote = found.render(limit)
+            if quote is not None:
+                quote_cost = message_cost(quote)
+                if not reminded and needs_reminder([quote]):
+                    # Same as the record: the quote and the reminder it brings must fit together.
+                    quote = found.render(limit - message_cost(ENGLISH_REMINDER))
+                    if quote is not None:
+                        quote_cost = message_cost(quote)
+                        if needs_reminder([quote]):
+                            quote_cost += message_cost(ENGLISH_REMINDER)
+                            reminded = True
+                if quote is not None:
+                    remaining -= quote_cost
+                    recalled.append(quote)
         if start == max(len(history) - 2, 0) or len(history) < 2:
             start, remaining, reminded = _keep_exchanges(history, start, floor, remaining, reminded)
     else:
