@@ -4,7 +4,8 @@ Compaction replaces the oldest messages with pinned sentences and a summary, and
 ones out of its page. A summary can lose a detail, so when a question matches words in a message the model no
 longer sees, this module quotes the original wording: at most two short spans, in one system message. They are the
 best match and the second best match, oldest first; when the best match is a claim of the user's and the user's next
-message is a short bare correction of it ("Actually, blue."), that correction is quoted instead of the second best.
+message is a short bare correction of it ("Actually, blue."), that correction is quoted instead of the second best, and
+otherwise the newest later message of the user's that also matched the question is.
 When the room is short the second span is shortened or dropped before the best match is touched. Nothing that matches
 is ever dropped as replaced: later messages, hidden ones quoted here and visible ones sent after the quote, replace
 earlier ones by the order of the conversation, which the trusted rule line says.
@@ -1026,6 +1027,18 @@ def _choose(units, sequence, query):
     rank = lambda unit: (not unit.synthetic, unit.score, unit.index)
     best = max(units, key=rank)
     second = _correction(best, sequence, query)
+    if second is None and best.item.role == "user" and not best.synthetic:
+        # A later message of the user's that also matched the question may update the claim ("My sister moved to Faro
+        # yesterday." after "My sister lives in Porto."), however weakly it scored: the newest one goes beside it.
+        # It must have matched every word of the question the claim matched, everyday verbs aside, so a message about
+        # someone else ("My daughter Bea moved" for a question about Alice) is not pulled in.
+        topic = best.terms - _WEAK
+        later = [
+            unit for unit in units
+            if unit.index > best.index and unit.item.role == "user" and not unit.synthetic and unit.matched != best.matched
+            and topic <= unit.terms
+        ]
+        second = max(later, key=lambda unit: unit.index, default=None)
     if second is None:
         rest = [unit for unit in units if unit.matched != best.matched and unit.score >= KEEP_SHARE * best.score]
         second = max(rest, key=rank, default=None)
