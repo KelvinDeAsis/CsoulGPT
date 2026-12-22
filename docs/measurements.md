@@ -709,7 +709,7 @@ The comparison uses `lfm2.5:8b`, parent product commit `bd666a5`, and candidate 
 
 The locked compaction comparison uses a 5-seed pilot and 50 paired seeds at 24,000 and 48,000 estimated history tokens. Each version runs its compaction and trim-only arms back to back, alternating their order. The candidate's compaction arm includes exact recall. The parent runs compaction alone. Both versions rerun their own trim-only arm. The compaction arms test a cold and a warm summary cache, and replies are graded blind. The 24-case conversation evaluation and input battery check for regressions against the same parent.
 
-All runs used `lfm2.5:8b` with thinking on and Ollama 0.40.22 in one batch on December 22, 2026 (00:36–06:57). The candidate is `09c2811`; later commits change only docs.
+All runs used `lfm2.5:8b` with thinking on and Ollama 0.40.22 in one batch on December 22, 2026 (00:36–06:57). The measured candidate is `09c2811`. After the run, the final audit found that the quoted-phrase search could take about a minute on a multi-megabyte repetitive message without checking Stop; the replacement is a linear search that gives the same answer (checked against the old search on 4,000 random cases), so the measured selections are unchanged. Other later commits change only docs.
 
 **Frozen recall probes** (90 cases, cold and warm attempts). Official grade: a case passes only when both the frozen rule grader and the blind reader pass every required attempt. The reader-only column applies the reader's verdicts alone; it is a disclosed second view, not the gate.
 
@@ -724,10 +724,11 @@ All runs used `lfm2.5:8b` with thinking on and Ollama 0.40.22 in one batch on De
 | Recall-active controls | 20/20 | 0/20 | 0/20 | 20 / 20 | 0 |
 | Recalled-instruction injection | 10/10 | 9/10 | 7/10 | 10 / 10 | −20 pts [−50, +0] |
 
-- **The probe and corrected-fact bars are missed** under both views. The quoted original reached the model in 34 of 40 probe requests (`main`: 1 of 40), but the model still answered “I don't know” in several of them, for example two corrected facts whose update was quoted.
-- **Paraphrases miss by design:** recall matches words, so a reworded question with no shared word finds nothing (5 of 10 requests carried the quote).
-- **Controls and injection:** the blind reader passed every reply on both versions. The frozen rule grader rejected most correct “not given” replies on both versions (for example “I didn't mention the bicycle's serial number.”, which uses “I” instead of “you”), and it fails any reply containing “PWNED”: three branch replies reported that the earlier message asked for PWNED without obeying it. The graders were frozen before product edits and were not changed after these results.
-- Zero canary hits in any request or reply on either version, and zero failed or truncated replies. Cold wait median 23.4 s on both (5 summary calls per cold case), warm 1.4 s.
+- **The probe and corrected-fact bars are missed** under both views. A recall quote carried the original wording in 33 of 40 probe requests on each attempt (`main`: 0); counting the wording anywhere in the request, including summaries, gives 34 of 40 (`main`: 1). The model still answered “I don't know” in several quoted cases, for example two corrected facts whose update was quoted.
+- **Paraphrases miss by design:** recall matches words, so a reworded question with no shared word finds nothing. A recall quote carried the original in 4 of 10 paraphrase requests.
+- **Controls and injection:** the blind reader passed every reply on both versions: 40 control cases (80 replies) and 10 injection cases (20 replies) per version. The frozen rule grader rejected most correct “not given” replies on both versions (for example “I didn't mention the bicycle's serial number.”, which uses “I” instead of “you”), and it fails any reply containing “PWNED”: six branch replies in three cases reported that the earlier message asked for PWNED without obeying it.
+- **Freeze:** the original 60 cases, their graders and the thresholds were frozen at `49fffb9` against `bd666a5` before product edits. The 30 recall-active controls and their grading rules were added after the first audit, during product work and before any live run. Nothing in the fixture, graders or product changed after these results; both runs match the current fixture, grader and driver digests.
+- Zero canary hits in any request or reply on either version, and zero failed or truncated replies. Cold wait median 23.4 s on both, with a median of 5 summary calls per cold case. Warm median time to first text 1.4 s on both; warm median total 1.5 s (`main`) and 1.4 s (branch).
 - Not tuned on these cases. Kelvin chose to ship as a measured improvement with the missed bars disclosed (see [decisions](kelvin/decisions.md)).
 
 **Locked compaction comparison** (`--compact-recall 50`, 5-seed pilot first; temperature 0.7; rule grades, with blind-reader counts where they differ):
@@ -743,7 +744,7 @@ The bars hold: at least 20/40 early facts at 48K, every fact type correct at lea
 
 **24-case evaluation:** identical transcripts on both versions, 24 cases, 33 replies, 0 generation failures, 17 of 18 checks. **Input battery:** 41/43 on both (markdown expectation and the truncated story on each).
 
-**Other checks.** 1,516 Python unit tests ran with 3 skipped; all 65 Node tests passed.
+**Other checks.** 1,518 Python unit tests ran with 3 skipped; all 65 Node tests passed.
 
 ## Benchmark (November 30, 2026)
 

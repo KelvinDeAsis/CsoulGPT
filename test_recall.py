@@ -1,6 +1,7 @@
 """Tests for exact recall of earlier messages: what is selected, how it is cut, and how it is shown."""
 
 import json
+import random
 import re
 import time
 import unittest
@@ -1076,6 +1077,50 @@ class LinearTimeTests(unittest.TestCase):
                 elapsed = time.perf_counter() - started
                 self.assertLess(elapsed, 8.0, f"{name} took {elapsed:.1f}s")
                 self.assertIsNotNone(found.stats)
+
+    def test_a_long_quoted_phrase_over_a_repetitive_message_is_read_in_linear_time(self):
+        # Every position of the text starts a long partial match of the quoted phrase (the longest a question may hold).
+        asked = 'What did I say about the lantern, "' + "a " * 99 + 'b"?'
+        for text in ("a " * 1_750_000, "a " * 1_750_000 + "lantern"):
+            with self.subTest(size=len(text)):
+                started = time.perf_counter()
+                found = recall(asked, chat(text, "Ok.", *filler(2)))
+                elapsed = time.perf_counter() - started
+                self.assertLess(elapsed, 8.0, f"took {elapsed:.1f}s")
+                self.assertIsNotNone(found.stats)
+
+    def test_the_linear_phrase_search_agrees_with_a_word_by_word_search(self):
+        def word_by_word(text, phrases):  # the search it replaced: whole words in order, non-word characters between
+            folded = text.casefold()
+            def word_char(character):
+                return character.isalnum() or character == "_"
+            for words in phrases:
+                first, size, start = words[0], len(folded), folded.find(words[0])
+                while start >= 0:
+                    if not start or not word_char(folded[start - 1]):
+                        at = start + len(first)
+                        for word in words[1:]:
+                            gap = at
+                            while at < size and not word_char(folded[at]):
+                                at += 1
+                            if at == gap or not folded.startswith(word, at):
+                                break
+                            at += len(word)
+                        else:
+                            if at >= size or not word_char(folded[at]):
+                                return True
+                    start = folded.find(first, start + 1)
+            return False
+
+        pieces = ["a", "ab", "b", "A", "Ab", "ß", "SS", "ss", "é", "É", "1", "1,000", "_", "x_y", "don't", "’", " ", "  ",
+                  ", ", ".", "-", "\n", "\0", "́", "ǅ", "ﬁ", "fi", "٣"]
+        generator = random.Random(4417)
+        for _ in range(4000):
+            text = "".join(generator.choice(pieces) for _ in range(generator.randint(0, 14)))
+            prompt = '"' + "".join(generator.choice(pieces) for _ in range(generator.randint(1, 8))) + '"'
+            phrases = recall_module._parse_query("What did I say about " + prompt).phrases
+            with self.subTest(text=text, prompt=prompt):
+                self.assertEqual(recall_module._has_phrase(text, phrases), word_by_word(text, phrases))
 
     def test_cancelling_stops_the_owner_pass_of_a_huge_word_too(self):
         for name, make in {"one word": lambda size: "a" * size, "possessives": lambda size: "ab's " * (size // 5)}.items():

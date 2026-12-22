@@ -265,39 +265,20 @@ class _Query:
 
 
 _WORD = re.compile(r"\w+")
-
-
-def _word_char(character):
-    return character.isalnum() or character == "_"
-
-
-def _find_phrase(folded, words):
-    """Whether the folded words are in the folded text in order: whole words with only non-word characters between."""
-    first, size = words[0], len(folded)
-    start = folded.find(first)
-    while start >= 0:
-        if not start or not _word_char(folded[start - 1]):
-            at = start + len(first)
-            for word in words[1:]:
-                gap = at
-                while at < size and not _word_char(folded[at]):
-                    at += 1
-                if at == gap or not folded.startswith(word, at):
-                    break
-                at += len(word)
-            else:
-                if at >= size or not _word_char(folded[at]):
-                    return True
-        start = folded.find(first, start + 1)
-    return False
+_GAPS = re.compile(r"\W+")
 
 
 def _has_phrase(text, phrases):
-    """Whether any quoted phrase is in the text, ignoring case and punctuation: whole words, in order."""
+    """Whether any quoted phrase is in the text, ignoring case and punctuation: whole words, in order.
+
+    Every run of non-word characters becomes one NUL, which no word holds, so a phrase is in the text exactly when its
+    words joined and framed by NULs are. One plain substring search per phrase, linear in the text's length: a long
+    quote of a repeated word over a repetitive message cannot restart a partial match at every position.
+    """
     if not phrases:
         return False
-    folded = text.casefold()
-    return any(_find_phrase(folded, words) for words in phrases)
+    words = "\0" + _GAPS.sub("\0", text.casefold()) + "\0"
+    return any("\0" + "\0".join(phrase) + "\0" in words for phrase in phrases)
 
 
 def _opens_sentence(text, start):
