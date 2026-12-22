@@ -709,7 +709,7 @@ The comparison uses `lfm2.5:8b`, parent product commit `bd666a5`, and candidate 
 
 The locked compaction comparison uses a 5-seed pilot and 50 paired seeds at 24,000 and 48,000 estimated history tokens. Each version runs its compaction and trim-only arms back to back, alternating their order. The candidate's compaction arm includes exact recall. The parent runs compaction alone. Both versions rerun their own trim-only arm. The compaction arms test a cold and a warm summary cache, and replies are graded blind. The 24-case conversation evaluation and input battery check for regressions against the same parent.
 
-All runs used `lfm2.5:8b` with thinking on and Ollama 0.40.22 in one batch on December 22, 2026 (00:36–06:57). The measured candidate is `09c2811`. After the run, the final audits found that recall could hold a reply for seconds without checking Stop: the quoted-phrase search on a multi-megabyte repetitive message, many quoted phrases, and a very long question. The product changes since are a linear phrase search (it agrees with the old search on 4,000 random cases and also matches a quoted word whose folding adds a mark, such as “İzmir”), at most 8 quoted phrases per question, phrase searches inside a message only when the message holds a phrase, the question's word pairs and owners compared in the size of each sentence, and Stop checks during each search, the name pass and clipping. None of the 95 measured questions contains a quoted phrase, and the word pairs are the same, so the measured selections are unchanged. Other later commits change only docs.
+All runs used `lfm2.5:8b` with thinking on and Ollama 0.40.22 in one batch on December 22, 2026 (00:36–06:57). The measured candidate is `09c2811`. After the run, the final audits found that recall could hold a reply for seconds without checking Stop: the quoted-phrase search on a multi-megabyte repetitive message, many quoted phrases, and a very long question. The product changes since are a linear phrase search (it agrees with the old search on 4,000 random cases and also matches a quoted word whose folding adds a mark, such as “İzmir”), at most 8 quoted phrases per question, phrase searches inside a message only when the message holds a phrase, the question's word pairs and owners compared in the size of each sentence, and Stop checks during each search, the name pass (including replaying the messages before a name correction) and clipping. None of the 95 measured questions contains a quoted phrase, and the word pairs are the same, so the measured selections are unchanged. Other later commits change only docs.
 
 **Frozen recall probes** (90 cases, cold and warm attempts). Official grade: a case passes only when both the frozen rule grader and the blind reader pass every required attempt. The reader-only column applies the reader's verdicts alone; it is a disclosed second view, not the gate.
 
@@ -745,7 +745,7 @@ The bars hold: at least 20/40 early facts at 48K, every fact type correct at lea
 
 **24-case evaluation:** identical transcripts on both versions, 24 cases, 33 replies, 0 generation failures, 17 of 18 checks. **Input battery:** 41/43 on both (markdown expectation and the truncated story on each).
 
-**Other checks.** 1,524 Python unit tests ran with 3 skipped; all 65 Node tests passed.
+**Other checks.** 1,525 Python unit tests ran with 3 skipped; all 65 Node tests passed.
 
 ## Benchmark (November 30, 2026)
 

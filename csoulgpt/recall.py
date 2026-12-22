@@ -989,18 +989,21 @@ def _speaks(texts, name):
     return found is not None and found.casefold() == name.casefold()
 
 
-def _gives_name(users, position, current):
-    """Whether the user message at position is the one that made `current` the name: alone, or as a correction."""
+def _gives_name(users, position, current, watch):
+    """Whether the user message at position is the one that made `current` the name: alone, or as a correction.
+
+    Every message read again goes through the watch, so replaying a few long messages before it still checks Stop.
+    """
     text = users[position].text
-    if _speaks([text], current):
+    if _speaks(_watched([users[position]], watch), current):
         return True
     if current.casefold() not in text.casefold():
         return False
     for back in range(1, MAX_NAME_CHAIN + 1):
         if position - back < 0:
             break
-        texts = [user.text for user in users[position - back:position + 1]]
-        if _speaks(texts, current) and not _speaks(texts[:-1], current):
+        chain = users[position - back:position + 1]
+        if _speaks(_watched(chain, watch), current) and not _speaks(_watched(chain[:-1], watch), current):
             return True
     return False
 
@@ -1041,7 +1044,7 @@ def _current_names(units, users, query):
         for position in range(len(users) - 1, max(len(users) - MAX_NAME_LOOKBACK, 0) - 1, -1):
             item = users[position]
             query.watch.tick(len(item.text) // 4 + 1)
-            if _gives_name(users, position, current):
+            if _gives_name(users, position, current, query.watch):
                 piece = _whole_message(item, query, max((unit.score for unit in units), default=1.0), current)
                 if piece is not None:
                     piece = replace(piece, synthetic=True)
