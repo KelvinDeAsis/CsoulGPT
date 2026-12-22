@@ -730,7 +730,7 @@ All runs used `lfm2.5:8b` with thinking on and Ollama 0.40.22 in one batch on De
 - **Freeze:** the original 60 cases and the thresholds were frozen at `49fffb9` against `bd666a5` before product edits. The graders were refined, and the 30 recall-active controls and their grading rules were added, during product work, all before any live run. The fixture and graders did not change after these results; both runs match the current fixture, grader and driver digests. The product change after the results is described above.
 - **Gates:** the evaluator reports five failed gates (probes, corrected, controls, recall-active controls, injection); the two control gates form one release bar, so four bars are missed.
 - Zero canary hits in the cold and warm requests and replies of either version (the priming requests, which plant the canary in the other chat, carried it in 13 of 20 `main` and 20 of 20 branch captures, as designed), and zero failed or truncated replies. Cold wait median 23.4 s on both, with a median of 5 summary calls per cold case. Warm median time to first text 1.4 s on both; warm median total 1.5 s (`main`) and 1.4 s (branch).
-- Not tuned on these cases. Kelvin chose to ship as a measured improvement with the missed bars disclosed (see [decisions](kelvin/decisions.md)).
+- Not tuned on these cases. The missed bars are disclosed, and the change merges as a measured improvement after a full check that Kelvin asked for (see [decisions](kelvin/decisions.md)).
 
 **Locked compaction comparison** (`--compact-recall 50`, 5-seed pilot first; temperature 0.7; rule grades, with blind-reader counts where they differ):
 
