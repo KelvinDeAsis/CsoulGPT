@@ -245,17 +245,22 @@ class _Query:
     watch: object = field(default=None, compare=False, repr=False)
 
     def other_owner(self, owners):
-        """The owners a sentence names that the question does not: its words are about someone else's thing.
+        """Whether a sentence names an owner the question does not: its words are about someone else's thing.
 
         The same goes the other way: a sentence that names owners (not just "her") but lacks one the question names
         is about a different thing ("my cat's collar" for a question about "my neighbor's cat's collar").
         """
         if not (self.self_fact or self.owners):
-            return frozenset()
-        extra = frozenset(owner for owner in owners if owner not in self.owners and owner not in self.terms)
+            return False
+        if any(owner not in self.owners and owner not in self.terms for owner in owners):
+            return True
+        # Work in the size of the sentence's owners, not the question's: a long question is asked about every sentence.
         named = {owner for owner in owners if not owner.startswith("@")}
-        lacking = {owner for owner in self.owners if not owner.startswith("@")} - named
-        return extra | (frozenset(lacking) if named else frozenset())
+        return bool(named) and len(named & self.named_owners) < len(self.named_owners)
+
+    @cached_property
+    def named_owners(self):  # the question's owners that are names, not just "her"
+        return frozenset(owner for owner in self.owners if not owner.startswith("@"))
 
     @cached_property
     def pairs(self):  # built once per question: window scoring asks for it at every matching sentence
@@ -791,6 +796,8 @@ def _focus(text, terms, default, query):
             found.append((token.start(), key))
     best, best_count, inside, left = default, 0, Counter(), 0
     for right, (position, term) in enumerate(found):
+        if not right & 4095:
+            query.watch.tick(WATCH_EVERY // 4)
         inside[term] += 1
         while position - found[left][0] > CLIP_WINDOW:
             inside[found[left][1]] -= 1
@@ -998,6 +1005,14 @@ def _gives_name(users, position, current):
     return False
 
 
+def _watched(items, watch):
+    """The items' texts, one at a time, telling the watch of each before it is read, so a long chat's name pass checks
+    Stop between messages; one message is at most what one request could send."""
+    for item in items:
+        watch.tick(len(item.text) // 2 + 1)
+        yield item.text
+
+
 def _current_names(units, users, query):
     """Drop name statements the name safeguards no longer count: only the message that gave the current name stays.
 
@@ -1007,9 +1022,8 @@ def _current_names(units, users, query):
     """
     if not _NAME_TERMS & set(query.terms):
         return units
-    query.watch.tick(sum(len(item.text) for item in users) // 8)
-    current = speaker([item.text for item in users]).name
-    said = {id(unit): speaker([unit.item.text]) for unit in units if unit.item.role == "user"}
+    current = speaker(_watched(users, query.watch)).name
+    said = {id(unit): speaker(_watched([unit.item], query.watch)) for unit in units if unit.item.role == "user"}
     statements = [unit for unit in units if id(unit) in said and (said[id(unit)].name or said[id(unit)].earlier)]
     gave = [
         unit for unit in statements

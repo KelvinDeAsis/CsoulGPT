@@ -1112,6 +1112,23 @@ class LinearTimeTests(unittest.TestCase):
         gap = self.longest_gap_between_stop_checks(asked, hidden)
         self.assertLess(gap, 0.5, f"{gap:.2f}s between two looks at Stop")
 
+    def test_a_question_naming_many_owners_is_compared_in_the_size_of_each_sentence(self):
+        chain = "'s ".join(f"friend{n}" for n in range(4000))  # 4,000 owners in the question
+        asked = f"What color is my {chain}'s cat?"
+        hidden = chat(*(f"My friend{n}'s cat is gray. My friend{n + 1}'s cat sleeps a lot. " * 40 for n in range(60)), *filler(2))
+        started = time.perf_counter()
+        gap = self.longest_gap_between_stop_checks(asked, hidden)
+        elapsed = time.perf_counter() - started
+        self.assertLess(gap, 0.5, f"{gap:.2f}s between two looks at Stop")
+        self.assertLess(elapsed, 0.6, f"took {elapsed:.2f}s")  # about 1.1 s when each sentence rebuilt the question's owners
+
+    def test_the_name_pass_over_a_long_chat_still_checks_stop(self):
+        texts = []
+        for n in range(30):
+            texts += [f"I'm Riley. Call me Riley, not Rob. " * 2500, "Ok."]
+        gap = self.longest_gap_between_stop_checks("What's my name?", chat(*texts, *filler(2)))
+        self.assertLess(gap, 0.5, f"{gap:.2f}s between two looks at Stop")
+
     def test_a_quoted_word_whose_folding_adds_a_mark_still_matches(self):
         phrases = recall_module._parse_query('What did I say about "İzmir trip"?').phrases
         self.assertTrue(recall_module._has_phrase("My İzmir trip is in May.", phrases))
