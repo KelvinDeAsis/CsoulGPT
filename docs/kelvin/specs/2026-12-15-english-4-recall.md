@@ -1,6 +1,6 @@
 # PR 4 · Evidence from earlier in the same chat
 
-Status: Approved via advisor review (go with changes) · Scope size: balanced · `feat/recall` · after PR 38–40
+Status: Merged in PR #41 (a1c8d63, 2026-12-22); approved via advisor review (go with changes) · Scope size: balanced · `feat/recall` · after PR 38–40
 
 ## For Kelvin's approval (plain language)
 
