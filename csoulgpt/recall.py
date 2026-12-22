@@ -878,7 +878,7 @@ def _declaration(item, sentences, name, query):
         tries += 1
         if tries > MAX_NAME_SENTENCES:
             return None
-        if not keys or not _speaks([piece], name):
+        if not keys or not _speaks([piece], name, query.watch):
             continue
         words = [(match.start(), match.end(), match.group().casefold()) for match in _TOKEN.finditer(piece)]
         mentions = [
@@ -890,7 +890,7 @@ def _declaration(item, sentences, name, query):
             for back in range(1, MAX_DECLARATION_WORDS + 1):
                 query.watch.tick(64)
                 start = words[max(0, number - back)][0]
-                if _speaks([piece[start:end]], name):
+                if _speaks([piece[start:end]], name, query.watch):
                     return sentence.start + start, sentence.start + end
                 if number - back <= 0:
                     break
@@ -984,8 +984,8 @@ def _clause_word(token):
     )
 
 
-def _speaks(texts, name):
-    found = speaker(texts).name
+def _speaks(texts, name, watch):
+    found = speaker(texts, watch.tick).name
     return found is not None and found.casefold() == name.casefold()
 
 
@@ -995,7 +995,7 @@ def _gives_name(users, position, current, watch):
     Every message read again goes through the watch, so replaying a few long messages before it still checks Stop.
     """
     text = users[position].text
-    if _speaks(_watched([users[position]], watch), current):
+    if _speaks(_watched([users[position]], watch), current, watch):
         return True
     if current.casefold() not in text.casefold():
         return False
@@ -1003,7 +1003,7 @@ def _gives_name(users, position, current, watch):
         if position - back < 0:
             break
         chain = users[position - back:position + 1]
-        if _speaks(_watched(chain, watch), current) and not _speaks(_watched(chain[:-1], watch), current):
+        if _speaks(_watched(chain, watch), current, watch) and not _speaks(_watched(chain[:-1], watch), current, watch):
             return True
     return False
 
@@ -1025,8 +1025,8 @@ def _current_names(units, users, query):
     """
     if not _NAME_TERMS & set(query.terms):
         return units
-    current = speaker(_watched(users, query.watch)).name
-    said = {id(unit): speaker(_watched([unit.item], query.watch)) for unit in units if unit.item.role == "user"}
+    current = speaker(_watched(users, query.watch), query.watch.tick).name
+    said = {id(unit): speaker(_watched([unit.item], query.watch), query.watch.tick) for unit in units if unit.item.role == "user"}
     statements = [unit for unit in units if id(unit) in said and (said[id(unit)].name or said[id(unit)].earlier)]
     gave = [
         unit for unit in statements

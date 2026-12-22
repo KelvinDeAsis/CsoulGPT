@@ -1138,6 +1138,15 @@ class LinearTimeTests(unittest.TestCase):
         gap = self.longest_gap_between_stop_checks("What's my name?", chat(*texts, *filler(2)))
         self.assertLess(gap, 0.5, f"{gap:.2f}s between two looks at Stop")  # about 4.7 s before the replay was watched
 
+    def test_reading_names_inside_one_huge_message_still_checks_stop(self):
+        for name, text in {
+            "sentences": "I'm Riley. Call me Riley, not Rob. Maybe. " * 18_000,
+            "lines": "I'm Riley, call me Riley not Rob\n" * 23_000,
+        }.items():
+            with self.subTest(shape=name):
+                gap = self.longest_gap_between_stop_checks("What's my name?", chat(text, "Ok.", *filler(2)))
+                self.assertLess(gap, 0.5, f"{gap:.2f}s between two looks at Stop")
+
     def test_a_quoted_word_whose_folding_adds_a_mark_still_matches(self):
         phrases = recall_module._parse_query('What did I say about "İzmir trip"?').phrases
         self.assertTrue(recall_module._has_phrase("My İzmir trip is in May.", phrases))
