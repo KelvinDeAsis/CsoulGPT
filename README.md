@@ -103,7 +103,7 @@ flowchart LR
 
 ### Run the browser app
 
-Clone this repository and open PowerShell in the `CsoulGPT` folder.
+Download the [v1.0 zip](https://github.com/KelvinDeAsis/CsoulGPT/releases/tag/v1.0) and unzip it, or clone this repository. Then open PowerShell in that folder.
 
 1. Start Ollama.
 2. In PowerShell, download the model once:
