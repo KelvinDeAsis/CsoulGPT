@@ -54,7 +54,7 @@ OPEN_EXCERPT_RULE = (
 EXCERPT_HEADER = "Encyclopedia excerpts (Simple English Wikipedia):"
 EXCERPT_FOOTER = "End of excerpts."
 SOURCE_CREDIT = "Simple English Wikipedia, CC BY-SA 4.0"
-NO_SOURCES_NOTE = "No article from the knowledge pack was used, so this reply comes from the model's own knowledge."
+NO_SOURCES_NOTE = "Unverified by the pack: no article from the knowledge pack was used, so this reply comes from the model's own knowledge."
 DEFAULT_PACK_DIR = Path(__file__).resolve().parent / "packs"
 PACK_ENV = "CSOULGPT_PACK"
 # Re-ranking: keyword search finds RERANK_POOL candidate articles, an embedding model orders them by meaning.
