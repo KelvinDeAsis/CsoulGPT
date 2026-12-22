@@ -1,6 +1,6 @@
 # PR 5 · More accurate offline lookup with honest evidence
 
-Status: Draft · Scope size: balanced proposal · `fix/grounded-lookup` · after PR 4 sync
+Status: Not doing (2026-12-22), except the unverified label · `fix/unverified-label`
 
 ## For Kelvin's approval (plain language)
 
@@ -40,3 +40,4 @@ Tune on dev only. Freeze the candidate and use the paired mode with the settings
 ## Revisions
 
 2026-12-15 · Weak-evidence policy and accuracy gates await approval.
+2026-12-22 · Kelvin chose to close the project at v1.0. Only the "Unverified by the pack" wording on the no-sources note ships; the retrieval changes, evaluations and slices above are not done.

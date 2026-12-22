@@ -223,6 +223,7 @@ class SourcesNoteTests(unittest.TestCase):
             sources_note(found), "Articles consulted: Canberra; Australia (Simple English Wikipedia, CC BY-SA 4.0)",
         )
         self.assertEqual(sources_note([]), knowledge.NO_SOURCES_NOTE)
+        self.assertTrue(sources_note([]).startswith("Unverified by the pack: "))
 
 
 class IterPagesTests(TempDirectory):

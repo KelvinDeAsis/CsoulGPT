@@ -12,7 +12,7 @@ Kelvin confirmed English-only conversation with every language feature removed, 
 | [2 · Conversation](2026-12-15-english-2-conversation.md) | Recognize a casual introduction, answer about the right person and follow corrections | Fix short exchanges before testing long memory | 1–2 days |
 | [3 · Browser history](2026-12-15-english-3-history.md) | Reopen and continue the right saved thread after restart | Prove identity and concurrency before using disk as context | 1–2 days |
 | [4 · Recall](2026-12-15-english-4-recall.md) | Recover relevant original messages from that chat | Use validated history for both exact retrieval and the large-chat fix | 2–3 days |
-| [5 · Lookup](2026-12-15-english-5-lookup.md) | Improve factual answers and say when evidence runs out | Measure external evidence against a stable chat and memory path | 2–3 days |
+| [5 · Lookup](2026-12-15-english-5-lookup.md) **Not doing, label only** | Improve factual answers and say when evidence runs out | Measure external evidence against a stable chat and memory path | 2–3 days |
 
 **Recommended scope** is balanced, 7–12 working days, plus Kelvin's review waits. Phase GPU estimates cover targeted evaluations. Allow additional time for shared checks and paired long-chat runs. The historical cold medians alone suggest about 3.4 GPU hours per paired 50-seed compaction evaluation at both depths. Reforecast from a five-seed pilot before each full run. Use the installed `/harness` roster for each PR, one logic pass, one UI/docs pass and an independent audit, with corrections as needed. Reuse local Ollama, Python standard library, vanilla browser code and the existing pack.
 
