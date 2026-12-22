@@ -107,7 +107,7 @@ python -B .\evaluate_chat.py --recall-compare "$env:TEMP\recall-parent.json" "$e
 
 Give an independent reader `recall-masked.json`, which shuffles the prompts, criteria and replies with the arm hidden. Keep `recall-masked.key.json` from the reader. The reader saves one verdict for each masked ID in `recall-review.json`, as a JSON map such as `{"<masked ID>": {"detail": true}}`. Use `false` when the answer misses the criterion. Run the comparison again without `--blind` and add `--review "$env:TEMP\recall-review.json" --review-key "$env:TEMP\recall-masked.key.json"`. A reply must pass the rule check and the blind review. Exit 0 means the full reviewed run passed, 3 means a gate is partial, awaiting review or failed, and 2 means invalid inputs or incompatible runs.
 
-The candidate must pass at least 36 of 40 probes and score strictly above the parent if the parent misses any. All 10 corrected-fact probes must pass. All 20 original controls and all 30 added controls must pass, with zero cross-chat canary text in the candidate model requests or replies. The added controls must also show that recall ran in the required captures. [Phase 4 measurements](measurements.md#phase-4-same-chat-recall-december-19-2026)
+The candidate must pass at least 36 of 40 probes and score strictly above the parent if the parent misses any. All 10 corrected-fact probes must pass. All 20 original controls and all 30 added controls must pass, with zero cross-chat canary text in the candidate model requests or replies. The added controls must also show that recall ran in the required captures. [Phase 4 measurements](measurements.md#phase-4-same-chat-recall-december-22-2026)
 
 ## Evaluate Phase 2 conversation cases
 
