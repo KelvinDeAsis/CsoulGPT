@@ -7,9 +7,9 @@
 
 CsoulGPT is an offline chatbot for friendly conversation that can look facts up before it answers. It runs [LFM2.5-8B-A1B](https://ollama.com/library/lfm2.5:8b) through [Ollama](https://ollama.com) on your own PC. When you ask, it searches a local copy of Simple English Wikipedia, re-ranks the passages by meaning, and names its sources under the reply. The Python code uses only the standard library, and after the one-time downloads nothing leaves your computer.
 
-[![One real lookup in CsoulGPT: keyword search, re-ranking by meaning, the prompt sent to LFM2.5 and the streamed reply](docs/video/rag-real-time-poster.jpg)](docs/video/rag-real-time.mp4)
+[![CsoulGPT 1.0 answering in the browser, with sources under one reply and an unverified label under another](docs/video/csoulgpt-demo-poster.jpg)](docs/video/csoulgpt-demo.mp4)
 
-*A real lookup of “Why is the sky blue?”, recorded with the app's own code: 3.8 seconds from question to sources with the models loaded. [Watch the 83-second video](docs/video/rag-real-time.mp4) or read the [interactive explainer](https://kelvindeasis.github.io/CsoulGPT/), which walks through each step with real runs.*
+*[Watch the 29-second demo](docs/video/csoulgpt-demo.mp4) of the v1.0 app. For how lookup works, watch the [83-second walkthrough](docs/video/rag-real-time.mp4) of one real question, or read the [interactive explainer](https://kelvindeasis.github.io/CsoulGPT/).*
 
 ## Highlights
 
