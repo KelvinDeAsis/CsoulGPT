@@ -21,6 +21,7 @@ the messages below its floor, and the saved prefix a browser page left out. With
 from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 import hashlib
 import json
 import math
@@ -43,6 +44,7 @@ CANDIDATES = 40  # messages, best first, that are read sentence by sentence
 CANCEL_EVERY = 64  # messages between two looks at the cancel flag
 MIN_SPAN_TOKENS = 64  # a span cut shorter than this is dropped instead
 KEEP_SHARE = 0.5  # a span must score at least this share of the best one's score
+MAX_PHRASES = 8  # quoted phrases of a question that are searched for; the rest are ignored
 AROUND_TRIES = 4  # matched words tried as the centre of a cut when no cut keeps the words a span needs
 WATCH_EVERY = 100_000  # characters of reading between two looks at the cancel flag, inside and between messages
 CLIP_WINDOW = 600  # characters a cut keeps around a cluster of matched words, when choosing where to cut
@@ -255,8 +257,8 @@ class _Query:
         lacking = {owner for owner in self.owners if not owner.startswith("@")} - named
         return extra | (frozenset(lacking) if named else frozenset())
 
-    @property
-    def pairs(self):
+    @cached_property
+    def pairs(self):  # built once per question: window scoring asks for it at every matching sentence
         return frozenset(zip(self.order, self.order[1:]))
 
     @property
@@ -268,17 +270,24 @@ _WORD = re.compile(r"\w+")
 _GAPS = re.compile(r"\W+")
 
 
-def _has_phrase(text, phrases):
+def _has_phrase(text, phrases, watch=None):
     """Whether any quoted phrase is in the text, ignoring case and punctuation: whole words, in order.
 
     Every run of non-word characters becomes one NUL, which no word holds, so a phrase is in the text exactly when its
     words joined and framed by NULs are. One plain substring search per phrase, linear in the text's length: a long
-    quote of a repeated word over a repetitive message cannot restart a partial match at every position.
+    quote of a repeated word over a repetitive message cannot restart a partial match at every position. A folded word
+    can hold a mark that is not a word character ("İzmir" folds to "i", U+0307, "zmir"), so the phrase's words get the
+    same change as the text. The watch hears of every search, so many quotes over a large text still check Stop.
     """
     if not phrases:
         return False
     words = "\0" + _GAPS.sub("\0", text.casefold()) + "\0"
-    return any("\0" + "\0".join(phrase) + "\0" in words for phrase in phrases)
+    for phrase in phrases:
+        if watch is not None:
+            watch.tick(len(words) // 8)
+        if "\0" + "\0".join(_GAPS.sub("\0", word) for word in phrase) + "\0" in words:
+            return True
+    return False
 
 
 def _opens_sentence(text, start):
@@ -314,7 +323,9 @@ def _parse_query(prompt, cancelled=None):
         )
         if words:
             phrases.append(words)
-    assistant = _ASSISTANT_WORDING.search(prompt) is not None
+            if len(phrases) == MAX_PHRASES:
+                break
+    assistant =_ASSISTANT_WORDING.search(prompt) is not None
     watch = _Watch(cancelled)
     return _Query(
         terms, tuple(order), tuple(phrases), _first_person(prompt) and not assistant, assistant,
@@ -731,8 +742,12 @@ def _unit_at(item, sentences, center, terms, score, query, use):
     return _Unit(item, sentences, low, high, terms, score, focus, matched)
 
 
-def _window(item, query, idf, df, count):
-    """The best three-sentence window of a message, or None when nothing in it is evidence."""
+def _window(item, query, idf, df, count, phrased=True):
+    """The best three-sentence window of a message, or None when nothing in it is evidence.
+
+    phrased says whether the whole message holds a quoted phrase; when it does not, no part of it can, so the windows
+    are not searched for one.
+    """
     sentences = _sentences(item.text, item.role, query)
     query.watch.tick(len(item.text) // 8)
     use = (lambda sentence: sentence.facts) if query.self_fact else (lambda sentence: sentence.terms)
@@ -740,12 +755,12 @@ def _window(item, query, idf, df, count):
     for center, sentence in enumerate(sentences):
         if not use(sentence):
             continue
-        query.watch.tick(64)
         low, high = max(0, center - 1), min(len(sentences) - 1, center + 1)
         window = sentences[low:high + 1]
+        query.watch.tick(64 + sum(len(each.order) for each in window))
         terms = frozenset().union(*(use(each) for each in window))
         piece = item.text[sentences[low].start:sentences[high].end]
-        phrase = _has_phrase(piece, query.phrases)
+        phrase = phrased and _has_phrase(piece, query.phrases, query.watch)
         if not _qualifies(terms, phrase, item.role, query, df, count):
             continue
         score = sum(_weight(term, query, idf) for term in terms) + (2.0 if phrase else 0.0)
@@ -796,7 +811,7 @@ def _units(sequence, query, stats, cancelled):
             _check(cancelled)
         query.watch.tick(len(item.text) // 8)
         hits = _terms_in(item.text, query)
-        phrase = _has_phrase(item.text, query.phrases)
+        phrase = _has_phrase(item.text, query.phrases, query.watch)
         if hits or phrase:
             found.append((item, hits, phrase))
             df.update(hits)
@@ -805,10 +820,10 @@ def _units(sequence, query, stats, cancelled):
     found.sort(key=lambda entry: (sum(idf[term] for term in entry[1]) + (2.0 if entry[2] else 0.0), entry[0].index), reverse=True)
     stats.candidates = len(found[:CANDIDATES])
     units = []
-    for number, (item, _, _) in enumerate(found[:CANDIDATES]):
+    for number, (item, _, phrased) in enumerate(found[:CANDIDATES]):
         if number % 8 == 0:
             _check(cancelled)
-        unit = _window(item, query, idf, df, count)
+        unit = _window(item, query, idf, df, count, phrased)
         if unit is not None:
             units.append(unit)
     return units

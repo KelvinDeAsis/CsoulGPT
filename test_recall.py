@@ -1089,6 +1089,40 @@ class LinearTimeTests(unittest.TestCase):
                 self.assertLess(elapsed, 8.0, f"took {elapsed:.1f}s")
                 self.assertIsNotNone(found.stats)
 
+    def longest_gap_between_stop_checks(self, asked, hidden):
+        checks = []
+        def cancelled():
+            checks.append(time.perf_counter())
+            return False
+        checks.append(time.perf_counter())
+        recall(asked, hidden, cancelled=cancelled)
+        checks.append(time.perf_counter())
+        return max(right - left for left, right in zip(checks, checks[1:]))
+
+    def test_many_quoted_phrases_over_a_large_message_still_check_stop(self):
+        asked = "What did I say about the lantern, " + ", ".join(f'"lantern {n} a b c"' for n in range(4000)) + "?"
+        hidden = chat("The lantern password was 4417. " + "lantern a b c. " * 200_000, "Ok.", *filler(2))
+        gap = self.longest_gap_between_stop_checks(asked, hidden)
+        self.assertLess(gap, 0.5, f"{gap:.2f}s between two looks at Stop")
+
+    def test_a_long_question_over_many_matching_sentences_still_checks_stop(self):
+        words = [f"word{n}" for n in range(20_000)]
+        asked = "What did I say about " + " ".join(words) + "?"
+        hidden = chat(*(f"I said {words[n]} {words[n + 1]} today." * 50 for n in range(0, 2000, 2)), *filler(2))
+        gap = self.longest_gap_between_stop_checks(asked, hidden)
+        self.assertLess(gap, 0.5, f"{gap:.2f}s between two looks at Stop")
+
+    def test_a_quoted_word_whose_folding_adds_a_mark_still_matches(self):
+        phrases = recall_module._parse_query('What did I say about "İzmir trip"?').phrases
+        self.assertTrue(recall_module._has_phrase("My İzmir trip is in May.", phrases))
+        self.assertTrue(recall_module._has_phrase("my İZMIR TRIP!", phrases))
+        self.assertFalse(recall_module._has_phrase("My Izmir trip is in May.", phrases))
+
+    def test_only_the_first_quoted_phrases_are_searched(self):
+        quotes = ", ".join(f'"code {n}"' for n in range(recall_module.MAX_PHRASES + 1))
+        phrases = recall_module._parse_query(f"What did I say about {quotes}?").phrases
+        self.assertEqual(phrases, tuple(("code", str(n)) for n in range(recall_module.MAX_PHRASES)))
+
     def test_the_linear_phrase_search_agrees_with_a_word_by_word_search(self):
         def word_by_word(text, phrases):  # the search it replaced: whole words in order, non-word characters between
             folded = text.casefold()
