@@ -7,6 +7,9 @@ Phase 1, prepare(), may call the model: it summarizes the oldest whole chunks of
 history nears the room it can use, and returns a Compaction. Phase 2 is pure and lives in prompts.py: the
 Compaction gives _build_messages() one memory message that only takes the room left over after everything
 else. Nothing here raises ChatError into a reply except a cancelled one (ReplyCancelled).
+
+The Compaction also hands the original messages it hides to recall.py (Compaction.recall), which may quote a few of
+them exactly. That never changes what is summarized, pinned or saved.
 """
 
 from collections import OrderedDict
@@ -23,6 +26,7 @@ import threading
 from .errors import ChatError
 from .ollama import certificate_error, ollama_connection, ollama_endpoint, ollama_location
 from .prompts import CONTEXT_LENGTH, CONTEXT_RESERVE, message_cost
+from .recall import Recall, RecallStats, find_recall, fingerprint
 from .replies import CHAT_TIMEOUT, ThinkFilter, _check_cancelled, _wait_for_output
 
 
@@ -397,6 +401,10 @@ class Compaction:
 
     Exchanges are counted from the chat's start (absolute); base is the absolute index of history[0], which is
     above 0 when the browser left the oldest exchanges out. Exchanges below covered_until are not sent word for word.
+
+    The originals it hides are also what exact recall (recall.py) reads: the messages below the floor, and prefix,
+    the original messages the page left out (the first of them is message prefix_start). Recall quotes them and
+    never changes what is summarized, pinned or saved. cancelled is the caller's cancel flag, asked while recall reads.
     """
 
     base: int = 0
@@ -404,10 +412,58 @@ class Compaction:
     summaries: list = field(default_factory=list)  # Summary objects, oldest first
     saved_keys: frozenset = frozenset()  # keys a saved chat already holds
     stats: Stats = field(default_factory=Stats)
+    recalling: bool = False  # the caller asked for exact recall (prepare(recall=True)); off, nothing is ever quoted
+    prefix: tuple = ()  # original messages before history[0] that only recall reads
+    prefix_start: int = 0
+    cancelled: object = field(default=None, repr=False, compare=False)
+    recall_stats: RecallStats = field(default=None, compare=False)  # what the latest recall did, apart from stats
+    _recalls: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def active(self):
         return bool(self.summaries) or self.covered_until > self.base
+
+    @property
+    def recallable(self):
+        """Whether exact recall was asked for. Some original message may be hidden from the model: one covered by a
+        summary, one the page left out, or, whatever compaction did, one the token budget leaves out of a request."""
+        return self.recalling
+
+    def hides(self, start):
+        """Whether any original message is hidden from a request that sends the history from `start` on."""
+        return bool(start or self.prefix[:max(0, self.base * 2 - self.prefix_start)])
+
+    def recall(self, history, prompt, *, visible=(), start=None):
+        """The Recall of hidden originals that answer the prompt, minus what the request already shows word for word.
+
+        visible are the messages the request sends (dicts with a role and content; plain texts also work, with no
+        speaker). When the prompt asks for the wording, only the same message from the same speaker counts as shown.
+
+        The history from the floor on may be sent word for word, so it is never quoted. start is the first history
+        message the request really sends (default: the floor, which is every message above it). A message below start
+        is not sent: when the budget leaves some above the floor out they are hidden like the rest, so recall reads
+        them. When nothing is hidden there is nothing to read and nothing is hashed.
+
+        Pure apart from remembering the selection for this view: a turn builds its request more than once (excerpts,
+        a retry without them), and every build asks the same question of the same messages. The selection is keyed on
+        what recall reads, the newest messages within its caps (recall.fingerprint), and not on more.
+        """
+        if not self.recallable:
+            return Recall()
+        floor = self.floor(len(history))
+        sent = floor if start is None else min(max(start, floor), len(history))
+        earlier = self.prefix[:max(0, self.base * 2 - self.prefix_start)]
+        segments = [(self.prefix_start, earlier)] if earlier else []
+        if sent:
+            segments.append((self.base * 2, history[:sent]))
+        if not segments:
+            return Recall()
+        key = (prompt, fingerprint(segments, self.cancelled))
+        found = self._recalls.get(key)
+        if found is None:
+            found = self._recalls[key] = find_recall(prompt, segments, cancelled=self.cancelled)
+        self.recall_stats = found.stats
+        return found.without_visible(visible)
 
     def floor(self, length):
         """The index in history below which messages are covered; never reaches the newest exchange."""
@@ -562,7 +618,10 @@ def _best_cover(summaries, limit):
     return list(best[-1][1])
 
 
-def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_status=None, summarizer=None, cache_scope=None):
+def prepare(
+    history, offset=0, *, args, store_summaries=(), cancelled=None, on_status=None, summarizer=None, cache_scope=None,
+    prefix=(), prefix_start=0, recall=False,
+):
     """Return the Compaction for this history, calling the model to summarize old chunks when it is needed.
 
     history is the raw conversation as the page or terminal holds it; offset counts the messages (an even
@@ -573,7 +632,10 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
     chat or session passes one scope object, and its entries are never seen under another. Without a
     compaction_cache on args, a call with no scope gets a scope of its own, so it reuses nothing.
     A summary the model cannot make (Ollama unreachable) is skipped without caching, so the turn goes on
-    without it; the reply's own request reports the problem.
+    without it; the reply's own request reports the problem. prefix is the original messages before the first
+    one of history (the first is message prefix_start): they are never summarized or pinned, only handed to
+    exact recall; cancelled is also asked by recall. Recall is off unless the caller passes recall=True, so a
+    caller that does not know about it (an evaluation of the compaction alone) gets exactly the compaction.
     """
     if not getattr(args, "compact", False):
         return None
@@ -597,7 +659,10 @@ def prepare(history, offset=0, *, args, store_summaries=(), cancelled=None, on_s
         and (summary.start < base
              or summary_key(model, history[(summary.start - base) * 2:(summary.end - base) * 2]) == summary.key)
     ]
-    view = Compaction(base=base, covered_until=base, saved_keys=frozenset(summary.key for summary in store_summaries))
+    view = Compaction(
+        base=base, covered_until=base, saved_keys=frozenset(summary.key for summary in store_summaries),
+        recalling=recall, prefix=tuple(prefix), prefix_start=prefix_start, cancelled=cancelled,
+    )
     by_key = {summary.key: summary for summary in store_summaries}
 
     # Chunks before the page's first exchange are unknown: only saved summaries can speak for them. Their ends

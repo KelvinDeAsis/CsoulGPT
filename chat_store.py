@@ -6,6 +6,7 @@ Standard library only. Nothing here talks to the network or to the model. A chat
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -27,6 +28,9 @@ VERSION = 1
 TITLE_LIMIT = 60
 ID_PATTERN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 LOOKUP_COMMAND = "/lookup"
+# The largest saved chat file this app opens. A chat is read whole, and exact recall reads the messages the page left
+# out, so a limit keeps one request from loading an unbounded file. Far above any chat the app writes in normal use.
+MAX_CHAT_BYTES = 64 * 1024 * 1024
 # Reentrant, so a caller can hold it around a load-change-save of one chat. Reads take it too:
 # on Windows a file another thread has open cannot be replaced.
 LOCK = threading.RLock()
@@ -40,8 +44,23 @@ class ChatMissing(ChatStoreError):
     """There is no file for this chat id."""
 
 
+class LockCancelled(Exception):
+    """The caller's stop flag became true while it waited for the folder lock: the lock was not taken."""
+
+
 class ChatUnreadable(ChatStoreError, OSError):
     """The chat's file exists but cannot be read now, for example while another program holds it."""
+
+
+class ChatTooLarge(ChatStoreError):
+    """The chat's file is bigger than MAX_CHAT_BYTES, so it is not read. The file is left as it is."""
+
+
+class ChatSaveTooLarge(ChatStoreError, ValueError):
+    """Saving would make the chat's file bigger than MAX_CHAT_BYTES, so nothing is written and the old file stays.
+
+    A ValueError too, so every place that already reports a save that failed reports this one.
+    """
 
 
 class ChatDeleted(ChatStoreError):
@@ -167,19 +186,25 @@ def add_turn(chat, prompt, reply, *, lookup=False, truncated=False, turn_id=None
 
 REPLACE_TRIES = 20  # Windows refuses to replace a file another program has open; it is usually brief
 LOCK_FILE = ".lock"
+LOCK_POLL = 0.05  # seconds between two looks at the stop flag while the folder lock is held by someone else
 
 if os.name == "nt":
     import msvcrt
 
-    def _lock_file(handle):
+    def _lock_file(handle, cancelled=None):
         handle.seek(0)
-        while True:  # LK_LOCK itself waits about 10 seconds before it gives up
+        # LK_LOCK itself waits about 10 seconds and then reports EDEADLOCK, so it is asked again. LK_NBLCK, used when
+        # there is a stop flag to look at, reports EACCES at once while someone else holds the lock.
+        busy = (errno.EDEADLOCK,) if cancelled is None else (errno.EDEADLOCK, errno.EACCES)
+        while True:
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if cancelled is None else msvcrt.LK_NBLCK, 1)
                 return
             except OSError as error:
-                if error.errno != 36:  # EDEADLOCK: still locked after those tries
+                if error.errno not in busy:
                     raise
+                if cancelled is not None:
+                    _wait_or_stop(cancelled)
 
     def _unlock_file(handle):
         handle.seek(0)
@@ -187,11 +212,33 @@ if os.name == "nt":
 else:
     import fcntl
 
-    def _lock_file(handle):
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    def _lock_file(handle, cancelled=None):
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if cancelled is None else fcntl.LOCK_NB))
+                return
+            except BlockingIOError:
+                _wait_or_stop(cancelled)
 
     def _unlock_file(handle):
         fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _wait_or_stop(cancelled):
+    """Wait one poll of the lock, or raise LockCancelled when the stop flag is already true."""
+    if cancelled():
+        raise LockCancelled
+    time.sleep(LOCK_POLL)
+
+
+def _take(lock, cancelled):
+    """Take a threading lock, asking the stop flag between short waits when there is one."""
+    if cancelled is None:
+        lock.acquire()
+        return
+    while not lock.acquire(timeout=LOCK_POLL):
+        if cancelled():
+            raise LockCancelled
 
 
 if os.name == "nt":
@@ -272,16 +319,20 @@ _lock_depth = 0  # how many locked() blocks this program is inside; only the thr
 
 
 @contextmanager
-def locked(directory):
+def locked(directory, cancelled=None):
     """Hold the chats folder against every other save and delete, in this program and in others.
 
     The terminal, the browser server and the chats command can all run at once, so a lock
     inside one program is not enough: the lock is on a file in the folder, which the operating
     system releases if the program dies. A caller that loads, changes and saves a chat holds
     it around all three; the save inside takes it again without waiting. Creates the folder.
+
+    With `cancelled`, a function that says whether the caller was stopped, the wait for a lock someone else holds is made
+    in short steps that ask it, and raises LockCancelled instead of waiting on: the lock is then not held.
     """
     global _lock_depth
-    with LOCK:
+    _take(LOCK, cancelled)
+    try:
         if _lock_depth:
             _lock_depth += 1
             try:
@@ -292,13 +343,15 @@ def locked(directory):
         directory = Path(directory)
         _make_folder(directory)
         with open(directory / LOCK_FILE, "a+b") as handle:
-            _lock_file(handle)
+            _lock_file(handle, cancelled)
             _lock_depth = 1
             try:
                 yield
             finally:
                 _lock_depth = 0
                 _unlock_file(handle)
+    finally:
+        LOCK.release()
 
 
 def _tombstone(chat_id):
@@ -343,6 +396,11 @@ def _write_temporary(directory, stem, chat):
             with open(descriptor, "w", encoding="utf-8", newline="\n") as file:
                 json.dump(chat, file, ensure_ascii=False, indent=1)
                 file.flush()
+                if os.fstat(file.fileno()).st_size > MAX_CHAT_BYTES:
+                    # A file this size would never be opened again, so it must not replace the one that can be.
+                    raise ChatSaveTooLarge(
+                        f"Saved chat {stem} is too large to save: it would be over {MAX_CHAT_BYTES // (1024 * 1024)} MiB."
+                    )
                 os.fsync(file.fileno())  # on disk before it replaces the old file, so a power cut keeps one whole version
         except BaseException:
             temporary.unlink(missing_ok=True)
@@ -458,12 +516,46 @@ def _check(chat, chat_id):
         raise ChatStoreError(f"Saved chat {chat_id} is damaged.")
 
 
-def load_chat(directory, chat_id):
+def _stamp_of(status):
+    return status.st_size, status.st_mtime_ns, status.st_ino, status.st_dev
+
+
+def stamp(directory, chat_id):
+    """(size, modification time, file identity) of a saved chat's file, or None when it is gone.
+
+    A cheap way to see that the file is still the one that was read: every save and delete replaces the file.
+    """
+    try:
+        return _stamp_of(_path(directory, chat_id).stat())
+    except OSError:
+        return None
+
+
+class LoadedChat(dict):
+    """A saved chat as load_chat() read it: an ordinary chat that also holds the stamp of the very file it came from.
+
+    The stamp is taken from the open file, not from a second look at its path, so a path that cannot be examined later
+    cannot leave a chat without one. It is not part of the chat and is never saved.
+    """
+
+    stamp = None
+
+
+def load_chat(directory, chat_id, cancelled=None):
+    """Read a saved chat. With `cancelled`, a function that says whether the caller was stopped, the wait for the
+    in-program lock (held by a save that is itself waiting for another program) raises LockCancelled instead."""
     path = _path(directory, chat_id)
-    with LOCK:  # a reader holding the file open would stop a save from replacing it on Windows
+    _take(LOCK, cancelled)  # a reader holding the file open would stop a save from replacing it on Windows
+    try:
         for attempt in range(REPLACE_TRIES):
             try:
                 with open(path, encoding="utf-8") as file:
+                    # The size of the file just opened, so the check, the stamp and the read are about the same file.
+                    status = os.fstat(file.fileno())
+                    if status.st_size > MAX_CHAT_BYTES:
+                        raise ChatTooLarge(
+                            f"Saved chat {chat_id} is too large to open: it is over {MAX_CHAT_BYTES // (1024 * 1024)} MiB."
+                        )
                     chat = json.load(file)
                 break
             except FileNotFoundError:
@@ -476,10 +568,14 @@ def load_chat(directory, chat_id):
                 raise ChatUnreadable(f"Saved chat {chat_id} could not be read: {error}") from error
             except (ValueError, RecursionError) as error:  # bad JSON or bad UTF-8: the file is damaged
                 raise ChatStoreError(f"Saved chat {chat_id} could not be read: {error}") from error
+    finally:
+        LOCK.release()
     if isinstance(chat, dict) and chat.get("format") == FORMAT and chat.get("deleted") is True:
         raise ChatDeleted(f"Saved chat {chat_id} was deleted.")
     _check(chat, chat_id)
-    return chat
+    loaded = LoadedChat(chat)
+    loaded.stamp = _stamp_of(status)
+    return loaded
 
 
 SUMMARY_KEY = re.compile(r"[0-9a-f]{64}")

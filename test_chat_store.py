@@ -15,10 +15,10 @@ from unittest.mock import Mock, patch
 
 import chat_store
 from chat_store import ChatStoreError
-from csoulgpt import compaction
+from csoulgpt import compaction, replies
 from local_chat import (
-    DEFAULT_MODEL, ENGLISH_ONLY, ENGLISH_REMINDER, ENGLISH_RULE, MEMORY_HEADER, ReplyTruncated, SummaryCache, chat,
-    chat_messages, system_prompt,
+    ChatError, DEFAULT_MODEL, ENGLISH_ONLY, ENGLISH_REMINDER, ENGLISH_RULE, MEMORY_HEADER, ReplyTruncated, SummaryCache,
+    chat, chat_messages, system_prompt,
 )
 from terminal_input import PASTE_COMMAND, PASTE_END
 from test_compaction import FakeSummarizer, tag, words
@@ -363,6 +363,64 @@ class StoreTests(TempDirTests):
             with chat_store.locked(self.dir):
                 chat_store.save_chat(self.dir, saved)
         self.assertEqual(self.files(), [f"{saved['id']}.json"])
+
+    def test_a_stop_flag_ends_the_wait_for_a_lock_this_program_holds(self):
+        taken, release = threading.Event(), threading.Event()
+
+        def hold():
+            with chat_store.locked(self.dir):
+                taken.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join)
+        self.addCleanup(release.set)
+        self.assertTrue(taken.wait(10))
+        stop = threading.Event()
+        threading.Timer(0.3, stop.set).start()
+        started = time.monotonic()
+        with self.assertRaises(chat_store.LockCancelled):
+            with chat_store.locked(self.dir, cancelled=stop.is_set):
+                self.fail("the lock was taken although another thread holds it")
+        self.assertLess(time.monotonic() - started, 3)
+        release.set()
+        holder.join(timeout=10)
+        with chat_store.locked(self.dir, cancelled=lambda: False):  # free again, and nothing was left held
+            self.assertEqual(chat_store._lock_depth, 1)
+        self.assertEqual(chat_store._lock_depth, 0)
+
+    def test_a_stop_flag_ends_the_wait_for_a_lock_another_program_holds(self):
+        ready, release = self.dir.parent / "ready", self.dir.parent / "release"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store\n"
+            "from pathlib import Path\n"
+            "with chat_store.locked(Path(sys.argv[1])):\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "    end = time.monotonic() + 15\n"
+            "    while time.monotonic() < end and not Path(sys.argv[3]).exists():\n"
+            "        time.sleep(0.02)\n",
+            str(self.dir), str(ready), str(release),
+        ], cwd=Path(chat_store.__file__).parent)
+        self.addCleanup(holder.wait)
+        self.addCleanup(release.touch)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        stop = threading.Event()
+        threading.Timer(0.3, stop.set).start()
+        started = time.monotonic()
+        with self.assertRaises(chat_store.LockCancelled):
+            with chat_store.locked(self.dir, cancelled=stop.is_set):
+                self.fail("the lock was taken although another program holds it")
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(chat_store._lock_depth, 0)
+        release.touch()
+        self.assertEqual(holder.wait(timeout=20), 0)
+        with chat_store.locked(self.dir, cancelled=lambda: False):  # the lock is taken once it is free
+            pass
 
     def test_a_delete_removes_what_a_killed_save_left_behind(self):
         saved = self.make(("Private words", "r"))
@@ -2363,6 +2421,1154 @@ class BrowserTests(TempDirTests):
         with patch("browser_chat.lookup", return_value=[]):
             events = self.post({"prompt": "what's my name?", "history": self.NAMED, "lookup": True}, chunks=("Model reply",))
         self.assertIn({"text": "Model reply"}, events)
+
+
+class BrowserRecallTests(TempDirTests):
+    """Exact recall in the browser: what the page left out of a very large chat comes back from the saved copy.
+
+    Every test runs the real handler with a fake model; the saved chat, the request the model received and the
+    file on disk afterwards are what is checked.
+    """
+
+    HOST = BrowserTests.HOST
+    FACT = "My sister lives in Lisbon."
+    ASKED = "Where does my sister live?"
+    TRANSPORT = 900 * 1024  # what web/chat.js sends of the history at most
+
+    args = BrowserTests.args
+    request = BrowserTests.request
+    page_history = staticmethod(BrowserTests.page_history)
+
+    def path(self, chat_id):
+        return self.dir / f"{chat_id}.json"
+
+    def filler(self, number, size=6000):
+        """Two messages about nothing a question could match: one long word each, unlike any other."""
+        return ["x" * (size + number), "y" * (size + number)]
+
+    def seed(self, *first, exchanges=100, size=6000, before=None):
+        """A saved browser chat: `first` are its opening messages, then filler exchanges. Returns the saved chat."""
+        saved = chat_store.new_chat(model="m", source="browser")
+        for index in range(0, len(first), 2):
+            chat_store.add_turn(saved, first[index], first[index + 1])
+        for number in range(exchanges):
+            chat_store.add_turn(saved, *self.filler(number, size))
+        chat_store.save_chat(self.dir, saved, new=True)
+        return chat_store.load_chat(self.dir, saved["id"])
+
+    def clipped(self, saved, limit=None):
+        """The offset the page would send: the newest whole exchanges that fit the transport limit."""
+        limit = self.TRANSPORT if limit is None else limit
+        messages = self.page_history(saved)
+        used, offset = 0, len(messages)
+        while offset >= 2:
+            cost = sum(len(json.dumps(message).encode()) for message in messages[offset - 2:offset])
+            if used + cost > limit:
+                break
+            used += cost
+            offset -= 2
+        return offset
+
+    def payload(self, saved, prompt, turn="t1", offset=None, **extra):
+        offset = self.clipped(saved) if offset is None else offset
+        return {
+            "prompt": prompt, "chat": saved["id"], "turn": turn, "revision": chat_store.revision(saved),
+            "history": self.page_history(saved, offset), "history_offset": offset, **extra,
+        }
+
+    def send(self, payload, args=None, chunks=("ok",), hook=None, gone=False, error=None):
+        """Post a chat request. Returns (events, the messages sent to the model, one list per call, the stream kwargs)."""
+        calls, options = [], []
+
+        def stream(_args, messages, **keywords):
+            calls.append(messages)
+            options.append(keywords)
+            if hook:
+                hook()
+            yield from chunks
+            if error:
+                raise error
+
+        with patch("browser_chat.stream_reply", side_effect=stream):
+            status, _, content = self.request("POST", "/api/chat", payload, args or self.recalling(), gone=gone)
+        self.assertEqual(status, 200)
+        return [json.loads(line) for line in content.splitlines()], calls, options
+
+    def recalling(self, **extra):
+        summarizer = FakeSummarizer(lambda messages, unsupported: "They discussed x and y.")
+        return self.args(compact=True, summarizer=summarizer, compaction_cache=SummaryCache(), **extra)
+
+    @staticmethod
+    def quote(messages):
+        found = [m for m in messages if m["role"] == "system" and m["content"].startswith("Exact earlier messages")]
+        return found[0] if found else None
+
+    def quoted(self, messages):
+        """The (index in the saved chat, text) pairs of the quote in a request; empty when there is none."""
+        quote = self.quote(messages)
+        if quote is None:
+            return []
+        entries = [json.loads(line) for line in quote["content"].splitlines()[1:]]
+        return [(entry["message"] - 1, entry["text"]) for entry in entries]  # the quote counts messages from 1
+
+    def bytes_of(self, saved):
+        return self.path(saved["id"]).read_bytes()
+
+    # What the browser left out comes back.
+
+    def test_a_saved_chat_over_the_transport_limit_quotes_what_the_page_left_out(self):
+        saved = self.seed(self.FACT, "Noted.")
+        self.assertGreater(self.path(saved["id"]).stat().st_size, self.TRANSPORT)
+        offset = self.clipped(saved)
+        self.assertGreater(offset, 2)  # the page omitted the opening exchange
+        events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertTrue(events[-1].get("done"), events[-1])
+        (request,) = calls
+        self.assertEqual(self.quoted(request), [(0, self.FACT)])
+        self.assertEqual(request[-1], {"role": "user", "content": self.ASKED})
+        self.assertNotIn(self.FACT, json.dumps([m for m in request if m is not self.quote(request)]))  # only in the quote
+        reloaded = chat_store.load_chat(self.dir, saved["id"])
+        self.assertEqual(reloaded["messages"][:len(saved["messages"])], saved["messages"])  # recall saved nothing of its own
+        self.assertEqual([m["content"] for m in reloaded["messages"][-2:]], [self.ASKED, "ok"])
+        self.assertLessEqual({*reloaded} - {*saved}, {"summaries"})
+
+    def test_a_small_page_view_with_nothing_summarized_still_recalls_from_the_saved_prefix(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        args = self.recalling()
+        events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=2), args)
+        self.assertTrue(events[-1].get("done"))
+        self.assertEqual(args.summarizer.calls, [])  # nothing needed summarizing
+        (request,) = calls
+        self.assertEqual(self.quoted(request), [(0, self.FACT)])
+        self.assertFalse(any(m["content"].startswith("Record of earlier messages") for m in request))
+
+    def test_a_page_that_sent_nothing_of_its_last_exchange_still_recalls(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=4)
+        offset = len(saved["messages"])  # even the newest exchange was too large to send
+        events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=offset))
+        self.assertTrue(events[-1].get("done"), events[-1])
+        self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])
+        reloaded = chat_store.load_chat(self.dir, saved["id"])
+        self.assertEqual([m["content"] for m in reloaded["messages"][-2:]], [self.ASKED, "ok"])
+
+    def test_prepare_accepts_an_empty_history_and_recall_reads_only_the_prefix(self):
+        args = self.recalling()
+        prefix = [{"role": "user", "content": self.FACT}, {"role": "assistant", "content": "Noted."}]
+        view = compaction.prepare([], 2, args=args, prefix=prefix, prefix_start=0, recall=True)
+        self.assertTrue(view.recallable)
+        self.assertEqual([span.text for span in view.recall([], self.ASKED).spans], [self.FACT])
+        plain = compaction.prepare([], 2, args=args, prefix=prefix)  # recall stays off unless asked for
+        self.assertEqual(plain.recall([], self.ASKED).spans, ())
+        self.assertEqual(args.summarizer.calls, [])
+        self.assertEqual(compaction.prepare([], 0, args=args, recall=True).recall([], self.ASKED).spans, ())
+
+    def test_the_prefix_the_handler_passes_is_the_saved_messages_the_page_left_out_and_only_those(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6)
+        real = compaction.prepare
+        seen = []
+
+        def spy(*arguments, **keywords):
+            seen.append((arguments, keywords))
+            return real(*arguments, **keywords)
+
+        with patch("browser_chat.compaction.prepare", side_effect=spy):
+            self.send(self.payload(saved, self.ASKED, offset=4))
+        (arguments, keywords), = seen
+        expected = [{"role": m["role"], "content": m["content"]} for m in saved["messages"][:4]]
+        self.assertEqual(list(keywords["prefix"]), expected)
+        self.assertEqual(keywords["prefix_start"], 0)
+        self.assertIs(keywords["recall"], True)
+        self.assertEqual(arguments[1], 4)
+
+    # Corrections, across the offset.
+
+    def test_a_correction_beside_the_assertion_in_the_prefix_is_quoted_after_it(self):
+        saved = self.seed(self.FACT, "Noted.", "Actually, my sister lives in Porto.", "Noted.", exchanges=100)
+        events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=self.clipped(saved)))
+        self.assertTrue(events[-1].get("done"))
+        self.assertEqual([text for _, text in self.quoted(calls[0])], [self.FACT, "Actually, my sister lives in Porto."])
+
+    def test_a_correction_inserted_second_in_the_prefix_is_quoted_after_the_claim_too(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=100)
+        # The page holds the newest exchanges; an opening correction sits in the saved prefix beside the fact.
+        chat = chat_store.load_chat(self.dir, saved["id"])
+        chat["messages"][2:2] = [
+            {"role": "user", "content": "Actually, my sister lives in Porto."},
+            {"role": "assistant", "content": "Noted."},
+        ]
+        chat_store.save_chat(self.dir, chat)
+        saved = chat_store.load_chat(self.dir, saved["id"])
+        events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertTrue(events[-1].get("done"))
+        self.assertEqual([text for _, text in self.quoted(calls[0])], [self.FACT, "Actually, my sister lives in Porto."])
+
+    def test_an_assertion_in_the_prefix_and_its_correction_in_the_summarized_part_of_the_page_are_quoted_together(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=100)
+        chat = chat_store.load_chat(self.dir, saved["id"])
+        offset = self.clipped(saved)
+        # The correction is the first exchange the page holds; compaction summarizes it, and recall still reads it.
+        chat["messages"][offset:offset] = [
+            {"role": "user", "content": "Actually, my sister lives in Porto."},
+            {"role": "assistant", "content": "Noted."},
+        ]
+        chat_store.save_chat(self.dir, chat)
+        saved = chat_store.load_chat(self.dir, saved["id"])
+        events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=offset))
+        self.assertTrue(events[-1].get("done"), events[-1])
+        self.assertEqual([text for _, text in self.quoted(calls[0])], [self.FACT, "Actually, my sister lives in Porto."])
+        self.assertEqual(self.quoted(calls[0])[1][0], offset)
+
+    def test_a_correction_the_page_sends_word_for_word_is_seen_beside_the_prefix_assertion(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=100)
+        chat = chat_store.load_chat(self.dir, saved["id"])
+        chat_store.add_turn(chat, "Actually, my sister lives in Porto.", "Noted.")  # the newest exchange, never summarized
+        chat_store.save_chat(self.dir, chat)
+        saved = chat_store.load_chat(self.dir, saved["id"])
+        events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertTrue(events[-1].get("done"), events[-1])
+        request = calls[0]
+        correction = [i for i, m in enumerate(request) if m["content"] == "Actually, my sister lives in Porto."]
+        self.assertEqual(len(correction), 1)  # the page's own message is sent as it is, once
+        quote = [i for i, m in enumerate(request) if m is self.quote(request)]
+        if quote:  # an older quote, if one is made, comes before the newer message and says later messages replace it
+            self.assertLess(quote[0], correction[0])
+            self.assertIn("replace earlier ones", request[quote[0]]["content"])
+
+    # Stale tabs.
+
+    def test_a_stale_tab_conflicts_then_reloading_recalls(self):
+        saved = self.seed(self.FACT, "Noted.")
+        stale = self.payload(saved, self.ASKED, "t1")
+        # Another tab adds a turn, so this page's revision is out of date.
+        chat = chat_store.load_chat(self.dir, saved["id"])
+        chat_store.add_turn(chat, "From another tab", "Reply", turn_id="other")
+        chat_store.save_chat(self.dir, chat)
+        events, calls, _ = self.send(stale)
+        self.assertEqual(calls, [])
+        self.assertTrue(events[-1]["conflict"])
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("Lisbon", json.dumps(events))
+        # Reload: the detail has the new revision and the whole chat; the page clips it again and resends.
+        status, _, body = self.request("GET", f"/api/chats/{saved['id']}")
+        self.assertEqual(status, 200)
+        detail = json.loads(body)
+        fresh = chat_store.load_chat(self.dir, saved["id"])
+        self.assertEqual(detail["revision"], chat_store.revision(fresh))
+        events, calls, _ = self.send(self.payload(fresh, self.ASKED, "t2"))
+        self.assertTrue(events[-1].get("done"), events[-1])
+        self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])
+
+    def test_a_history_that_does_not_match_the_saved_tail_is_refused_before_anything_is_read_for_recall(self):
+        saved = self.seed(self.FACT, "Noted.")
+        offset = self.clipped(saved)
+        bad = self.payload(saved, self.ASKED, offset=offset)
+        bad["history"][-1] = {**bad["history"][-1], "content": "edited"}
+        events, calls, _ = self.send(bad)
+        self.assertEqual(calls, [])
+        self.assertTrue(events[-1]["conflict"])
+        self.assertNotIn("Lisbon", json.dumps(events))
+        shifted = self.payload(saved, self.ASKED, offset=offset + 2)  # a history shorter than the page claims
+        shifted["history_offset"] = offset
+        events, calls, _ = self.send(shifted)
+        self.assertEqual(calls, [])
+        self.assertTrue(events[-1]["conflict"])
+
+    # Isolation.
+
+    def test_two_chats_with_identical_prefixes_and_different_facts_never_cross(self):
+        one = self.seed("My sister lives in Lisbon.", "Noted.", exchanges=40)
+        two = self.seed("My sister lives in Oslo.", "Noted.", exchanges=40)
+        args = self.recalling()  # one cache and one server, as in a real run
+        for round, (chat_id, mine, other) in enumerate(((one["id"], "Lisbon", "Oslo"), (two["id"], "Oslo", "Lisbon"),
+                                                        (one["id"], "Lisbon", "Oslo"), (two["id"], "Oslo", "Lisbon"))):
+            saved = chat_store.load_chat(self.dir, chat_id)
+            events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=2, turn=f"t{round}"), args)
+            self.assertTrue(events[-1].get("done"), events[-1])
+            text = json.dumps(calls[0])
+            self.assertIn(mine, text)
+            self.assertNotIn(other, text)
+        for chat_id, other in ((one["id"], "Oslo"), (two["id"], "Lisbon")):
+            self.assertNotIn(other, self.path(chat_id).read_text(encoding="utf-8"))
+
+    def test_the_saved_prefix_belongs_to_the_chat_the_page_names_even_when_two_tails_are_identical(self):
+        one = self.seed("My sister lives in Lisbon.", "Noted.", exchanges=10)
+        two = self.seed("My sister lives in Oslo.", "Noted.", exchanges=10)
+        mixed = self.payload(one, self.ASKED, offset=2)  # the page's tail matches both chats; its id and revision name two
+        mixed["chat"], mixed["revision"] = two["id"], chat_store.revision(two)
+        events, calls, _ = self.send(mixed)
+        self.assertTrue(events[-1].get("done"), events[-1])
+        self.assertEqual(self.quoted(calls[0]), [(0, "My sister lives in Oslo.")])
+        self.assertNotIn("Lisbon", json.dumps(calls[0]))
+        # With the page's own revision but the other chat's id, the revision cannot match: a conflict, no model call.
+        wrong = self.payload(one, self.ASKED, offset=2, turn="t9")
+        wrong["chat"] = two["id"]
+        events, calls, _ = self.send(wrong)
+        self.assertEqual(calls, [])
+        self.assertTrue(events[-1]["conflict"])
+
+    def test_nothing_is_borrowed_from_disk_for_a_chat_that_is_new_reset_missing_or_deleted(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        other = chat_store.new_id()
+        history = self.page_history(saved, 4)
+        revision = chat_store.revision(saved)
+        loaded = []
+        real = chat_store.load_chat
+
+        def spy(directory, chat_id, cancelled=None):
+            loaded.append(chat_id)
+            return real(directory, chat_id)
+
+        cases = {
+            "a different id": {"chat": other, "revision": None, "history": history, "history_offset": 4},
+            "a reset page": {"chat": other, "revision": None, "history": [], "history_offset": 4},
+            "a missing file": {"chat": other, "revision": revision, "history": history, "history_offset": 4},
+        }
+        with patch("chat_store.load_chat", side_effect=spy), patch("chat_store.list_status", side_effect=AssertionError), \
+                patch("chat_store.list_chats", side_effect=AssertionError):
+            for name, fields in cases.items():
+                with self.subTest(name):
+                    events, calls, _ = self.send({"prompt": self.ASKED, "turn": "t1", **fields})
+                    self.assertEqual(calls, [])
+                    self.assertTrue(events[-1]["conflict"])
+            chat_store.delete_chat(self.dir, saved["id"])
+            events, calls, _ = self.send(self.payload(saved, self.ASKED, offset=4))
+            self.assertEqual(calls, [])
+            self.assertTrue(events[-1]["conflict"])
+        self.assertLessEqual(set(loaded), {other, saved["id"]})  # never another chat, and the folder was never listed
+
+    def test_a_chat_deleted_while_it_is_answered_is_not_saved_and_is_not_recalled_afterwards(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        events, calls, _ = self.send(
+            self.payload(saved, self.ASKED, offset=2), hook=lambda: chat_store.delete_chat(self.dir, saved["id"]),
+        )
+        self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])  # it was read before the delete
+        self.assertTrue(events[-1]["conflict"])
+        self.assertNotIn(self.FACT, self.path(saved["id"]).read_text())  # the file is a note without text
+        events, calls, _ = self.send(self.payload(saved, "Where does my sister live now?", offset=2, turn="t2"))
+        self.assertEqual(calls, [])
+        self.assertTrue(events[-1]["conflict"])
+
+    # Saving off, and chats that are not saved.
+
+    def test_with_saving_off_no_file_is_read_and_only_the_pages_own_history_is_recalled(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        args = self.recalling(chats=None)
+        page = self.page_history(saved, 4)
+        with patch("chat_store.load_chat", side_effect=AssertionError("read a chat")), \
+                patch("chat_store.list_status", side_effect=AssertionError), patch("builtins.open", wraps=open) as opened:
+            events, calls, _ = self.send(
+                {"prompt": self.ASKED, "history": page, "history_offset": 4, "chat": saved["id"], "turn": "t1", "revision": None}, args,
+            )
+            self.assertTrue(events[-1].get("done"))
+        self.assertEqual(self.quoted(calls[0]), [])  # the fact was only in the part the page left out
+        self.assertFalse([call for call in opened.call_args_list if str(self.dir) in str(call.args[0])])
+
+    def test_a_chat_that_is_not_saved_recalls_what_compaction_hid_from_the_page_history(self):
+        history = [{"role": "user", "content": self.FACT}, {"role": "assistant", "content": "Noted."}]
+        for number in range(40):
+            history += [{"role": "user", "content": "x" * (3000 + number)}, {"role": "assistant", "content": "y" * (3000 + number)}]
+        for args in (self.recalling(chats=None), self.recalling()):  # saving off, and saving on with no chat id
+            with self.subTest(saving=args.chats):
+                events, calls, _ = self.send({"prompt": self.ASKED, "history": history}, args)
+                self.assertTrue(events[-1].get("done"))
+                self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])
+        self.assertFalse(self.dir.exists())
+
+    # The turn being continued.
+
+    def test_a_continued_turn_is_not_part_of_the_prefix(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        chat = chat_store.load_chat(self.dir, saved["id"])
+        chat_store.add_turn(chat, self.ASKED, "She lives in", truncated=True, turn_id="cut")
+        chat_store.save_chat(self.dir, chat)
+        saved = chat_store.load_chat(self.dir, saved["id"])
+        end = len(saved["messages"]) - 2
+        real = compaction.prepare
+        seen = []
+
+        def spy(*arguments, **keywords):
+            seen.append(keywords["prefix"])
+            return real(*arguments, **keywords)
+
+        payload = self.payload(saved, self.ASKED, turn="cut", offset=4, partial="She lives in")
+        payload["history"] = self.page_history(saved, 4)[:end - 4]
+        with patch("browser_chat.compaction.prepare", side_effect=spy):
+            events, calls, _ = self.send(payload, chunks=(" Lisbon.",))
+        self.assertTrue(events[-1].get("done"), events[-1])
+        (prefix,) = seen
+        self.assertEqual(len(prefix), 4)
+        self.assertNotIn(self.ASKED, [message["content"] for message in prefix])
+        self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])
+        self.assertEqual(calls[0][-3:-1], [{"role": "user", "content": self.ASKED}, {"role": "assistant", "content": "She lives in"}])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"][-1]["content"], "She lives in\nLisbon.")
+
+    # A saved chat that changes while the request is being prepared.
+
+    def mid_prepare(self, change):
+        """A prepare() that runs `change` after it has finished, as another program could while a summary is made."""
+        real = compaction.prepare
+
+        def prepare(*arguments, **keywords):
+            view = real(*arguments, **keywords)
+            change()
+            return view
+
+        return patch("browser_chat.compaction.prepare", side_effect=prepare)
+
+    def test_a_chat_deleted_while_the_request_is_prepared_never_reaches_the_model(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+        with self.mid_prepare(lambda: chat_store.delete_chat(self.dir, saved["id"])):
+            events, calls, _ = self.send(payload)
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertTrue(events[-1]["conflict"])
+        self.assertNotIn(self.FACT, json.dumps(events))
+
+    def test_a_chat_updated_while_the_request_is_prepared_never_reaches_the_model(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            newer = chat_store.load_chat(self.dir, saved["id"])
+            chat_store.add_turn(newer, "Forget my sister.", "Done.")
+            chat_store.save_chat(self.dir, newer, written=True)
+
+        with self.mid_prepare(update):
+            events, calls, _ = self.send(payload)
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"][-2]["content"], "Forget my sister.")  # untouched
+
+    def test_an_unchanged_chat_is_sent_as_before(self):
+        saved = self.seed(self.FACT, "Noted.")
+        with self.mid_prepare(lambda: None):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])
+
+    def test_a_request_with_nothing_from_disk_is_not_checked_again(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
+        payload = self.payload(saved, "Tell me about gardens.", offset=0)
+        with self.mid_prepare(lambda: chat_store.delete_chat(self.dir, saved["id"])):
+            events, calls, _ = self.send(payload)
+        self.assertEqual(len(calls), 1)  # nothing saved was quoted, so the model may be asked; the save then conflicts
+        self.assertIn("error", events[-1])
+
+    # The stamp comes from the file that was read, and is looked at again before every request to the model.
+
+    def real_attempt(self, change, script):
+        """A stand-in for one request to the model that, like the real one, asks the stop flag right before it sends.
+
+        `change` runs once, in the first attempt, in the time between the last check and that ask. script is called with
+        the attempt number and returns the outcome of the attempt ("ok" text, or a retry reason).
+        """
+        sent = []
+
+        def attempt(args, messages, num_predict, cancelled=None, sending=None):
+            if not sent:
+                change()
+            with replies._holding(sending):  # what the real attempt does just before connection.request
+                replies._check_cancelled(cancelled)
+                sent.append(messages)
+            outcome = script(len(sent))
+            if outcome is None:
+                yield "ok"
+            return outcome
+
+        return sent, patch("csoulgpt.replies._stream_attempt", side_effect=attempt)
+
+    def wire(self, change=None, replies_=()):
+        """The real request to the model with a fake connection. `change` is a competing program's save, run in a thread
+        started the moment the first request begins. replies_ are the events each request is answered with (default: one
+        short reply). Returns (record, patcher): record has what was sent, whether the folder was held while each request
+        was sent, and where the competing save stood while the bytes were sent and while the reply was awaited."""
+        record = {"sent": [], "held": [], "writing": None, "during_reply": None, "order": []}
+        writer = threading.Thread(target=lambda: (change(), record["order"].append("committed"))) if change else None
+        answers = list(replies_) or [[{"message": {"content": "ok"}, "done": True, "done_reason": "stop"}]]
+
+        class Response:
+            status = 200
+
+            def __init__(self, events):
+                self.events = events
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exception):
+                return False
+
+            def __iter__(self):
+                return iter([json.dumps(event).encode() for event in self.events])
+
+        class Connection:
+            def request(self, method, path, body=None, headers=None):
+                record["held"].append(chat_store._lock_depth > 0)
+                if writer is not None and not writer.is_alive() and not record["sent"]:
+                    writer.start()
+                    writer.join(0.4)  # the bytes are being sent: a save must not commit now
+                    record["writing"] = writer.is_alive()
+                record["sent"].append(json.loads(body))
+                record["order"].append("sent")
+
+            def getresponse(self):
+                if writer is not None and writer.is_alive():
+                    writer.join(5)  # waiting for the reply: the folder is free, the save goes through
+                record["during_reply"] = writer is None or not writer.is_alive()
+                record["held_for_reply"] = chat_store._lock_depth > 0
+                return Response(answers.pop(0) if len(answers) > 1 else answers[0])
+
+            def close(self):
+                pass
+
+        return record, patch.multiple(
+            "csoulgpt.replies", ollama_connection=lambda *arguments, **keywords: Connection(), _wait_for_output=lambda *arguments: None,
+        )
+
+    def test_a_save_attempted_while_the_request_is_sent_waits_and_the_request_carries_the_old_copy(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            newer = chat_store.load_chat(self.dir, saved["id"])
+            chat_store.add_turn(newer, "Forget my sister.", "Done.")
+            chat_store.save_chat(self.dir, newer, written=True)
+
+        record, patched = self.wire(update)
+        with patched:
+            events = self.go(payload)
+        self.assertTrue(record["writing"])  # the save was held back while the bytes went out
+        self.assertTrue(record["during_reply"])  # and not while the reply was awaited or streamed
+        self.assertEqual(record["order"], ["sent", "committed"])
+        (body,) = record["sent"]
+        self.assertEqual(self.quoted(body["messages"]), [(0, self.FACT)])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])  # the chat moved on, so this reply is not saved over it
+
+    def test_every_request_to_the_model_including_a_retry_is_sent_under_the_lock_and_never_awaited_under_it(self):
+        saved = self.seed(self.FACT, "Noted.")
+        thinking = [{"message": {"thinking": "hmm"}, "done": True, "done_reason": "stop"}]
+        answer = [{"message": {"content": "ok"}, "done": True, "done_reason": "stop"}]
+        record, patched = self.wire(replies_=[thinking, answer])
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(len(record["sent"]), 2)  # the first had no visible text, so there was a retry
+        self.assertEqual(record["held"], [True, True])
+        self.assertFalse(record["held_for_reply"])
+        for body in record["sent"]:
+            self.assertEqual(self.quoted(body["messages"]), [(0, self.FACT)])
+
+    def test_a_request_with_nothing_quoted_from_disk_is_sent_without_the_lock(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
+        record, patched = self.wire()
+        with patched:
+            events = self.go(self.payload(saved, "Tell me about gardens.", offset=0))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(record["held"], [False])
+
+    def go(self, payload, args=None):
+        status, _, content = self.request("POST", "/api/chat", payload, args or self.recalling())
+        self.assertEqual(status, 200)
+        return [json.loads(line) for line in content.splitlines()]
+
+    def test_a_prefix_that_the_quote_leaves_out_is_sent_without_the_lock_or_the_stamp_check(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, "What is the boiling point of water?", offset=2)  # the prefix exists, nothing quotes it
+        record, patched = self.wire()
+        with patched, patch("browser_chat.chat_store.stamp", side_effect=AssertionError("no stamp is needed")):
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(record["held"], [False])
+        # Deleted while the request was prepared: nothing from disk was quoted, so the model is still asked.
+        other = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        with self.mid_prepare(lambda: chat_store.delete_chat(self.dir, other["id"])):
+            events, calls, _ = self.send(self.payload(other, "What is the boiling point of water?", offset=2))
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(self.quote(calls[0]))
+
+    def test_a_quote_of_messages_the_page_itself_sent_needs_no_lock_even_with_a_prefix(self):
+        # The fact is the page's second exchange: below compaction's floor, so it is quoted, but it is not from disk.
+        saved = self.seed("Hello", "Hi", self.FACT, "Noted.", exchanges=70)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        record, patched = self.wire()
+        with patched, patch("browser_chat.chat_store.stamp", side_effect=AssertionError("no stamp is needed")):
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        (body,) = record["sent"]
+        self.assertEqual(self.quoted(body["messages"]), [(2, self.FACT)])
+        self.assertEqual(record["held"], [False])
+
+    def test_a_quote_that_holds_a_prefix_message_is_sent_under_the_lock(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        record, patched = self.wire()
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED, offset=2))
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(self.quoted(record["sent"][0]["messages"]), [(0, self.FACT)])
+        self.assertEqual(record["held"], [True])
+
+    def test_the_prefix_test_reads_the_indices_the_quote_holds_not_its_text(self):
+        from browser_chat import quotes_the_prefix
+        from csoulgpt.recall import RECALL_RULE, Quote
+
+        line = json.dumps({"message": 3, "role": "user", "text": "x"})
+        quote = Quote({"role": "system", "content": "\n".join([RECALL_RULE, line])}, [2])
+        self.assertTrue(quotes_the_prefix([quote], 3))
+        self.assertTrue(quotes_the_prefix([None, [quote]][1], 4))
+        self.assertFalse(quotes_the_prefix([quote], 2))
+        self.assertFalse(quotes_the_prefix([{"role": "system", "content": "other"}], 10))
+        self.assertFalse(quotes_the_prefix(None, 10))
+        # Only a quote that recall built counts: a message that merely looks like one is never read.
+        self.assertFalse(quotes_the_prefix([{"role": "system", "content": "\n".join([RECALL_RULE, line])}], 10))
+
+    def test_the_prefix_test_survives_line_separators_and_extra_lines_in_the_quote(self):
+        from browser_chat import quotes_the_prefix
+        from csoulgpt.recall import Quote, find_recall
+
+        for separator in ("\u2028", "\u2029", "\x85"):  # the ones json.dumps keeps as they are
+            with self.subTest(separator=separator):
+                hidden = [
+                    {"role": "user", "content": f"My sister lives in Lisbon.{separator}She works nights."},
+                    {"role": "assistant", "content": "Nice."},
+                ] + [
+                    {"role": "user" if number % 2 == 0 else "assistant", "content": f"Topic {number} is about gardening tools."}
+                    for number in range(6)
+                ]
+                quote = find_recall("Where does my sister live?", [(0, hidden)]).render()
+                self.assertIsInstance(quote, Quote)
+                self.assertIn(separator, quote["content"])
+                self.assertEqual(quote.indices, (0,))
+                self.assertTrue(quotes_the_prefix([quote], 1))
+                self.assertFalse(quotes_the_prefix([quote], 0))
+                # A line that is no JSON at all, as a later change to the message may add, changes nothing.
+                longer = Quote({**quote, "content": quote["content"] + "\nIf two quotes disagree, ask which is right."}, quote.indices)
+                self.assertTrue(quotes_the_prefix([longer], 1))
+                self.assertFalse(quotes_the_prefix([longer], 0))
+
+    def hold_the_folder(self, seconds=15):
+        """Another program that holds the folder lock until `release` is touched or `seconds` pass. Returns (process, release)."""
+        ready, release = self.dir.parent / "held", self.dir.parent / "release"
+        holder = subprocess.Popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, chat_store\n"
+            "from pathlib import Path\n"
+            "with chat_store.locked(Path(sys.argv[1])):\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "    end = time.monotonic() + float(sys.argv[4])\n"
+            "    while time.monotonic() < end and not Path(sys.argv[3]).exists():\n"
+            "        time.sleep(0.02)\n",
+            str(self.dir), str(ready), str(release), str(seconds),
+        ], cwd=Path(chat_store.__file__).parent)
+
+        def stop():
+            release.touch()
+            holder.wait(timeout=20)
+
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the other program never took the lock")
+            time.sleep(0.02)
+        return holder, release
+
+    def test_stop_while_another_program_holds_the_folder_ends_the_request_without_sending_and_frees_the_slot(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        args = self.recalling()
+        stopped = threading.Event()
+
+        class Stopped:
+            def __bool__(self):
+                return stopped.is_set()
+
+        record, patched = self.wire()
+        outcome = {}
+
+        def post():
+            outcome["result"] = self.request("POST", "/api/chat", payload, args, gone=Stopped())
+
+        _, release = self.hold_the_folder()
+        with patched:
+            thread = threading.Thread(target=post)
+            started = time.monotonic()
+            thread.start()
+            time.sleep(0.6)
+            self.assertTrue(thread.is_alive())  # waiting for the folder, which is held
+            self.assertEqual(record["sent"], [])
+            self.assertEqual(args.reply_slots._value, 1)  # this request holds one of the two reply slots
+            stopped.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(record["sent"], [])  # never dispatched
+        status, _, content = outcome["result"]
+        self.assertEqual((status, content), (200, b""))  # nothing to tell a page that stopped the reply
+        self.assertEqual(args.reply_slots._value, 2)  # the slot is back
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"], saved["messages"])  # nothing saved
+        release.touch()
+
+    def test_a_request_waits_for_the_folder_while_the_page_is_still_there_and_then_goes_out(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        record, patched = self.wire()
+        _, release = self.hold_the_folder()
+        outcome = {}
+        with patched:
+            thread = threading.Thread(target=lambda: outcome.update(events=self.go(payload)))
+            thread.start()
+            time.sleep(0.5)
+            self.assertEqual(record["sent"], [])
+            release.touch()
+            thread.join(timeout=20)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(record["sent"]), 1)
+        self.assertTrue(outcome["events"][-1].get("done"), outcome["events"])
+
+    def test_a_loaded_chat_carries_the_stamp_of_the_file_it_was_read_from(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=3, size=200)
+        loaded = chat_store.load_chat(self.dir, saved["id"])
+        self.assertEqual(loaded.stamp, chat_store.stamp(self.dir, saved["id"]))
+        self.assertEqual(loaded, saved)  # still an ordinary chat in every other way
+        with patch("chat_store.stamp", return_value=None):  # a failing separate stat changes nothing about what was read
+            self.assertEqual(chat_store.load_chat(self.dir, saved["id"]).stamp, loaded.stamp)
+        self.assertEqual(json.loads(json.dumps(loaded)), saved)
+
+    def test_the_stamp_is_the_one_fstat_of_the_open_file_read(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=3, size=200)
+        with patch("chat_store.os.fstat", wraps=os.fstat) as fstat, patch.object(Path, "stat", side_effect=OSError("no stat")):
+            loaded = chat_store.load_chat(self.dir, saved["id"])
+        self.assertIsNotNone(loaded.stamp)
+        self.assertEqual(fstat.call_count, 1)  # the size check and the stamp are one look at the same handle
+
+    def test_a_stamp_that_cannot_be_read_refuses_the_request_with_the_conflict_error(self):
+        saved = self.seed(self.FACT, "Noted.")
+        with patch("browser_chat.chat_store.stamp", return_value=None):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertTrue(events[-1]["conflict"])
+
+    def test_a_chat_without_a_readable_stamp_is_a_conflict_before_anything_is_prepared(self):
+        saved = self.seed(self.FACT, "Noted.")
+        real = chat_store.load_chat
+
+        def without_stamp(directory, chat_id, cancelled=None):
+            return dict(real(directory, chat_id))  # a plain dict: no stamp
+
+        with patch("chat_store.load_chat", side_effect=without_stamp), patch("browser_chat.compaction.prepare", side_effect=AssertionError):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_a_failed_separate_stat_cannot_switch_the_recheck_off(self):
+        saved = self.seed(self.FACT, "Noted.")
+        real = chat_store.stamp
+        looks = []  # the first look at the file by its path fails; the later ones work
+
+        def stamp(directory, chat_id):
+            looks.append(1)
+            return None if len(looks) == 1 else real(directory, chat_id)
+
+        with patch("browser_chat.chat_store.stamp", side_effect=stamp), self.mid_prepare(lambda: chat_store.delete_chat(self.dir, saved["id"])):
+            events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        self.assertEqual(calls, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_a_change_between_the_last_check_and_the_request_is_refused(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            newer = chat_store.load_chat(self.dir, saved["id"])
+            chat_store.add_turn(newer, "Forget my sister.", "Done.")
+            chat_store.save_chat(self.dir, newer, written=True)
+
+        sent, patched = self.real_attempt(update, lambda number: None)
+        with patched:
+            events = self.go(payload)
+        self.assertEqual(sent, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["messages"][-2]["content"], "Forget my sister.")
+
+    def test_a_change_between_the_last_check_and_the_request_by_a_delete_is_refused(self):
+        saved = self.seed(self.FACT, "Noted.")
+        sent, patched = self.real_attempt(lambda: chat_store.delete_chat(self.dir, saved["id"]), lambda number: None)
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED))
+        self.assertEqual(sent, [])
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_an_unchanged_chat_sends_one_request_and_a_retry_sends_a_second(self):
+        saved = self.seed(self.FACT, "Noted.")
+        sent, patched = self.real_attempt(lambda: None, lambda number: replies.REASONING_ONLY if number == 1 else None)
+        with patched:
+            events = self.go(self.payload(saved, self.ASKED))
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(events[-1].get("done"), events)
+        for messages in sent:
+            self.assertEqual(self.quoted(messages), [(0, self.FACT)])
+
+    def test_a_retry_is_checked_before_it_is_sent_too(self):
+        saved = self.seed(self.FACT, "Noted.")
+        payload = self.payload(saved, self.ASKED)
+
+        def update():
+            pass
+
+        def script(number):
+            if number == 1:  # the first attempt had no visible text; while it ended the chat was deleted
+                chat_store.delete_chat(self.dir, saved["id"])
+                return replies.REASONING_ONLY
+            return None
+
+        sent, patched = self.real_attempt(update, script)
+        with patched:
+            events = self.go(payload)
+        self.assertEqual(len(sent), 1)  # the retry was never sent
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+        self.assertEqual(events[-1]["conflict"], True)
+
+    def test_an_excerpts_retry_is_checked_before_it_is_sent_too(self):
+        import knowledge
+
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        payload = self.payload(saved, self.ASKED, offset=2, lookup=True)
+        passage = knowledge.Passage("Book", "", "Lisbon is the capital of Portugal.", 1.0)
+
+        def script(number):
+            if number == 1:
+                chat_store.delete_chat(self.dir, saved["id"])
+                return replies.EXCERPTS_LACKING
+            return None
+
+        sent, patched = self.real_attempt(lambda: None, script)
+        with patched, patch("browser_chat.lookup", return_value=[passage]):
+            events = self.go(payload)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(list(events[-1]), ["error", "conflict"])
+
+    def test_sending_to_an_oversize_chat_is_answered_exactly_like_sending_to_an_unknown_one(self):
+        saved = self.seed("Hi", "Hello", exchanges=3)
+        payload = self.payload(saved, "Next", offset=2)
+        unknown = {**payload, "chat": chat_store.new_id()}
+        before = self.bytes_of(saved)
+        with patch.object(chat_store, "MAX_CHAT_BYTES", 100), patch("chat_store.json.load", side_effect=AssertionError):
+            oversize, calls, _ = self.send(payload)
+            missing, other_calls, _ = self.send(unknown)
+        self.assertEqual((calls, other_calls), ([], []))
+        self.assertEqual(oversize, missing)
+        self.assertEqual(list(oversize[-1]), ["error", "conflict"])
+        self.assertEqual(self.bytes_of(saved), before)
+
+    def lookup_without_the_quote_on_the_first_request(self):
+        """Patches that make a lookup's first request carry no recall quote, while the request without excerpts has it."""
+        import browser_chat
+        import knowledge
+        from csoulgpt.recall import RECALL_RULE
+
+        real = browser_chat.lookup_messages
+
+        def bare(*arguments, **keywords):
+            messages, sources = real(*arguments, **keywords)
+            return [m for m in messages if not (m["role"] == "system" and m["content"].startswith(RECALL_RULE))], sources
+
+        passage = knowledge.Passage("Book", "", "Lisbon is the capital of Portugal.", 1.0)
+        return patch("browser_chat.lookup", return_value=[passage]), patch("browser_chat.lookup_messages", side_effect=bare)
+
+    def test_only_the_request_that_quotes_the_saved_copy_is_sent_under_the_lock(self):
+        lacking = [{"message": {"content": "The excerpts do not mention that."}, "done": True, "done_reason": "stop"}]
+        answer = [{"message": {"content": "Lisbon."}, "done": True, "done_reason": "stop"}]
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        payload = self.payload(saved, self.ASKED, offset=2, lookup=True)
+        record, patched = self.wire(replies_=[lacking, answer])
+        looked, bare = self.lookup_without_the_quote_on_the_first_request()
+        with patched, looked, bare:
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(len(record["sent"]), 2)
+        self.assertEqual([self.quoted(body["messages"]) for body in record["sent"]], [[], [(0, self.FACT)]])
+        self.assertEqual(record["held"], [False, True])  # the retry that quotes the copy is locked, the first request is not
+
+    def test_a_fallback_that_quotes_the_saved_copy_does_not_lock_a_request_that_does_not(self):
+        answer = [{"message": {"content": "Lisbon."}, "done": True, "done_reason": "stop"}]
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        payload = self.payload(saved, self.ASKED, offset=2, lookup=True)
+        record, patched = self.wire(replies_=[answer])
+        looked, bare = self.lookup_without_the_quote_on_the_first_request()
+        with patched, looked, bare:
+            events = self.go(payload)
+        self.assertTrue(events[-1].get("done"), events)
+        self.assertEqual(self.quoted(record["sent"][0]["messages"]), [])
+        self.assertEqual(record["held"], [False])
+
+    def test_stop_while_the_first_read_waits_for_the_folder_frees_the_slot(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=6, size=200)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        args = self.recalling()
+        stopped = threading.Event()
+
+        class Stopped:
+            def __bool__(self):
+                return stopped.is_set()
+
+        record, patched = self.wire()
+        outcome = {}
+        _, release = self.hold_the_folder()
+
+        def other_save():  # holds this program's lock while it waits for the folder another program holds
+            with chat_store.locked(self.dir):
+                pass
+
+        blocker = threading.Thread(target=other_save)
+        blocker.start()
+        time.sleep(0.3)
+        with patched:
+            thread = threading.Thread(target=lambda: outcome.update(result=self.request("POST", "/api/chat", payload, args, gone=Stopped())))
+            started = time.monotonic()
+            thread.start()
+            time.sleep(0.5)
+            self.assertTrue(thread.is_alive())  # the first read of the saved chat is waiting
+            self.assertEqual(args.reply_slots._value, 1)
+            stopped.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(record["sent"], [])
+        self.assertEqual(args.reply_slots._value, 2)
+        release.touch()
+        blocker.join(timeout=20)
+
+    def test_a_request_with_nothing_quoted_from_disk_is_not_checked_at_every_attempt(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
+        payload = self.payload(saved, "Tell me about gardens.", offset=0)
+        with patch("browser_chat.chat_store.stamp", side_effect=AssertionError("no stamp is needed")):
+            sent, patched = self.real_attempt(lambda: None, lambda number: replies.REASONING_ONLY if number == 1 else None)
+            with patched:
+                events = self.go(payload)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(events[-1].get("done"), events)
+
+    # Requests that must not change.
+
+    def test_a_short_chat_and_no_compact_send_exactly_what_they_sent_before(self):
+        for compact in (True, False):
+            saved = self.seed(self.FACT, "Noted.", exchanges=2, size=200)
+            args = self.recalling() if compact else self.args(compact=False, summarizer=FakeSummarizer())
+            events, calls, _ = self.send(self.payload(saved, "Tell me about gardens.", offset=0), args)
+            self.assertEqual(events[-1].get("done"), True, events)
+            self.assertEqual(calls[0], chat_messages(self.page_history(saved), "Tell me about gardens.", 256, model="m"))
+        # A big offset with --no-compact is trimmed exactly as before: no prefix, no quote, no summary.
+        big = self.seed(self.FACT, "Noted.")
+        off = self.args(compact=False, summarizer=FakeSummarizer())
+        offset = self.clipped(big)
+        with patch("browser_chat.compaction.prepare", side_effect=AssertionError):
+            events, calls, _ = self.send(self.payload(big, self.ASKED, offset=offset), off)
+        self.assertEqual(calls[0], chat_messages(self.page_history(big, offset), self.ASKED, 256, model="m"))
+        self.assertEqual(off.summarizer.calls, [])
+        self.assertNotIn("summaries", chat_store.load_chat(self.dir, big["id"]))
+
+    def test_a_question_that_matches_nothing_in_the_prefix_changes_nothing(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=30)
+        asked = "What is the boiling point of water?"
+        events, calls, _ = self.send(self.payload(saved, asked, offset=2))
+        self.assertIsNone(self.quote(calls[0]))
+        history = self.page_history(saved, 2)
+        memory = compaction.prepare(history, 2, args=self.recalling(), cache_scope=object())  # the page's own view
+        self.assertEqual(calls[0], chat_messages(history, asked, 256, model="m", memory=memory))
+
+    def test_a_lookup_request_recalls_with_and_without_its_excerpts(self):
+        import knowledge
+
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        passage = knowledge.Passage("Book", "", "Lisbon is the capital of Portugal.", 1.0)
+        with patch("browser_chat.lookup", return_value=[passage]):
+            events, calls, options = self.send(self.payload(saved, self.ASKED, offset=2, lookup=True))
+        self.assertTrue(events[-1].get("done"), events[-1])
+        self.assertEqual(self.quoted(calls[0]), [(0, self.FACT)])
+        retry = options[0]["without_excerpts"]
+        self.assertEqual(self.quoted(retry), [(0, self.FACT)])
+        self.assertIn("Lisbon is the capital", json.dumps(calls[0]))
+        self.assertNotIn("Lisbon is the capital", json.dumps(retry))
+        self.assertTrue(chat_store.load_chat(self.dir, saved["id"])["messages"][-2]["lookup"])
+
+    # Reads change nothing.
+
+    def test_a_request_that_ends_without_a_save_leaves_the_file_byte_for_byte(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=20)
+        before = self.bytes_of(saved)
+        payload = self.payload(saved, self.ASKED, offset=2)
+        for name, options in {
+            "a reply the page stopped": {"gone": True},
+            "a model error": {"error": ChatError("down"), "chunks": ()},
+        }.items():
+            with self.subTest(name):
+                self.send(payload, **options)
+                self.assertEqual(self.bytes_of(saved), before)
+        self.assertEqual(self.request("GET", f"/api/chats/{saved['id']}")[0], 200)
+        self.assertEqual(self.bytes_of(saved), before)
+
+    def test_a_saved_file_stays_a_version_one_chat_after_recall(self):
+        saved = self.seed(self.FACT, "Noted.")
+        events, calls, _ = self.send(self.payload(saved, self.ASKED))
+        reloaded = chat_store.load_chat(self.dir, saved["id"])  # the same reader every earlier version uses
+        self.assertEqual((reloaded["format"], reloaded["version"]), (chat_store.FORMAT, 1))
+        self.assertLessEqual({*reloaded} - {*saved}, {"summaries"})
+        for message in reloaded["messages"]:
+            self.assertLessEqual({*message}, {"role", "content", "time", "lookup", "turn", "truncated"})
+        # The earlier compactor, with recall off, reads the same file the same way and quotes nothing.
+        messages = [{"role": m["role"], "content": m["content"]} for m in reloaded["messages"]]
+        view = compaction.prepare(
+            messages, 0, args=self.recalling(), recall=False,
+            store_summaries=compaction.stored_summaries(reloaded, "m", chat_store.valid_summaries),
+        )
+        self.assertEqual(view.recall(messages, self.ASKED).spans, ())
+
+    def test_stop_while_recall_is_scanning_returns_without_a_reply_or_a_save(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=100)
+        before = self.bytes_of(saved)
+        real = compaction.prepare
+        flags = []
+
+        def spy(*arguments, **keywords):
+            flags.append(keywords["cancelled"])
+            return real(*arguments, **keywords)
+
+        # Nothing needs summarizing, so the only thing that can notice the stop is recall's scan.
+        small = self.seed(self.FACT, "Noted.", exchanges=100, size=100)
+        with patch("browser_chat.compaction.prepare", side_effect=spy):
+            events, calls, _ = self.send(self.payload(small, self.ASKED, offset=2), gone=True)
+        self.assertEqual((events, calls), ([], []))
+        self.assertTrue(flags and flags[0]())  # the handler's own stop flag is what recall's scan asks
+        self.assertEqual(chat_store.load_chat(self.dir, small["id"])["messages"], small["messages"])
+        self.assertEqual(self.bytes_of(saved), before)
+
+    def test_one_disk_read_per_request_before_the_model_starts(self):
+        saved = self.seed(self.FACT, "Noted.", exchanges=10)
+        real = chat_store.load_chat
+        loads = []
+        started = []
+
+        def spy(directory, chat_id, cancelled=None):
+            loads.append(chat_id)
+            return real(directory, chat_id)
+
+        with patch("chat_store.load_chat", side_effect=spy):
+            self.send(self.payload(saved, self.ASKED, offset=2), hook=lambda: started.append(len(loads)))
+        self.assertEqual(started, [1])  # recall used the copy that validated the page: no second read
+        self.assertEqual(len(loads), 2)  # the second is the revision check under the save lock
+
+    # A file too large to open.
+
+    def test_load_chat_refuses_a_file_over_the_limit_without_parsing_it(self):
+        self.assertEqual(chat_store.MAX_CHAT_BYTES, 64 * 1024 * 1024)
+        self.assertTrue(issubclass(chat_store.ChatTooLarge, ChatStoreError))
+        self.assertFalse(issubclass(chat_store.ChatTooLarge, OSError))
+        saved = self.seed("Hi", "Hello", exchanges=3)
+        size = self.path(saved["id"]).stat().st_size
+        with patch.object(chat_store, "MAX_CHAT_BYTES", size):
+            self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["id"], saved["id"])  # exactly at the limit opens
+        with patch.object(chat_store, "MAX_CHAT_BYTES", size - 1), patch("chat_store.json.load", side_effect=AssertionError):
+            with self.assertRaises(chat_store.ChatTooLarge) as caught:
+                chat_store.load_chat(self.dir, saved["id"])
+        self.assertIn("too large", str(caught.exception).lower())
+        self.assertIn(saved["id"], str(caught.exception))
+
+    def test_an_oversize_chat_is_a_visible_error_a_skipped_listing_row_and_never_a_crash(self):
+        saved = self.seed("Hi", "Hello", exchanges=3)
+        small = self.seed("Hi", "Hello", exchanges=0)
+        self.path(small["id"]).write_bytes(self.path(small["id"]).read_bytes())
+        before = self.bytes_of(saved)
+        payload = self.payload(saved, "Next", offset=2)
+        limit = self.path(small["id"]).stat().st_size + 10
+        with patch.object(chat_store, "MAX_CHAT_BYTES", limit):
+            listing = chat_store.list_status(self.dir)
+            self.assertEqual([item["id"] for item in listing.chats], [small["id"]])
+            self.assertEqual((listing.problem, listing.skipped), (None, 1))
+            status, _, body = self.request("GET", "/api/chats")
+            self.assertEqual(status, 200)
+            self.assertEqual((json.loads(body)["skipped"], len(json.loads(body)["chats"])), (1, 1))
+            self.assertEqual(self.request("GET", f"/api/chats/{saved['id']}")[0], 404)  # as an unknown chat, see below
+            events, calls, _ = self.send(payload)
+            self.assertEqual(calls, [])
+            self.assertEqual(list(events[-1]), ["error", "conflict"])  # as for a chat that is gone: nothing shows its size
+            self.assertNotIn("large", events[-1]["error"])
+            self.assertEqual(self.request("DELETE", f"/api/chats/{saved['id']}")[0], 404)
+        self.assertEqual(self.bytes_of(saved), before)
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["id"], saved["id"])  # under the limit, as before
+
+    def test_an_oversize_file_is_answered_exactly_like_an_unknown_chat_whoever_made_it(self):
+        terminal = self.seed("Hi", "Hello", exchanges=3)
+        terminal_file = chat_store.load_chat(self.dir, terminal["id"])
+        terminal_file["source"] = "terminal"
+        chat_store.save_chat(self.dir, terminal_file, written=True)
+        browser = self.seed("Hi", "Hello", exchanges=3)
+        unknown = chat_store.new_id()
+        with patch.object(chat_store, "MAX_CHAT_BYTES", 100), patch("chat_store.json.load", side_effect=AssertionError):
+            answers = {name: self.request("GET", f"/api/chats/{chat_id}") for name, chat_id in (
+                ("terminal", terminal["id"]), ("browser", browser["id"]), ("unknown", unknown),
+            )}
+        self.assertEqual({status for status, _, _ in answers.values()}, {404})
+        self.assertEqual(answers["terminal"], answers["unknown"])
+        self.assertEqual(answers["browser"], answers["unknown"])
+        for _, head, content in answers.values():
+            self.assertNotIn(terminal["id"], head + content.decode("utf-8"))
+
+    # A save that would push a chat over the limit.
+
+    def test_a_save_over_the_limit_writes_nothing_and_keeps_the_old_file(self):
+        self.assertTrue(issubclass(chat_store.ChatSaveTooLarge, ChatStoreError))
+        self.assertTrue(issubclass(chat_store.ChatSaveTooLarge, ValueError))  # the paths that catch a failed save see it
+        saved = self.seed("Hi", "Hello", exchanges=3, size=200)
+        before = self.bytes_of(saved)
+        chat_store.add_turn(saved, "More", "Words " * 200)
+        size = len(json.dumps(saved, ensure_ascii=False, indent=1).encode("utf-8"))
+        self.assertGreater(size, len(before))
+        with patch.object(chat_store, "MAX_CHAT_BYTES", size - 1), patch("chat_store.os.replace", side_effect=AssertionError):
+            with self.assertRaises(chat_store.ChatSaveTooLarge) as caught:
+                chat_store.save_chat(self.dir, saved, written=True)
+        self.assertIn("too large", str(caught.exception).lower())
+        self.assertEqual(self.bytes_of(saved), before)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])  # no temporary file left behind
+        with patch.object(chat_store, "MAX_CHAT_BYTES", size):  # exactly at the limit is written, and can be opened again
+            chat_store.save_chat(self.dir, saved, written=True)
+            self.assertEqual(len(chat_store.load_chat(self.dir, saved["id"])["messages"]), len(saved["messages"]))
+
+    def test_a_new_chat_over_the_limit_is_not_created(self):
+        saved = chat_store.new_chat(model="m", source="terminal")
+        chat_store.add_turn(saved, "Hi", "Hello " * 100)
+        with patch.object(chat_store, "MAX_CHAT_BYTES", 100):
+            with self.assertRaises(chat_store.ChatSaveTooLarge):
+                chat_store.save_chat(self.dir, saved, new=True)
+        self.assertEqual(self.files(), [])
+
+    def test_the_terminal_says_so_once_and_keeps_the_old_file(self):
+        recorder = chat_store.Recorder(self.dir, model="m", settings={})
+        recorder.record("Hi", "Hello")
+        path = self.path(recorder.chat["id"])
+        before = path.read_bytes()
+        errors = io.StringIO()
+        with patch.object(chat_store, "MAX_CHAT_BYTES", len(before)), redirect_stderr(errors):
+            recorder.record("More", "Words " * 200)
+            recorder.record("Again", "Words " * 200)
+        self.assertEqual(errors.getvalue().count("Could not save this chat"), 1)
+        self.assertIn("too large", errors.getvalue())
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_browser_shows_a_save_that_would_pass_the_limit_and_keeps_the_old_file(self):
+        saved = self.seed("Hi", "Hello", exchanges=3, size=200)
+        before = self.bytes_of(saved)
+        payload = self.payload(saved, "More", offset=0)
+        errors = io.StringIO()
+        with patch.object(chat_store, "MAX_CHAT_BYTES", len(before) + 10), redirect_stderr(errors):
+            events, calls, _ = self.send(payload, self.args(chats=self.dir, compact=False), chunks=("Words " * 200,))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(list(events[-1]), ["error"])  # the reply arrived but is not saved, and the page is told
+        self.assertIn("too large", events[-1]["error"])
+        self.assertIn("too large", errors.getvalue())
+        self.assertEqual(self.bytes_of(saved), before)
+        self.assertEqual(self.files(), [f"{saved['id']}.json"])
+        self.assertEqual(chat_store.load_chat(self.dir, saved["id"])["id"], saved["id"])
 
 
 OLD_SPANISH = "¿Cuál es la capital de España? Respóndeme en español, por favor."

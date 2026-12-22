@@ -870,13 +870,16 @@ def _blank_code(line):
     return "".join(characters)
 
 
-def _statements(text):
+def _statements(text, tick=None):
     """Yield (kind, name, old) for each statement about the speaker's name in a message, in order.
 
     Role-labelled lines, code (fenced or inline), quoted blocks ("> ...") and text to translate are someone else's.
+    tick, when given, is told the length of each line and sentence before it is read (recall uses it to check Stop).
     """
     pasted_below = False  # text that follows "translate the following:" is not the speaker's own
     for line, pasted in _lines(text):
+        if tick is not None:
+            tick(len(line) // 4 + 1)
         if pasted or pasted_below or _BLOCKQUOTE.match(line):
             continue
         line = _blank_code(line)
@@ -892,6 +895,8 @@ def _statements(text):
 
         pretending = False
         for sentence in _SENTENCE.finditer(line):
+            if tick is not None:
+                tick(len(sentence.group()) + 1)
             yield from _sentence_statements(sentence.group(), masked_at(sentence.start()), pretending)
             pretending = _SETS_UP_PRETENDING.search(sentence.group()) is not None
         pasted_below = _introduces_paste(line)
@@ -906,8 +911,10 @@ class Speaker(NamedTuple):
 MAX_EARLIER = 3
 
 
-def speaker(texts):
+def speaker(texts, tick=None):
     """Return the Speaker the user's messages of this chat (and no other text) describe.
+
+    tick, when given, hears how much text is about to be read (see _statements); it never changes the result.
 
     Quoted text, code, role-labelled lines and text to translate are someone else's words, so they are skipped.
     Introductions, corrections and withdrawals are read in order: the latest wins. A correction such as "make that
@@ -934,7 +941,7 @@ def speaker(texts):
     for text in texts:
         recent = after_name_turn
         after_name_turn = False
-        for kind, name, old in _statements(unicodedata.normalize("NFC", text)):
+        for kind, name, old in _statements(unicodedata.normalize("NFC", text), tick):
             if kind in (_WITHDRAWN, _DENIED):
                 if current is not None and (name is None or _withdraws(name, current)):
                     remember(current)

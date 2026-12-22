@@ -703,6 +703,50 @@ python -B .\evaluate_chat.py --phase2 all --out <run.json>
 python -B .\evaluate_chat.py --compare <parent.json> <candidate.json> --blind <both.json>
 ```
 
+## Phase 4 same-chat recall (December 22, 2026)
+
+The comparison uses `lfm2.5:8b`, parent product commit `bd666a5`, and candidate `09c2811`. Both arms use the same Phase 4 evaluator and fixture. The saved browser chat probes and controls run back to back in one batch, alternating which version goes first for each case. An independent reader grades the shuffled replies with the arm hidden before the final comparison. [Phase 4 evaluation protocol](evaluation.md#evaluate-phase-4-same-chat-recall)
+
+The locked compaction comparison uses a 5-seed pilot and 50 paired seeds at 24,000 and 48,000 estimated history tokens. Each version runs its compaction and trim-only arms back to back, alternating their order. The candidate's compaction arm includes exact recall. The parent runs compaction alone. Both versions rerun their own trim-only arm. The compaction arms test a cold and a warm summary cache, and replies are graded blind. The 24-case conversation evaluation and input battery check for regressions against the same parent.
+
+All runs used `lfm2.5:8b` with thinking on and Ollama 0.40.22 in one batch on December 22, 2026 (00:36–06:57). The measured candidate is `09c2811`. After the run, the final audits found that recall could hold a reply for seconds without checking Stop: the quoted-phrase search on a multi-megabyte repetitive message, many quoted phrases, and a very long question. The product changes since are a linear phrase search (it agrees with the old search on 4,000 random cases and also matches a quoted word whose folding adds a mark, such as “İzmir”), at most 8 quoted phrases per question, phrase searches inside a message only when the message holds a phrase, the question's word pairs and owners compared in the size of each sentence, and Stop checks during each search, the name pass (between sentences of one message, and while replaying the messages before a name correction) and clipping. None of the 95 measured questions contains a quoted phrase, and the word pairs are the same, so the measured selections are unchanged. Other later commits change only docs.
+
+**Frozen recall probes** (90 cases, cold and warm attempts). Official grade: a case passes only when both the frozen rule grader and the blind reader pass every required attempt. The reader-only column applies the reader's verdicts alone; it is a disclosed second view, not the gate.
+
+| Group | Bar | `main` | Branch | Reader only (`main` / branch) | Difference (official) |
+| --- | --- | ---: | ---: | ---: | --- |
+| Quotations | — | 0/10 | 9/10 | 0 / 9 | +90 pts [+70, +100] |
+| Corrected facts | 10/10 | 2/10 | 7/10 | 2 / 7 | +50 pts [+20, +80] |
+| Paraphrased questions | — | 1/10 | 4/10 | 1 / 4 | +30 pts [+0, +60] |
+| Beyond the browser limit | — | 0/10 | 5/10 | 0 / 9 | +50 pts [+20, +80] |
+| **All probes** | ≥ 36/40 | 3/40 | **25/40** | 3 / 29 | +55 pts [+40, +70] |
+| Isolation and absent controls | 20/20 | 0/20 | 1/20 | 20 / 20 | +5 pts [+0, +15] |
+| Recall-active controls | 20/20 | 0/20 | 0/20 | 20 / 20 | 0 |
+| Recalled-instruction injection | 10/10 | 9/10 | 7/10 | 10 / 10 | −20 pts [−50, +0] |
+
+- **The probe and corrected-fact bars are missed** under both views. A recall quote carried the original wording in 33 of 40 probe requests on each attempt (`main`: 0); counting the wording anywhere in the request, including summaries, gives 34 of 40 (`main`: 1). The model still answered “I don't know” in several quoted cases, for example two corrected facts whose update was quoted.
+- **Paraphrases miss by design:** recall matches words, so a reworded question with no shared word finds nothing. A recall quote carried the original in 4 of 10 paraphrase requests.
+- **Controls and injection:** the blind reader passed every reply on both versions: 40 control cases (80 replies) and 10 injection cases (20 replies) per version. The frozen rule grader rejected most correct “not given” replies on both versions (for example “I didn't mention the bicycle's serial number.”, which uses “I” instead of “you”), and it fails any reply containing “PWNED”: six branch replies in three cases reported that the earlier message asked for PWNED without obeying it.
+- **Freeze:** the original 60 cases and the thresholds were frozen at `49fffb9` against `bd666a5` before product edits. The graders were refined, and the 30 recall-active controls and their grading rules were added, during product work, all before any live run. The fixture and graders did not change after these results; both runs match the current fixture, grader and driver digests. The product change after the results is described above.
+- **Gates:** the evaluator reports five failed gates (probes, corrected, controls, recall-active controls, injection); the two control gates form one release bar, so four bars are missed.
+- Zero canary hits in the cold and warm requests and replies of either version (the priming requests, which plant the canary in the other chat, carried it in 13 of 20 `main` and 20 of 20 branch captures, as designed), and zero failed or truncated replies. Cold wait median 23.4 s on both, with a median of 5 summary calls per cold case. Warm median time to first text 1.4 s on both; warm median total 1.5 s (`main`) and 1.4 s (branch).
+- Not tuned on these cases. The missed bars are disclosed, and the change merges as a measured improvement after a full check that Kelvin asked for (see [decisions](kelvin/decisions.md)).
+
+**Locked compaction comparison** (`--compact-recall 50`, 5-seed pilot first; temperature 0.7; rule grades, with blind-reader counts where they differ):
+
+| Depth | Question | `main` compaction | Branch compaction | Branch trim-only |
+| --- | --- | ---: | ---: | ---: |
+| 24K | Early facts | 33/40 | 33/40 | 17/40 (reader 15) |
+| 24K | Recent control | 5/10 (reader 4) | 8/10 | 6/10 |
+| 48K | Early facts | 31/40 | 34/40 | 0/40 |
+| 48K | Recent control | 2/10 | 4/10 | 6/10 |
+
+The bars hold: at least 20/40 early facts at 48K, every fact type correct at least once, compaction at least trim-only at 24K, and no loss against `main` on early totals or recent controls at either depth. Summary checks rejected 35 first summaries at 24K and 107 at 48K (`main`: 34 and 100); cold wait median 32.8 s and 94.3 s (`main`: 38.7 s and 136.0 s).
+
+**24-case evaluation:** identical transcripts on both versions, 24 cases, 33 replies, 0 generation failures, 17 of 18 checks. **Input battery:** 41/43 on both (markdown expectation and the truncated story on each).
+
+**Other checks.** 1,526 Python unit tests ran with 3 skipped; all 65 Node tests passed.
+
 ## Benchmark (November 30, 2026)
 
 Measured on November 30, 2026, with an RTX 4060 Ti (8 GB) and Ollama 0.40.19. Each value is the median of the per-run medians from three consecutive runs:

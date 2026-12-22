@@ -1,11 +1,13 @@
 """Tests for automatic compaction: chunks, pins, the check, the cache, cancelling, and the messages sent."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 import io
 import json
 import random
 import threading
 import time
+import unicodedata
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -13,6 +15,7 @@ from http.client import HTTPConnection
 
 import chat_store
 import knowledge
+import local_chat
 from csoulgpt import compaction
 from csoulgpt.compaction import (
     CHUNK_TOKENS, PIN_SHARE, SUMMARY_SHARE, TARGET, TRIGGER, Compaction, Summary, SummaryCache, closed_chunks,
@@ -20,11 +23,13 @@ from csoulgpt.compaction import (
     unsupported_items,
 )
 from csoulgpt.errors import ChatError, ReplyCancelled
-from csoulgpt.language import language_request, name_note, needs_reminder, user_name
+from csoulgpt.language import language_request, name_note, needs_reminder, speaker, user_name
 from csoulgpt.prompts import (
-    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, RATING_NOTE, TRANSLATION_NOTE,
-    _build_messages, lookup_messages, message_cost, system_prompt,
+    CONTEXT_LENGTH, CONTEXT_RESERVE, CONTINUE_PROMPT, ENGLISH_REMINDER, MESSAGE_TOO_LONG, RATING_NOTE, RECALL_TOKENS,
+    TRANSLATION_NOTE, _build_messages, _keep_exchanges, _mentions_name, _task_note, lookup_messages, message_cost,
+    system_prompt,
 )
+from csoulgpt.recall import RECALL_RULE, RECALL_SCAN_MESSAGES, Recall, Span
 
 
 # What main (68a27e3) did for English, with the translation path removed: with compaction off or not needed, the messages
@@ -79,6 +84,79 @@ def legacy_build_messages(history, prompt, max_tokens, partial, *, model, excerp
     if reminded:
         latest.insert(len(latest) if switching else -1, reminder)
     return [system, *history[start:], *latest]
+
+
+# What _build_messages did before exact recall existed (d75854a): with recall finding nothing, or switched off, the
+# request must be byte for byte what this builds.
+def build_messages_before_recall(history, prompt, max_tokens, partial, *, model, excerpts="", memory=None):
+    system = {"role": "system", "content": system_prompt(model)}
+    latest = [{"role": "user", "content": prompt}]
+    if partial is not None:
+        latest.extend([
+            {"role": "assistant", "content": partial},
+            {"role": "user", "content": CONTINUE_PROMPT},
+        ])
+    own_words = list(latest)
+    if CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system) - sum(map(message_cost, latest)) < 0:
+        raise ChatError(MESSAGE_TOO_LONG)
+    name, earlier = speaker([message["content"] for message in [*history, *own_words] if message["role"] == "user"])
+    name_prompt = prompt if partial is None else None
+    note = name_note(name, earlier, name_prompt)
+    if note:
+        system["content"] += " " + note
+    if excerpts:
+        system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
+        latest[0] = {"role": "user", "content": f"{excerpts}\n\n{prompt}"}
+    remaining = CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE - message_cost(system)
+    remaining -= sum(message_cost(message) for message in latest)
+    if remaining < 0:
+        raise ChatError(MESSAGE_TOO_LONG)
+    request = language_request(prompt) if partial is None else None
+    switching = request is not None and request.code != "en"
+    reminded = switching or needs_reminder(own_words)
+    if reminded:
+        remaining -= message_cost(ENGLISH_REMINDER)
+    task = _task_note(prompt)
+    if task is not None:
+        remaining -= message_cost(task)
+    if remaining < 0:
+        raise ChatError(MESSAGE_TOO_LONG)
+    start = len(history)
+    recalled = []
+    if memory is not None and memory.active:
+        floor = memory.floor(len(history))
+        room = remaining
+        start, remaining, reminded = _keep_exchanges(history, start, max(floor, len(history) - 2), remaining, reminded)
+        record = memory.message(history, room=room, available=remaining)
+        if record is not None:
+            record_cost = message_cost(record)
+            if not reminded and needs_reminder([record]):
+                record = memory.message(history, room=room, available=remaining - message_cost(ENGLISH_REMINDER))
+                if record is not None and needs_reminder([record]):
+                    record_cost = message_cost(record) + message_cost(ENGLISH_REMINDER)
+                    reminded = True
+                elif record is not None:
+                    record_cost = message_cost(record)
+            if record is not None:
+                remaining -= record_cost
+                recalled = [record]
+        if start == max(len(history) - 2, 0) or len(history) < 2:
+            start, remaining, reminded = _keep_exchanges(history, start, floor, remaining, reminded)
+    else:
+        start, remaining, reminded = _keep_exchanges(history, start, 0, remaining, reminded)
+    if reminded:
+        latest.insert(len(latest) if switching else -1, ENGLISH_REMINDER)
+    if task is not None:
+        latest.append(task)
+    visible = [*recalled, *history[start:], *latest]
+    if earlier:
+        contents = [unicodedata.normalize("NFC", message["content"]).casefold() for message in visible]
+        present = tuple(old for old in earlier if any(_mentions_name(text, old.casefold()) for text in contents))
+        if present != earlier:
+            system["content"] = system_prompt(model) + " " + name_note(name, present, name_prompt, withdrawn=True)
+            if excerpts:
+                system["content"] += " " + knowledge.OPEN_EXCERPT_RULE
+    return [system, *visible]
 
 
 MODEL = "test-model"
@@ -1151,6 +1229,840 @@ class OllamaSummarizerTests(unittest.TestCase):
         with patch("local_chat.HTTPConnection", return_value=connection), patch("local_chat.HTTPSConnection"):
             with self.assertRaises(ChatError):
                 compaction.ollama_summarizer(SimpleNamespace(model=MODEL), [])
+
+
+FACT = "My sister lives in Lisbon."
+ASKED = "Where does my sister live?"
+
+
+def recall_history(count=30, fact=FACT):
+    """A long chat whose very first message holds a fact, which compaction covers."""
+    history = conversation_of(count)
+    history[0]["content"] = fact + " " + history[0]["content"]
+    return history
+
+
+def quote_of(messages):
+    """The recall message of a request, or None."""
+    found = [message for message in messages if message["role"] == "system" and message["content"].startswith(RECALL_RULE)]
+    assert len(found) <= 1
+    return found[0] if found else None
+
+
+def older_exchanges(messages):
+    """How many exchanges beyond the newest one a request sends word for word."""
+    return (len([message for message in messages if message["role"] != "system"]) - 3) // 2
+
+
+@contextmanager
+def no_recall(view):
+    """A fresh copy of the view whose recall finds nothing: the request as it would be without the feature.
+
+    A view remembers its selection for the turn, so a copy with an empty memory is needed to compare.
+    """
+    with patch("csoulgpt.compaction.find_recall", return_value=Recall()):
+        yield replace(view, _recalls={})
+
+
+class RecallRequestTests(unittest.TestCase):
+    def setUp(self):
+        self.args = arguments()
+        self.history = recall_history()
+        self.view = prepare(self.history, 0, args=self.args, recall=True)
+        self.assertGreater(self.view.floor(len(self.history)), 0)
+
+    def request(self, prompt=ASKED, partial=None, history=None, view=None, max_tokens=2048, **keywords):
+        return _build_messages(
+            self.history if history is None else history, prompt, max_tokens, partial, model=MODEL,
+            memory=self.view if view is None else view, **keywords,
+        )
+
+    def test_a_matching_question_adds_one_quote_between_the_memory_and_the_history(self):
+        messages = self.request()
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
+        self.assertTrue(messages[1]["content"].startswith("Record of earlier messages"))
+        self.assertIs(messages[2], quote)
+        floor = self.view.floor(len(self.history))
+        self.assertEqual([m for m in messages[3:] if m["role"] != "system"][:-1], self.history[floor:])
+        entry = json.loads(quote["content"].splitlines()[1])
+        self.assertEqual((entry["message"], entry["role"]), (1, "user"))
+        self.assertIn(FACT, entry["text"])
+        self.assertLessEqual(message_cost(quote), RECALL_TOKENS)
+        self.assertLessEqual(sum(message_cost(message) for message in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+
+    def test_the_stats_are_kept_apart_from_the_compaction_stats(self):
+        before = (self.view.stats.summarized, self.view.stats.dropped)
+        self.request()
+        stats = self.view.recall_stats
+        self.assertEqual((stats.spans, stats.indices), (1, [0]))
+        self.assertEqual(stats.scanned, self.view.floor(len(self.history)))
+        self.assertGreaterEqual(stats.candidates, 1)
+        self.assertGreater(stats.tokens, 0)
+        self.assertEqual((self.view.stats.summarized, self.view.stats.dropped), before)
+
+    def test_requests_are_byte_identical_to_the_old_code_when_recall_adds_nothing(self):
+        checked = 0
+        cases = [(prompt, None, "") for prompt in (
+            "What is the boiling point of water?", "Hello", "Reply in Spanish please", "Say good morning to me",
+            "Rate my Spanish translation of that.", "Translate this into Spanish: good morning", "What is my name?",
+        )] + [
+            ("Hello", "A cut-off reply", ""), ("Where does my brother live?", "A cut-off reply", ""),
+            ("Who wrote it?", None, "[1] Title: some text about the Eiffel Tower"),
+        ]
+        for history in (self.history, conversation_of(30), conversation_of(3), []):
+            view = prepare(history, 0, args=self.args, recall=True)
+            for memory in (view, None, Compaction(), Compaction(recalling=True)):
+                for prompt, partial, excerpts in cases:
+                    with self.subTest(history=len(history), memory=type(memory).__name__, prompt=prompt, partial=partial):
+                        expected = build_messages_before_recall(
+                            history, prompt, 2048, partial, model=MODEL, memory=memory, excerpts=excerpts,
+                        )
+                        actual = _build_messages(history, prompt, 2048, partial, model=MODEL, memory=memory, excerpts=excerpts)
+                        self.assertEqual(json.dumps(actual), json.dumps(expected))
+                        self.assertIsNone(quote_of(actual))
+                        checked += 1
+        self.assertGreater(checked, 100)
+
+    def test_a_chat_with_nothing_hidden_does_no_recall_work_and_is_the_old_request(self):
+        def no_work(*arguments, **keywords):
+            raise AssertionError("recall did work although nothing is hidden")
+
+        for history in ([], conversation_of(1), conversation_of(3), conversation_of(6)):
+            view = prepare(history, 0, args=self.args, recall=True)
+            with patch("csoulgpt.compaction.find_recall", side_effect=no_work), patch("csoulgpt.compaction.fingerprint", side_effect=no_work):
+                for prompt in (ASKED, "What is the boiling point of water?"):
+                    with self.subTest(history=len(history), prompt=prompt):
+                        actual = _build_messages(history, prompt, 2048, None, model=MODEL, memory=view)
+                        expected = _build_messages(history, prompt, 2048, None, model=MODEL, memory=None)
+                        self.assertEqual(json.dumps(actual), json.dumps(expected))
+                        self.assertFalse(view.hides(0))
+                self.assertFalse(view.recall(history, ASKED))
+
+    def test_hides_follows_what_the_request_does_not_send(self):
+        self.assertFalse(Compaction(recalling=True).hides(0))
+        self.assertTrue(Compaction(recalling=True).hides(2))  # the budget left the oldest messages out
+        self.assertTrue(Compaction(base=2, covered_until=2, prefix=({"role": "user", "content": "x"},) * 4, recalling=True).hides(0))
+        self.assertFalse(Compaction(base=2, covered_until=2, prefix=(), recalling=True).hides(0))
+
+    def test_a_hit_changes_only_by_the_quote_when_there_is_room(self):
+        for prompt in (ASKED, "Where does my sister live? Reply in Spanish please", "Translate this into Spanish: my sister lives far"):
+            for partial in (None, "A cut-off reply"):
+                with self.subTest(prompt=prompt, partial=partial):
+                    with_quote = self.request(prompt, partial, max_tokens=256)
+                    quote = quote_of(with_quote)
+                    self.assertIsNotNone(quote)
+                    with no_recall(self.view) as empty:
+                        without = self.request(prompt, partial, view=empty, max_tokens=256)
+                    self.assertEqual([message for message in with_quote if message is not quote], without)
+
+    def test_no_compact_never_recalls(self):
+        off = arguments(compact=False)
+        self.assertIsNone(prepare(self.history, 0, args=off))
+        messages = _build_messages(self.history, ASKED, 2048, None, model=MODEL, memory=None)
+        self.assertIsNone(quote_of(messages))
+        self.assertEqual(messages, build_messages_before_recall(self.history, ASKED, 2048, None, model=MODEL))
+
+    def test_a_chat_still_under_the_trigger_has_nothing_hidden(self):
+        history = recall_history(3)
+        view = prepare(history, 0, args=self.args, recall=True)
+        self.assertFalse(view.active)
+        self.assertIsNone(quote_of(self.request(history=history, view=view)))
+
+    def test_recall_is_off_unless_the_caller_asks_for_it(self):
+        # prepare() without recall=True is the compaction alone, as the older evaluations run it.
+        plain = prepare(self.history, 0, args=self.args)
+        self.assertTrue(plain.active)
+        self.assertFalse(plain.recallable)
+        messages = self.request(view=plain)
+        self.assertIsNone(quote_of(messages))
+        self.assertEqual(json.dumps(messages), json.dumps(
+            build_messages_before_recall(self.history, ASKED, 2048, None, model=MODEL, memory=plain)
+        ))
+
+    def test_a_continuation_quotes_the_same_message(self):
+        messages = self.request(ASKED, "The cut-off part of an answer")
+        self.assertIsNotNone(quote_of(messages))
+        self.assertEqual(messages[-3:], [
+            {"role": "user", "content": ASKED}, {"role": "assistant", "content": "The cut-off part of an answer"},
+            {"role": "user", "content": CONTINUE_PROMPT},
+        ])
+
+    def test_lookup_requests_keep_their_excerpts_first_and_recall_takes_what_is_left(self):
+        passages = [knowledge.Passage("Title One", "", " ".join(["fact"] * 50), 1.0)]
+        messages, used = lookup_messages(self.history, ASKED, 2048, passages, model=MODEL, memory=self.view)
+        self.assertEqual(len(used), 1)
+        self.assertIsNotNone(quote_of(messages))
+        self.assertTrue(messages[-1]["content"].endswith(ASKED))
+        room = CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE
+        huge = words("excerpt", room - 1200)
+        messages = self.request(excerpts=huge)  # nearly no room is left: recall gives way, nothing raises
+        self.assertEqual(messages[-1]["content"], f"{huge}\n\n{ASKED}")
+        self.assertLessEqual(sum(message_cost(message) for message in messages), room)
+
+    def test_a_tight_budget_reserves_the_quote_before_older_exchanges(self):
+        displaced = 0
+        room = CONTEXT_LENGTH - CONTEXT_RESERVE
+        for max_tokens in range(26000, 30400, 40):
+            with no_recall(self.view) as empty:
+                base = self.request(max_tokens=max_tokens, view=empty)
+            messages = self.request(max_tokens=max_tokens)
+            quote = quote_of(messages)
+            with self.subTest(max_tokens=max_tokens):
+                self.assertLessEqual(sum(message_cost(message) for message in messages), room - max_tokens)
+                if base[-3:-1] == self.history[-2:]:
+                    self.assertEqual(messages[-3:-1], self.history[-2:])  # the newest exchange is never displaced
+                self.assertEqual(messages[1], base[1])  # nor the memory record
+                if quote is not None:
+                    self.assertIs(messages[2], quote)
+                    self.assertGreaterEqual(older_exchanges(messages), older_exchanges(base) - 1)
+                    displaced += older_exchanges(messages) < older_exchanges(base)
+        self.assertGreater(displaced, 0, "the quote should take an older exchange's room when the budget is tight")
+
+    def test_with_almost_no_room_the_quote_is_left_out_without_an_error(self):
+        room = CONTEXT_LENGTH - CONTEXT_RESERVE
+        absent = 0
+        for max_tokens in range(29400, 31200, 40):
+            with self.subTest(max_tokens=max_tokens):
+                try:
+                    messages = self.request(max_tokens=max_tokens)
+                except ChatError:
+                    continue
+                self.assertLessEqual(sum(message_cost(message) for message in messages), room - max_tokens)
+                absent += quote_of(messages) is None
+        self.assertGreater(absent, 0)
+
+    def test_a_non_english_quote_brings_the_reminder_and_the_room_for_it(self):
+        accented = recall_history(fact="My sister Zoë lives in Lisbon.")
+        accented_view = prepare(accented, 0, args=self.args, recall=True)
+        messages = self.request(history=accented, view=accented_view)
+        self.assertIsNotNone(quote_of(messages))
+        self.assertIn("Reply in English only", messages[-2]["content"])
+        self.assertEqual(messages[-4:-2], accented[-2:])
+        room = CONTEXT_LENGTH - CONTEXT_RESERVE
+
+        def threshold(history, view):
+            """The largest reply size at which the quote no longer fits, and the invariant checked along the way."""
+            lost = None
+            for max_tokens in range(29500, 30900, 8):
+                found = self.request(history=history, view=view, max_tokens=max_tokens)
+                quoted = quote_of(found) is not None
+                reminded = any(message == ENGLISH_REMINDER for message in found)
+                if history is accented:
+                    self.assertEqual(quoted, reminded, max_tokens)  # a reminder only because of the quote, and always with it
+                self.assertLessEqual(sum(message_cost(message) for message in found), room - max_tokens)
+                if not quoted and lost is None:
+                    lost = max_tokens
+            return lost
+
+        plain_lost, accented_lost = threshold(self.history, self.view), threshold(accented, accented_view)
+        self.assertIsNotNone(plain_lost)
+        self.assertIsNotNone(accented_lost)
+        # The accented quote runs out of room sooner by about the reminder's own cost.
+        self.assertGreaterEqual(plain_lost - accented_lost, message_cost(ENGLISH_REMINDER) - 10)
+
+    def test_a_pinned_claim_that_was_withdrawn_is_answered_by_the_withdrawal(self):
+        history = conversation_of(30)
+        history[0]["content"] = "My car is a 2015 Honda. " + history[0]["content"]
+        history[2]["content"] = "Forget what I said about my car. " + history[2]["content"]
+        view = prepare(history, 0, args=self.args, recall=True)
+        messages = self.request("What car do I drive?", history=history, view=view)
+        self.assertIn("- My car is a 2015 Honda.", messages[1]["content"])  # the pin is still in the record
+        quote = quote_of(messages)
+        entries = [json.loads(line) for line in quote["content"].splitlines()[1:]]
+        self.assertEqual([entry["message"] for entry in entries], [3])  # the claim is the pin the record already shows
+        self.assertTrue(entries[0]["text"].startswith("Forget what I said about my car."))
+        self.assertIn("replace earlier ones", quote["content"])
+
+    def test_recalled_text_never_changes_the_name_or_the_notes(self):
+        history = recall_history()
+        history[2]["content"] = "My name is Jo. " + history[2]["content"]
+        view = prepare(history, 0, args=self.args, recall=True)
+        for prompt in (
+            "Where does my sister live? What is my name?", "Where does my sister live? Rate my Spanish translation.",
+            "Where does my sister live? Reply in Spanish please", "Where does my sister live? Translate this into French: hello",
+        ):
+            with self.subTest(prompt=prompt):
+                with_quote = self.request(prompt, history=history, view=view, max_tokens=256)
+                self.assertIsNotNone(quote_of(with_quote))
+                with no_recall(view) as empty:
+                    without = self.request(prompt, history=history, view=empty, max_tokens=256)
+                self.assertEqual(with_quote[0], without[0])  # system prompt, name note, excerpt rule
+                self.assertEqual(with_quote[-2:], without[-2:])  # the latest message and the notes after it
+                self.assertEqual(
+                    [message for message in with_quote if message["role"] != "system"],
+                    [message for message in without if message["role"] != "system"],
+                )
+
+    def test_a_withdrawn_name_inside_a_quote_is_called_out_by_the_existing_name_note(self):
+        history = recall_history(fact="My name is Jo and my sister lives in Lisbon.")
+        history[2]["content"] = "My name isn't Jo. " + history[2]["content"]
+        view = prepare(history, 0, args=self.args, recall=True)
+        messages = self.request(history=history, view=view, max_tokens=256)
+        self.assertIn("Jo", quote_of(messages)["content"])
+        self.assertIn("withdrew it", messages[0]["content"])
+        self.assertEqual(speaker([m["content"] for m in history if m["role"] == "user"]).name, None)
+
+    def test_the_selection_is_made_once_for_all_the_requests_of_a_turn(self):
+        real = compaction.find_recall
+        with patch("csoulgpt.compaction.find_recall", side_effect=real) as spy:
+            self.request()
+            self.request()
+            self.request(ASKED, "A cut-off part")
+            passages = [knowledge.Passage("Title One", "", "fact " * 30, 1.0)]
+            lookup_messages(self.history, ASKED, 2048, passages, model=MODEL, memory=self.view)
+            self.assertEqual(spy.call_count, 1)
+            self.request("Where does my brother live?")
+            self.assertEqual(spy.call_count, 2)
+
+    def test_cancelling_during_the_scan_raises_the_cancel_error(self):
+        flag = []
+        view = prepare(self.history, 0, args=self.args, cancelled=lambda: bool(flag), recall=True)
+        self.request(view=view)
+        flag.append(True)
+        with self.assertRaises(ReplyCancelled):
+            self.request("Where does my brother live?", view=view)
+
+
+class RecallPrefixTests(unittest.TestCase):
+    """A browser page that left its oldest messages out still recalls them: a prefix of hidden originals."""
+
+    def setUp(self):
+        self.prefix = (
+            {"role": "user", "content": FACT}, {"role": "assistant", "content": "Lovely."},
+            {"role": "user", "content": "I also like tea."}, {"role": "assistant", "content": "Nice."},
+        )
+        self.page = conversation_of(2)
+
+    def view(self, prefix=None):
+        prefix = self.prefix if prefix is None else prefix
+        return Compaction(base=len(prefix) // 2, covered_until=len(prefix) // 2, prefix=tuple(prefix), recalling=True)
+
+    def test_an_offset_view_with_no_summaries_still_recalls_from_the_prefix(self):
+        view = self.view()
+        self.assertFalse(view.active)
+        messages = _build_messages(self.page, ASKED, 2048, None, model=MODEL, memory=view)
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
+        self.assertEqual(json.loads(quote["content"].splitlines()[1])["message"], 1)
+        self.assertEqual([m for m in messages if m["role"] != "system"], [*self.page, {"role": "user", "content": ASKED}])
+        self.assertEqual(view.recall_stats.scanned, len(self.prefix))
+
+    def test_message_numbers_in_the_page_are_counted_after_the_prefix(self):
+        page = self.page
+        page[0]["content"] = "The garage code is purple."
+        found = _build_messages(page, "Hello", 2048, None, model=MODEL, memory=self.view())
+        self.assertIsNone(quote_of(found))  # the page's own messages are sent word for word, never quoted
+        view = Compaction(
+            base=len(self.prefix) // 2, covered_until=len(self.prefix) // 2 + 1, prefix=self.prefix,
+            summaries=[Summary("k", MODEL, 2, 3, SUMMARY)], recalling=True,
+        )
+        found = _build_messages(page + conversation_of(2, first=5), "What is the garage code?", 2048, None, model=MODEL, memory=view)
+        entry = json.loads(quote_of(found)["content"].splitlines()[1])
+        self.assertEqual((entry["message"], entry["text"]), (5, "The garage code is purple."))
+
+    def test_without_a_prefix_the_request_is_the_old_one(self):
+        for prefix in ((), None):
+            view = Compaction(base=2, covered_until=2, recalling=True)
+            view = view if prefix is None else Compaction(base=2, covered_until=2, prefix=prefix, recalling=True)
+            for prompt in (ASKED, "Hello"):
+                with self.subTest(prefix=prefix, prompt=prompt):
+                    actual = _build_messages(self.page, prompt, 2048, None, model=MODEL, memory=view)
+                    self.assertEqual(json.dumps(actual), json.dumps(
+                        build_messages_before_recall(self.page, prompt, 2048, None, model=MODEL, memory=view)
+                    ))
+
+    def test_a_prefix_miss_is_the_old_request_too(self):
+        view = self.view()
+        actual = _build_messages(self.page, "What is the boiling point of water?", 2048, None, model=MODEL, memory=view)
+        expected = build_messages_before_recall(self.page, "What is the boiling point of water?", 2048, None, model=MODEL, memory=view)
+        self.assertEqual(json.dumps(actual), json.dumps(expected))
+
+    def test_prepare_hands_the_prefix_and_the_cancel_flag_to_the_view(self):
+        args = arguments()
+        history = conversation_of(3)
+        flag = lambda: False
+        view = prepare(history, 4, args=args, prefix=self.prefix, cancelled=flag, recall=True)
+        self.assertTrue(view.recalling)
+        self.assertEqual(view.prefix, self.prefix)
+        self.assertIs(view.cancelled, flag)
+        self.assertIsNone(view.recall_stats)
+        # prepare() never summarizes or changes anything because of the prefix
+        self.assertEqual((view.base, args.summarizer.calls), (2, []))
+
+    def test_a_prefix_longer_than_the_offset_is_not_read_twice(self):
+        both = (*self.prefix, *self.page)
+        view = Compaction(base=2, covered_until=2, prefix=both, recalling=True)
+        quote = quote_of(_build_messages(self.page, ASKED, 2048, None, model=MODEL, memory=view))
+        self.assertEqual(json.loads(quote["content"].splitlines()[1])["message"], 1)
+        self.assertEqual(view.recall_stats.scanned, len(self.prefix))
+
+class RecallVisibleCorrectionTests(unittest.TestCase):
+    """A message sent word for word never removes a hidden claim: the claim is quoted and the model reads the message after it."""
+
+    WORDING = "What exactly did I say about where my sister lives, word for word?"
+
+    def setUp(self):
+        self.args = arguments()
+
+    def corrected(self, text, *, at=-4, count=30):
+        """A long chat whose first message holds the fact and whose message `at` starts with the later words."""
+        history = recall_history(count)
+        history[at]["content"] = text + " " + history[at]["content"]
+        return history
+
+    def request(self, history, prompt=ASKED, view=None):
+        view = view or prepare(history, 0, args=self.args, recall=True)
+        self.assertGreater(view.floor(len(history)), 0)
+        return _build_messages(history, prompt, 2048, None, model=MODEL, memory=view), view
+
+    def test_the_fact_is_quoted_when_nothing_visible_corrects_it(self):
+        for text in ("I like tea.", "Does my sister still live in Lisbon?", "My brother lives in Madrid."):
+            with self.subTest(text=text):
+                messages, _ = self.request(self.corrected(text))
+                self.assertIn(FACT, quote_of(messages)["content"])
+
+    def test_a_visible_replacement_never_removes_the_quote_and_is_read_after_it(self):
+        for text in ("Actually, my sister lives in Porto now.", "Forget what I said about my sister."):
+            for at in (-4, -2, -8):
+                with self.subTest(text=text, at=at):
+                    history = self.corrected(text, at=at)
+                    messages, view = self.request(history)
+                    quote = quote_of(messages)
+                    self.assertIn(FACT, quote["content"])
+                    sent = [message["content"] for message in messages[messages.index(quote) + 1:]]
+                    self.assertTrue(any(content.startswith(text) for content in sent))  # after the quote, word for word
+                    self.assertEqual(view.recall_stats.indices, [0])  # the visible message is never a span
+
+    def test_a_wording_request_quotes_the_old_words_only(self):
+        history = self.corrected("Actually, my sister lives in Porto now.")
+        messages, view = self.request(history, self.WORDING)
+        entries = [json.loads(line) for line in quote_of(messages)["content"].splitlines()[1:]]
+        self.assertEqual([entry["message"] for entry in entries], [1])
+        self.assertIn(FACT, entries[0]["text"])
+        self.assertNotIn("replaced_by", entries[0])
+
+    def test_the_selection_does_not_depend_on_the_visible_messages(self):
+        real = compaction.find_recall
+        history = recall_history()
+        view = prepare(history, 0, args=self.args, recall=True)
+        later = self.corrected("Actually, my sister lives in Porto now.")
+        with patch("csoulgpt.compaction.find_recall", side_effect=real) as spy:
+            self.assertTrue(view.recall(history, ASKED))
+            self.assertTrue(view.recall(later, ASKED))  # same hidden part, a different visible one
+            self.assertEqual(spy.call_count, 1)
+
+    def test_find_recall_gets_only_the_hidden_history(self):
+        history = self.corrected("Actually, my sister lives in Porto now.")
+        view = prepare(history, 0, args=self.args, recall=True)
+        floor = view.floor(len(history))
+        with patch("csoulgpt.compaction.find_recall", return_value=Recall()) as spy:
+            view.recall(history, ASKED)
+        self.assertEqual(spy.call_args.args[1], [(0, history[:floor])])
+        self.assertNotIn("after", spy.call_args.kwargs)
+
+    def test_the_name_and_notes_are_the_same_with_and_without_the_quote(self):
+        history = self.corrected("Actually, my sister lives in Porto now. My name is Jo.")
+        messages, view = self.request(history, "Where does my sister live? What is my name?")
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
+        with no_recall(view) as empty:
+            without, _ = self.request(history, "Where does my sister live? What is my name?", empty)
+        self.assertEqual(json.dumps([message for message in messages if message is not quote]), json.dumps(without))
+
+
+class RecallVisibleCorrectionPrefixTests(unittest.TestCase):
+    """The same, when the hidden claim is in the saved prefix a browser page left out."""
+
+    def setUp(self):
+        self.prefix = (
+            {"role": "user", "content": FACT}, {"role": "assistant", "content": "Lovely."},
+            {"role": "user", "content": "I also like tea."}, {"role": "assistant", "content": "Nice."},
+        )
+
+    def view(self):
+        return Compaction(base=2, covered_until=2, prefix=self.prefix, recalling=True)
+
+    def ask(self, page, prompt=ASKED, view=None):
+        return _build_messages(page, prompt, 2048, None, model=MODEL, memory=view or self.view())
+
+    def test_a_message_on_the_page_never_removes_a_claim_in_the_prefix(self):
+        for text in (
+            "Actually, my sister lives in Porto now.", "Forget what I said about my sister.", "Actually, my sister moved to Faro.",
+            "My sister now lives in Faro.", "Actually, my sister likes tea.", "Actually, my brother moved to Faro.",
+        ):
+            with self.subTest(text=text):
+                page = conversation_of(2)
+                page[0]["content"] = text
+                messages = self.ask(page)
+                quote = quote_of(messages)
+                self.assertIn(FACT, quote["content"])
+                self.assertNotIn("replaced_by", quote["content"])
+                self.assertTrue(any(message["content"] == text for message in messages))  # sent, after the quote
+
+    def test_a_correction_after_summarized_exchanges_of_the_page_leaves_the_claim_quoted(self):
+        page = conversation_of(2) + conversation_of(2, first=5)
+        page[4]["content"] = "Actually, my sister lives in Porto now."
+        view = Compaction(
+            base=2, covered_until=3, prefix=self.prefix, summaries=[Summary("k", MODEL, 2, 3, SUMMARY)], recalling=True,
+        )
+        self.assertEqual(view.floor(len(page)), 2)
+        self.assertIn(FACT, quote_of(self.ask(page, view=view))["content"])
+
+    def test_without_a_correction_the_prefix_claim_is_quoted(self):
+        page = conversation_of(2)
+        page[0]["content"] = "Does my sister still live in Lisbon?"
+        self.assertIn(FACT, quote_of(self.ask(page))["content"])
+
+    def test_a_later_message_of_the_prefix_that_scores_is_quoted_with_the_claim(self):
+        prefix = (*self.prefix[:2], {"role": "user", "content": "My sister now lives in Faro."}, self.prefix[3])
+        view = Compaction(base=2, covered_until=2, prefix=prefix, recalling=True)
+        entries = [json.loads(line) for line in quote_of(self.ask(conversation_of(2), view=view))["content"].splitlines()[1:]]
+        self.assertEqual([(entry["message"], entry["text"]) for entry in entries], [(1, FACT), (3, "My sister now lives in Faro.")])
+
+
+class RecallVisibleCorrectionTerminalTests(unittest.TestCase):
+    """The terminal loop, with a fake model: a later message is read by the model after the quote, never instead of it."""
+
+    def run_chat(self, texts):
+        """Chat with the user messages `texts`, then ASKED; the requests the fake model got."""
+        sent = []
+        answers = [message["content"] for message in conversation_of(len(texts) + 1)[1::2]]
+
+        def reply(args, messages, **_):
+            sent.append(messages)
+            yield answers[len(sent) - 1]
+
+        args = arguments(
+            prompt=None, temperature=0.7, think=False, api_key="key", reply_slots=threading.BoundedSemaphore(2),
+        )
+        with patch("builtins.input", side_effect=[*texts, ASKED, "/exit"]), patch("local_chat.stream_reply", side_effect=reply):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(local_chat.chat(args), 0)
+        return sent
+
+    def texts(self, *later):
+        users = [message["content"] for message in recall_history()[0::2]]
+        return [*users, *later]
+
+    def test_the_fact_is_quoted_with_or_without_a_later_message(self):
+        sent = self.run_chat(self.texts())
+        self.assertIn(FACT, quote_of(sent[-1])["content"])
+        for later in ("Actually, my sister lives in Porto now.", "Forget what I said about my sister."):
+            with self.subTest(later=later):
+                sent = self.run_chat(self.texts(later))
+                self.assertIn(FACT, quote_of(sent[-1])["content"])
+                self.assertIn(later, [message["content"] for message in sent[-1]])  # the model reads the later message itself
+
+
+class RecallDroppedCorrectionTests(unittest.TestCase):
+    """A later message the budget leaves out is hidden like the claim, and is quoted beside it."""
+
+    CORRECTION = "Actually, my sister lives in Porto now."
+
+    def setUp(self):
+        self.args = arguments()
+        self.history = recall_history(30)
+        self.view = prepare(self.history, 0, args=self.args, recall=True)
+        self.floor = self.view.floor(len(self.history))
+        self.assertGreater(self.floor, 0)
+
+    def corrected(self, pad, correction=None):
+        """The history with the correction in the oldest message sent word for word, followed by `pad` characters."""
+        history = [dict(message) for message in self.history]
+        history[self.floor]["content"] = (correction or self.CORRECTION) + " " + "lorem " * (pad // 6)
+        return history
+
+    def request(self, history, view=None):
+        return _build_messages(history, ASKED, 2048, None, model=MODEL, memory=view or self.view)
+
+    def sent(self, messages, correction=None):
+        return any((correction or self.CORRECTION) in message["content"] for message in messages if message["role"] != "system")
+
+    @staticmethod
+    def entries(messages):
+        quote = quote_of(messages)
+        return [] if quote is None else [json.loads(line) for line in quote["content"].splitlines()[1:]]
+
+    def test_a_correction_the_budget_drops_is_quoted_beside_the_claim(self):
+        for correction in (self.CORRECTION, "Actually, my sister is living in Porto.", "No, my sister now lives in Porto."):
+            with self.subTest(correction=correction):
+                messages = self.request(self.corrected(400_000, correction))  # far more than the context holds
+                self.assertFalse(self.sent(messages, correction))
+                entries = self.entries(messages)
+                self.assertTrue(any(FACT in entry["text"] for entry in entries), entries)
+                self.assertTrue(any(correction in entry["text"] for entry in entries), entries)
+                self.assertTrue(all("replaced_by" not in entry for entry in entries))
+                self.assertLessEqual(len(entries), 2)
+                self.assertLessEqual(message_cost(quote_of(messages)), RECALL_TOKENS)
+
+    def test_a_dropped_correction_about_someone_else_is_not_quoted(self):
+        messages = self.request(self.corrected(400_000, "Actually, her sister moved to Porto."))
+        entries = self.entries(messages)
+        self.assertEqual([entry["message"] for entry in entries], [1])
+        self.assertIn(FACT, entries[0]["text"])
+
+    def test_a_correction_that_is_sent_is_read_after_the_quote(self):
+        messages = self.request(self.corrected(0))
+        self.assertTrue(self.sent(messages))
+        self.assertIn(FACT, quote_of(messages)["content"])
+
+    def test_the_claim_is_always_quoted_and_the_correction_too_once_it_is_not_sent(self):
+        # Sweep the size of the correcting message across the point where the budget stops holding it.
+        outcomes = set()
+        for pad in range(0, 160_000, 4_000):
+            with self.subTest(pad=pad):
+                messages = self.request(self.corrected(pad))
+                entries = self.entries(messages)
+                outcomes.add(self.sent(messages))
+                self.assertTrue(any(FACT in entry["text"] for entry in entries))
+                self.assertTrue(self.sent(messages) or any(self.CORRECTION in entry["text"] for entry in entries))
+                self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+        self.assertEqual(outcomes, {True, False})  # the sweep did cross the boundary
+
+    def test_the_newest_exchange_is_always_sent(self):
+        history = self.corrected(400_000)
+        messages = self.request(history)
+        self.assertEqual([m for m in messages if m["role"] != "system"][-3:-1], history[-2:])
+
+
+class RecallBelowTriggerTests(unittest.TestCase):
+    """Compaction is on but has not triggered: the messages the budget leaves out are still recallable."""
+
+    PROMPT_TOKENS = 17_000
+
+    def setUp(self):
+        self.args = arguments()
+        room = history_room(self.args)
+        self.history = []
+        while sum(exchange_costs(self.history)) <= 0.7 * TRIGGER * room:
+            self.history += conversation_of(1, first=len(self.history) // 2)
+        self.history[0]["content"] = FACT + " " + self.history[0]["content"]
+        self.view = prepare(self.history, 0, args=self.args, recall=True)
+        self.assertFalse(self.view.active)  # below the trigger: nothing is summarized
+
+    def request(self, prompt, view=None, history=None):
+        return _build_messages(
+            self.history if history is None else history, prompt, 2048, None, model=MODEL, memory=self.view if view is None else view,
+        )
+
+    def long_prompt(self, question=ASKED):
+        each = message_cost({"content": "lorem ipsum " * 100}) / 100
+        return question + " " + "lorem ipsum " * int(self.PROMPT_TOKENS / each)  # takes room that older exchanges would use
+
+    def test_a_long_prompt_trims_older_exchanges_and_the_trimmed_fact_is_quoted(self):
+        plain = self.request(ASKED)
+        self.assertIsNone(quote_of(plain))
+        self.assertIn(FACT, plain[1]["content"])  # a short prompt: everything is still sent word for word
+        messages = self.request(self.long_prompt())
+        self.assertNotIn(FACT, "".join(m["content"] for m in messages if m["role"] != "system"))  # the budget left it out
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
+        entry = json.loads(quote["content"].splitlines()[1])
+        self.assertEqual((entry["message"], entry["role"]), (1, "user"))
+        self.assertIn(FACT, entry["text"])
+        self.assertLessEqual(message_cost(quote), RECALL_TOKENS)
+        self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - 2048 - CONTEXT_RESERVE)
+
+    def test_the_stats_report_the_spans_that_were_sent(self):
+        self.request(self.long_prompt())
+        stats = self.view.recall_stats
+        self.assertEqual((stats.spans, stats.indices), (1, [0]))
+        self.assertGreater(stats.tokens, 0)
+
+    def test_a_miss_or_a_short_prompt_leaves_the_request_byte_identical(self):
+        for prompt in (ASKED, self.long_prompt("What is the boiling point of water?"), "What is the boiling point of water?"):
+            with self.subTest(prompt=prompt[:40]):
+                actual = self.request(prompt)
+                expected = self.request(prompt, view=prepare(self.history, 0, args=self.args))
+                self.assertEqual(json.dumps(actual), json.dumps(expected))
+                if "boiling" in prompt:
+                    self.assertIsNone(quote_of(actual))
+
+    def test_a_later_message_the_budget_leaves_out_too_is_quoted_beside_the_claim(self):
+        history = [dict(message) for message in self.history]
+        history[2]["content"] = "Actually, my sister now lives in Faro. " + history[2]["content"]
+        messages = self.request(self.long_prompt(), history=history, view=prepare(history, 0, args=self.args, recall=True))
+        entries = [json.loads(line) for line in quote_of(messages)["content"].splitlines()[1:]]
+        self.assertEqual([entry["message"] for entry in entries], [1, 3])
+        self.assertTrue(all("replaced_by" not in entry for entry in entries))
+
+    def test_with_recall_off_nothing_is_quoted(self):
+        view = prepare(self.history, 0, args=self.args)
+        self.assertIsNone(quote_of(self.request(self.long_prompt(), view=view)))
+
+    def test_with_compaction_off_the_request_is_the_plain_one(self):
+        self.assertIsNone(prepare(self.history, 0, args=arguments(compact=False), recall=True))
+        messages = _build_messages(self.history, self.long_prompt(), 2048, None, model=MODEL, memory=None)
+        self.assertIsNone(quote_of(messages))
+
+
+class ScriptedMemory:
+    """A memory that hides nothing but quotes something bigger every time it is asked, so the quote never settles."""
+
+    active = True
+    recallable = True
+
+    def hides(self, start):
+        return True
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.starts = []
+        self.found = []
+        self.recall_stats = None
+
+    def floor(self, length):
+        return 0
+
+    def message(self, history, *, room, available):
+        return None
+
+    def recall(self, history, prompt, *, visible=(), start=None):
+        number = len(self.starts)
+        self.starts.append(start)
+        text = self.texts[min(number, len(self.texts) - 1)]
+        found = Recall(spans=(Span(0, "user", text),))
+        self.found.append(found)
+        self.recall_stats = found.stats
+        return found
+
+
+class RecallSettleTests(unittest.TestCase):
+    """The request sends exactly the suffix its quote was worked out against, or no quote at all."""
+
+    PROMPT = "What was said about gardens?"
+
+    def sized(self, cost):
+        """A text whose rendered quote costs at least `cost` tokens."""
+        text = "garden "
+        while message_cost(Recall(spans=(Span(0, "user", text),)).render(10_000)) < cost:
+            text += "garden "
+        return text.strip()
+
+    def scenario(self, steps, exchanges=12):
+        history = conversation_of(exchanges, tokens=48)
+        each = exchange_costs(history)[0]
+        latest = [{"role": "user", "content": self.PROMPT}]
+        fixed = message_cost({"content": system_prompt(MODEL)}) + sum(message_cost(m) for m in latest)
+        fits = 9
+        max_tokens = CONTEXT_LENGTH - CONTEXT_RESERVE - fixed - fits * each - each // 4
+        texts = [self.sized(each * step + each // 2) for step in steps]
+        return history, ScriptedMemory(texts), max_tokens
+
+    def sent_from(self, history, messages):
+        return len(history) - (len([m for m in messages if m["role"] != "system"]) - 1)
+
+    def test_a_quote_that_keeps_growing_is_never_sent_with_a_suffix_it_was_not_worked_out_against(self):
+        history, memory, max_tokens = self.scenario([1, 2, 3, 4])
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        self.assertGreaterEqual(len(memory.starts), 3)  # it was asked again and again, and never settled
+        quote = quote_of(messages)
+        sent = self.sent_from(history, messages)
+        if quote is not None:
+            number = next(index for index, text in enumerate(memory.texts) if text in quote["content"])
+            self.assertEqual(memory.starts[number], sent)
+        self.assertLessEqual(sum(message_cost(m) for m in messages), CONTEXT_LENGTH - max_tokens - CONTEXT_RESERVE)
+
+    def test_the_stats_report_only_the_spans_that_were_sent(self):
+        for steps in ([1, 2, 3, 4], [1, 1, 1], [3, 1, 1], [1]):
+            with self.subTest(steps=steps):
+                history, memory, max_tokens = self.scenario(steps)
+                messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+                sent = quote_of(messages) is not None
+                self.assertEqual(memory.recall_stats.spans, int(sent))  # an abandoned settlement reports none
+                self.assertEqual(memory.recall_stats.indices, [0] if sent else [])
+                self.assertEqual(memory.recall_stats.tokens > 0, sent)
+                self.assertEqual(sum(found.stats.spans for found in memory.found), int(sent))
+
+    def test_a_quote_that_stops_growing_is_sent_with_the_suffix_it_was_worked_out_against(self):
+        history, memory, max_tokens = self.scenario([1, 1, 1])
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        self.assertIsNotNone(quote_of(messages))
+        self.assertEqual(memory.starts[-1], self.sent_from(history, messages))
+
+    def test_a_quote_that_shrinks_is_sent_with_the_suffix_it_was_worked_out_against(self):
+        history, memory, max_tokens = self.scenario([3, 1, 1])
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        quote = quote_of(messages)
+        self.assertIsNotNone(quote)
+        number = next(index for index, text in enumerate(memory.texts) if text in quote["content"])
+        self.assertEqual(memory.starts[number], self.sent_from(history, messages))
+
+    def test_with_nothing_to_quote_the_request_is_the_one_without_recall(self):
+        history, memory, max_tokens = self.scenario([1])
+        memory.recall = lambda *arguments, **keywords: Recall()
+        messages = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=memory)
+        self.assertIsNone(quote_of(messages))
+        plain = _build_messages(history, self.PROMPT, max_tokens, None, model=MODEL, memory=None)
+        self.assertEqual(messages, plain)
+
+
+class RecallCacheTests(unittest.TestCase):
+    """The selection remembered for a turn follows the whole of the hidden messages, not just their ends."""
+
+    def test_a_changed_interior_message_is_read_again(self):
+        args = arguments()
+        history = recall_history()
+        view = prepare(history, 0, args=args, recall=True)
+        floor = view.floor(len(history))
+        self.assertGreater(floor, 4)
+        first = view.recall(history, ASKED)
+        self.assertEqual([span.index for span in first.spans], [0])
+        changed = [dict(message) for message in history]
+        changed[2]["content"] = "Actually, my sister lives in Porto now."
+        second = view.recall(changed, ASKED)
+        self.assertEqual([span.index for span in second.spans], [0, 2])
+        self.assertIn("Porto", second.spans[1].text)
+        self.assertEqual([span.index for span in view.recall(history, ASKED).spans], [0])
+
+    def test_a_message_recall_never_reads_does_not_change_the_selection_key(self):
+        count = RECALL_SCAN_MESSAGES + 10
+        prefix = [
+            {"role": "user" if number % 2 == 0 else "assistant", "content": f"Topic {number} is about gardening."}
+            for number in range(count)
+        ]
+        prefix[count - 100] = {"role": "user", "content": FACT}
+        page = conversation_of(2)
+        view = Compaction(base=count // 2, covered_until=count // 2, prefix=tuple(prefix), recalling=True)
+        with patch("csoulgpt.compaction.find_recall", wraps=compaction.find_recall) as spy:
+            first = view.recall(page, ASKED)
+            view.prefix = (dict(prefix[0], content="Something else entirely."), *prefix[1:])  # older than anything read
+            second = view.recall(page, ASKED)
+            view.prefix = (*prefix[:count - 100], dict(prefix[count - 100], content="My sister lives in Faro."), *prefix[count - 99:])
+            third = view.recall(page, ASKED)
+        self.assertEqual(spy.call_count, 2)  # the unread change was a hit; the read one was not
+        self.assertIs(first, second)
+        self.assertIn("Lisbon", first.spans[0].text)
+        self.assertIn("Faro", third.spans[0].text)
+
+    def test_preparing_the_key_of_huge_hidden_messages_asks_the_cancel_flag(self):
+        huge = "word " * 780_000  # just under what recall reads
+        prefix = ({"role": "user", "content": huge}, {"role": "assistant", "content": "Ok."})
+        asked = []
+
+        def cancelled():
+            asked.append(1)
+            return len(asked) > 5
+
+        view = Compaction(base=1, covered_until=1, prefix=prefix, recalling=True, cancelled=cancelled)
+        started = time.perf_counter()
+        with patch("csoulgpt.compaction.find_recall", side_effect=AssertionError("the key was made without a stop")):
+            with self.assertRaises(ReplyCancelled):
+                view.recall(conversation_of(2), ASKED)
+        self.assertLess(time.perf_counter() - started, 3.0)
+
+    def test_a_changed_interior_prefix_message_is_read_again(self):
+        prefix = (
+            {"role": "user", "content": FACT}, {"role": "assistant", "content": "Lovely."},
+            {"role": "user", "content": "I also like tea."}, {"role": "assistant", "content": "Nice."},
+            {"role": "user", "content": "I like jam."}, {"role": "assistant", "content": "Nice."},
+        )
+        page = conversation_of(2)
+        view = Compaction(base=3, covered_until=3, prefix=prefix, recalling=True)
+        self.assertEqual([span.index for span in view.recall(page, ASKED).spans], [0])
+        view.prefix = (prefix[0], prefix[1], {"role": "user", "content": "My sister lives in Porto."}, *prefix[3:])
+        self.assertEqual([span.index for span in view.recall(page, ASKED).spans], [0, 2])
 
 
 if __name__ == "__main__":

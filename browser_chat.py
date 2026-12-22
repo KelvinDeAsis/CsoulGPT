@@ -1,6 +1,6 @@
 """Serve the CsoulGPT browser interface on loopback."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -17,6 +17,7 @@ import webbrowser
 
 import chat_store
 from csoulgpt import compaction
+from csoulgpt.recall import Quote
 from knowledge import PackError, lookup, pack_status, sources_note
 from local_chat import (
     EMPTY_REPLY, EXCERPTS_LACKING, NO_TEXT_LIMIT, ChatError, ReplyCancelled, ReplyTruncated,
@@ -40,6 +41,7 @@ KEY_FORMAT = re.compile(r"[A-Za-z0-9_-]{43}")  # exactly what secrets.token_urls
 REPLY_SLOTS = 2  # replies that may stream at once, across every tab
 BUSY = "CsoulGPT is already answering in two other tabs. Wait for one to finish, then try again."
 CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+SAVED_COPY_CHANGED = "This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting."
 
 
 class ChatConflict(ChatError):
@@ -55,7 +57,11 @@ class Turn(NamedTuple):
     """What a request asked for, as far as saving it goes.
 
     partial is the cut-off reply being continued, if any. revision is the saved state the page
-    based its request on, or None for a new chat. summaries are pending compaction entries.
+    based its request on, or None for a new chat. summaries are pending compaction entries. stamp is set when the
+    quote the request carries holds a message from the saved copy (one the page left out): the stamp of the file that
+    was read, taken from its own handle (LoadedChat), to see before every request to the model that the file was not
+    deleted or replaced meanwhile. quotes says which request that holds for: (the first, the one without excerpts that
+    may follow it), so only a request that quotes the saved copy is sent under the folder lock.
     """
 
     chat: str | None
@@ -65,6 +71,18 @@ class Turn(NamedTuple):
     partial: str | None
     revision: str | None
     summaries: tuple = ()
+    stamp: tuple | None = None
+    quotes: tuple = (False, False)
+
+
+def quotes_the_prefix(messages, offset):
+    """Whether a request carries a recall quote of one of the first `offset` messages of the chat: text from the saved copy.
+
+    The quote says which messages it holds (recall.Quote.indices), so the text of the request is never read back.
+    """
+    return any(
+        isinstance(message, Quote) and any(index < offset for index in message.indices) for message in messages or ()
+    )
 
 
 def prepare_server(server, args):
@@ -186,6 +204,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_error(503)  # the file exists but cannot be read now: the page offers Retry
             return
         except chat_store.ChatStoreError:
+            # An unknown id, a terminal chat, a damaged file and one too large to open all look the same: the file is
+            # never parsed when it is over the limit, so nothing shows whether it is a browser chat or what its size is.
             self.send_error(404)
             return
         self.send_json({**saved, "revision": chat_store.revision(saved)})
@@ -209,24 +229,55 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         self.send_json({"deleted": deleted})
 
-    def checked_chat(self, turn):
-        """Read the same state that the page read, or verify a fresh ID is unused."""
+    def checked_chat(self, turn, cancelled=None):
+        """Read the same state that the page read, or verify a fresh ID is unused. A file too large to open is never
+        parsed, so nothing shows that it is a browser chat of this page: it is answered as a chat that is gone."""
         directory = self.saving_to()
         if directory is None or turn.chat is None:
             return None
         try:
-            saved = chat_store.load_chat(directory, turn.chat)
+            saved = chat_store.load_chat(directory, turn.chat, cancelled)
+        except chat_store.LockCancelled as error:
+            raise ReplyCancelled from error
         except chat_store.ChatMissing:
             if turn.revision is None:
                 return None
         except chat_store.ChatUnreadable as error:
             raise ChatError("Could not read the saved chat. Check that the chat folder is available, then try again.") from error
-        except chat_store.ChatStoreError:
+        except chat_store.ChatStoreError:  # a damaged or too large file too
             pass
         else:
             if saved["source"] == "browser" and turn.revision == chat_store.revision(saved):
                 return saved
-        raise ChatConflict("This chat no longer matches the saved copy. Your replies are on this page. Start a new chat to keep chatting.")
+        raise ChatConflict(SAVED_COPY_CHANGED)
+
+    def check_still_saved(self, turn):
+        """Refuse to ask the model with text quoted from a saved copy that was deleted or replaced since it was read
+        (summaries can take a long while): the page is told, as for any other change of the saved chat. A copy whose
+        stamp cannot be read now counts as changed."""
+        if turn.stamp is not None and chat_store.stamp(self.saving_to(), turn.chat) != turn.stamp:
+            raise ChatConflict(SAVED_COPY_CHANGED)
+
+    @contextmanager
+    def sending(self, turn, quoting=True):
+        """Held around the last look at the saved copy and the sending of one request to the model, for a request that
+        quotes from that copy: the folder is locked, so no program can commit a save or a delete between the look and the
+        bytes that carry the quoted text, and a copy that changed refuses the request. The lock is never held while the
+        reply is awaited or read. Waiting for it ends when the page stops the reply, so the request ends without being
+        sent and gives its reply slot back. A request that quotes nothing from the saved copy (quoting false) needs none
+        of this."""
+        if not quoting:
+            yield
+            return
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(chat_store.locked(self.saving_to(), cancelled=self.client_gone))
+            except chat_store.LockCancelled as error:
+                raise ReplyCancelled from error
+            except OSError as error:
+                raise ChatConflict(SAVED_COPY_CHANGED) from error  # a folder that cannot be locked cannot be trusted
+            self.check_still_saved(turn)
+            yield
 
     def save_turn(self, turn, reply, truncated):
         """Save a finished turn against the checked revision and return the new revision."""
@@ -255,6 +306,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 return {"chat": saved["id"], "revision": chat_store.revision(saved)}
         except (chat_store.ChatDeleted, chat_store.TurnConflict) as error:
             raise ChatConflict("This turn could not be saved because the chat changed. Start a new chat to keep chatting.") from error
+        except chat_store.ChatSaveTooLarge as error:
+            print(f"Could not save this chat: {error}", file=sys.stderr)
+            raise ChatError("This chat is too large to save any more, so this reply was not saved. Start a new chat to keep chatting.") from error
         except (OSError, ValueError) as error:
             if not getattr(self.args, "save_warned", False):
                 self.args.save_warned = True
@@ -326,10 +380,11 @@ class ChatHandler(BaseHTTPRequestHandler):
         previous = history[-1]["content"] if incomplete is None and history and not looking else None
         turn = Turn(chat_id, turn_id, prompt, looking or was_lookup, incomplete, revision)
         saved = None
+        prefix = ()  # the saved messages the page left out, for exact recall only
         if self.saving_to() is not None and chat_id is not None:
             if "revision" not in request or turn_id is None:
                 raise ChatConflict("Refresh CsoulGPT before sending from this page.")
-            saved = self.checked_chat(turn)
+            saved = self.checked_chat(turn, self.client_gone)
             expected = []
             if saved is not None:
                 try:
@@ -339,6 +394,16 @@ class ChatHandler(BaseHTTPRequestHandler):
                 expected = [{"role": m["role"], "content": m["content"]} for m in saved["messages"][:end]]
             if offset + len(history) != len(expected) or history != expected[offset:]:
                 raise ChatConflict("This page's messages do not match the saved chat. Start a new chat to keep chatting.")
+            # What the page left out is only ever the front of the very copy that was just checked against the page:
+            # the same revision, the same ID, and a history that is exactly the rest. It stops where a turn being
+            # continued begins, so that turn is never quoted. No other chat or file is read for it.
+            prefix = expected[:offset]
+            if prefix:
+                # The stamp of the file that was read, taken from that file's own handle. Without one nothing can show
+                # later that the copy quoted from is still the saved one, so the request is refused.
+                stamp = getattr(saved, "stamp", None)
+                if stamp is None:
+                    raise ChatConflict(SAVED_COPY_CHANGED)
         if incomplete is None and not looking:
             # The user's words in this page's chat, and no other: a different chat starts with an empty history.
             # With older messages left out of the history, the name may be among them, so "unknown" is not claimed.
@@ -346,15 +411,17 @@ class ChatHandler(BaseHTTPRequestHandler):
             answer = shortcut_reply(prompt, previous, said, complete=offset == 0)
             if answer is not None:
                 return answer, None, None, None, None, turn
-        # Older messages are summarized before the request is built, and the browser is told while it waits.
+        # Older messages are summarized before the request is built, and the browser is told while it waits. A page
+        # that sent no history at all can still have a saved prefix to recall from (its newest exchange was too large).
         memory = None
-        if history and getattr(self.args, "compact", False):
+        if (history or prefix) and getattr(self.args, "compact", False):
             memory = compaction.prepare(
                 history, offset, args=self.args, store_summaries=(
                     compaction.stored_summaries(saved, self.args.model, chat_store.valid_summaries) if saved else ()
                 ),
                 cache_scope=("browser", self.saving_to(), chat_id or object()),
                 cancelled=self.client_gone, on_status=on_status,
+                prefix=prefix, prefix_start=0, recall=True,
             )
             if memory is not None:
                 turn = turn._replace(summaries=tuple(memory.unsaved()))
@@ -376,6 +443,11 @@ class ChatHandler(BaseHTTPRequestHandler):
             messages = chat_messages(
                 history, prompt, self.args.max_tokens, incomplete, model=self.args.model, memory=memory,
             )
+        # Only a quote that holds a message the page left out is text from the saved copy, so only then is the copy
+        # looked at again, under the folder lock, before each request; a prefix that is not quoted needs neither.
+        quotes = tuple(bool(prefix) and quotes_the_prefix(request, offset) for request in (messages, without_excerpts))
+        if any(quotes):
+            turn = turn._replace(stamp=stamp, quotes=quotes)
         return None, messages, previous, sources, without_excerpts, turn
 
     def do_POST(self):
@@ -414,10 +486,13 @@ class ChatHandler(BaseHTTPRequestHandler):
                     event(text=answer)
                     event(done=True, **self.save_turn(turn, answer, False))
                     return
+                if turn.quotes[0]:
+                    self.check_still_saved(turn)
                 if sources is not None:
                     event(sources=[passage.title for passage in sources], note=sources_note(sources))
                 has_text = False
                 chunks = []
+                variant = [0]  # which request is sent next: the first, or the one without excerpts
 
                 def whole_reply():  # the browser joins a continuation to the text it had with a newline
                     text = "".join(chunks).strip()
@@ -425,11 +500,16 @@ class ChatHandler(BaseHTTPRequestHandler):
 
                 def on_retry(outcome):
                     if outcome == EXCERPTS_LACKING:  # nothing was shown yet, so the reply's note changes
+                        variant[0] = 1
                         event(sources=[], note=sources_note([]), without_excerpts=True)
 
+                # A request that quotes from the saved copy is sent with the folder locked and the copy looked at again,
+                # every time one is sent (a retry too); any other request, the one that does not quote it among them,
+                # needs neither.
+                guard = {"sending": lambda: self.sending(turn, turn.quotes[variant[0]])} if turn.stamp is not None else {}
                 reply = stream_reply(
                     self.args, messages, cancelled=self.client_gone, previous=previous, on_retry=on_retry,
-                    without_excerpts=without_excerpts,
+                    without_excerpts=without_excerpts, **guard,
                 )
                 truncated = False
                 try:

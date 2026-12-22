@@ -1049,6 +1049,66 @@ class BrowserServerTests(IsolatedEnvironmentTests):
         with running_server(args, quick) as server, patch("browser_chat.stream_reply", side_effect=slow):
             self.assertEqual(self.exchange(server, args), (200, [{"text": "late"}, {"done": True}]))
 
+    def test_a_saved_chat_over_the_transport_limit_recalls_over_a_real_connection(self):
+        import tempfile
+
+        import chat_store
+
+        fact, asked = "My sister lives in Lisbon.", "Where does my sister live?"
+        with tempfile.TemporaryDirectory() as folder:
+            saved = chat_store.new_chat(model=DEFAULT_MODEL, source="browser")
+            chat_store.add_turn(saved, fact, "Noted.")
+            for number in range(100):
+                chat_store.add_turn(saved, "x" * (6000 + number), "y" * (6000 + number))
+            chat_store.save_chat(folder, saved, new=True)
+            args = arguments()
+            args.chats, args.compact, args.compaction_cache = folder, True, SummaryCache()
+            args.summarizer = lambda *_, **__: "They discussed x and y."
+            seen = []
+
+            def stream(_args, messages, **__):
+                seen.append(messages)
+                yield "Lisbon."
+
+            def call(server, method, path, body=None):
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=60)
+                try:
+                    headers = {"X-CsoulGPT-Key": args.api_key, "Origin": f"http://127.0.0.1:{server.server_port}"}
+                    if body is not None:
+                        headers["Content-Type"] = "application/json"
+                    connection.request(method, path, json.dumps(body) if body is not None else None, headers)
+                    response = connection.getresponse()
+                    return response.status, response.getheader("Content-Security-Policy"), response.read()
+                finally:
+                    connection.close()
+
+            with running_server(args) as server, patch("browser_chat.stream_reply", side_effect=stream):
+                status, _, body = call(server, "GET", f"/api/chats/{saved['id']}")
+                self.assertEqual(status, 200)
+                detail = json.loads(body)
+                messages = [{"role": m["role"], "content": m["content"]} for m in detail["messages"]]
+                offset = len(messages)
+                while offset >= 2 and len(json.dumps(messages[offset - 2:], separators=(",", ":"))) <= 900 * 1024 - 1000:
+                    offset -= 2
+                offset += 2
+                self.assertGreater(offset, 0)  # the page would omit the opening exchange
+                status, policy, body = call(server, "POST", "/api/chat", {
+                    "prompt": asked, "history": messages[offset:], "history_offset": offset,
+                    "chat": saved["id"], "turn": "t1", "revision": detail["revision"],
+                })
+                events = [json.loads(line) for line in body.splitlines()]
+                self.assertEqual((status, events[-1].get("done")), (200, True), events)
+                self.assertIn("frame-ancestors 'none'", policy)
+                (request,) = seen
+                quote = [m for m in request if m["role"] == "system" and m["content"].startswith("Exact earlier messages")]
+                self.assertEqual(len(quote), 1)
+                self.assertEqual(json.loads(quote[0]["content"].splitlines()[1])["text"], fact)
+                # A file too large to open is an error the page can show, not a crash or a silent miss.
+                with patch.object(chat_store, "MAX_CHAT_BYTES", 1000):
+                    self.assertEqual(call(server, "GET", f"/api/chats/{saved['id']}")[0], 404)  # as an unknown chat
+                    status, _, body = call(server, "GET", "/api/chats")
+                    self.assertEqual((status, json.loads(body)["skipped"]), (200, 1))
+
     def test_a_third_simultaneous_reply_is_refused_and_the_slots_come_back(self):
         started = threading.Semaphore(0)
         release = threading.Event()
@@ -3877,3 +3937,123 @@ class RequestNoteClassificationTests(unittest.TestCase):
 
     def test_at_least_fifteen_real_requests_are_covered(self):
         self.assertGreaterEqual(len(self.TRANSLATION) + len(self.RATING), 15)
+
+
+class TerminalRecallTests(IsolatedEnvironmentTests):
+    """A long terminal chat quotes what compaction hid, through the real chat loop with a fake stream and summarizer."""
+
+    FACT = "My sister lives in Lisbon."
+    ASKED = "Where does my sister live?"
+
+    def filler(self, count, first=0):
+        # One long word: about 800 estimated tokens, and it matches no question.
+        return ["x" * (1000 + first + index) for index in range(count)]
+
+    def run_chat(self, inputs, replay=None, **changes):
+        sent = []
+        calls = []
+
+        def stream(args, messages, **_):
+            sent.append(messages)
+            yield "Reply"
+
+        def summarize(args, messages, **_):
+            calls.append(len(messages))
+            return "They discussed alpha and beta."
+
+        values = {
+            **vars(arguments()), "max_tokens": 16384, "compact": True, "compaction_cache": SummaryCache(),
+            "summarizer": summarize, "replay_lines": replay, **changes,
+        }
+        with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=stream), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(chat(SimpleNamespace(**values)), 0)
+        return sent, calls
+
+    @staticmethod
+    def quote(messages):
+        found = [m for m in messages if m["role"] == "system" and m["content"].startswith("Exact earlier messages")]
+        return found[0] if found else None
+
+    def long_chat(self):
+        return [self.FACT, *self.filler(18), self.ASKED, "/exit"]
+
+    def test_a_long_chat_quotes_the_message_compaction_hid(self):
+        sent, calls = self.run_chat(self.long_chat())
+        self.assertTrue(calls, "the chat should have been long enough to summarize")
+        request = sent[-1]
+        quote = self.quote(request)
+        self.assertIsNotNone(quote)
+        self.assertTrue(request[1]["content"].startswith("Record of earlier messages"))
+        self.assertIs(request[2], quote)
+        self.assertEqual(json.loads(quote["content"].splitlines()[1]), {"message": 1, "role": "user", "text": self.FACT})
+        self.assertNotIn(self.FACT, json.dumps(request[3:]))  # compaction hid it, so the quote is the only place it is
+        self.assertEqual(request[-1], {"role": "user", "content": self.ASKED})
+        self.assertLessEqual(sum(message_cost(m) for m in request), CONTEXT_LENGTH - 16384 - CONTEXT_RESERVE)
+
+    def test_a_question_that_matches_nothing_gets_no_quote(self):
+        sent, _ = self.run_chat([self.FACT, *self.filler(18), "What is the boiling point of water?", "/exit"])
+        self.assertIsNone(self.quote(sent[-1]))
+        self.assertTrue(sent[-1][1]["content"].startswith("Record of earlier messages"))
+
+    def test_a_short_chat_has_nothing_hidden_and_sends_the_plain_request(self):
+        sent, calls = self.run_chat([self.FACT, "Hi", "Hello again", self.ASKED, "/exit"])
+        self.assertEqual(calls, [])
+        history = [
+            {"role": "user", "content": self.FACT}, {"role": "assistant", "content": "Reply"},
+            {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Reply"},
+            {"role": "user", "content": "Hello again"}, {"role": "assistant", "content": "Reply"},
+        ]
+        self.assertEqual(sent[-1], chat_messages(history, self.ASKED, 16384, model=DEFAULT_MODEL))
+
+    def test_no_compact_keeps_the_old_trimming_and_never_quotes(self):
+        sent, calls = self.run_chat(self.long_chat(), compact=False)
+        self.assertEqual(calls, [])
+        for request in sent:
+            self.assertIsNone(self.quote(request))
+        self.assertNotIn(self.FACT, json.dumps(sent[-1]))  # trimmed away, as before
+        self.assertFalse(sent[-1][1]["content"].startswith("Record of earlier messages"))
+
+    def test_reset_starts_clean(self):
+        inputs = [self.FACT, *self.filler(18), "/reset", self.ASKED, "/exit"]
+        sent, _ = self.run_chat(inputs)
+        self.assertEqual(sent[-1], chat_messages([], self.ASKED, 16384, model=DEFAULT_MODEL))
+
+    def test_a_replay_quotes_the_same_way_and_a_second_chat_starts_clean(self):
+        lines = [self.FACT, *self.filler(18), self.ASKED]
+        sent, calls = self.run_chat(["/exit"], replay=lines)
+        self.assertIsNotNone(self.quote(sent[-1]))
+        # A new chat in the same process has none of that history, so nothing is quoted or reused.
+        again, _ = self.run_chat([self.ASKED, "/exit"], compaction_cache=SummaryCache())
+        self.assertEqual(again, [chat_messages([], self.ASKED, 16384, model=DEFAULT_MODEL)])
+
+    def test_continuing_a_cut_off_reply_quotes_for_the_original_question(self):
+        def stream(args, messages, **_):
+            sent.append(messages)
+            yield "Part"
+            if len(sent) == len(inputs) - 2:
+                raise ReplyTruncated()
+
+        inputs = [self.FACT, *self.filler(18), self.ASKED, "/continue", "/exit"]
+        sent = []
+        values = {
+            **vars(arguments()), "max_tokens": 16384, "compact": True, "compaction_cache": SummaryCache(),
+            "summarizer": lambda args, messages, **_: "They discussed alpha and beta.",
+        }
+        with patch("builtins.input", side_effect=inputs), patch("local_chat.stream_reply", side_effect=stream), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(chat(SimpleNamespace(**values)), 0)
+        self.assertIsNotNone(self.quote(sent[-2]))
+        self.assertEqual(self.quote(sent[-1]), self.quote(sent[-2]))
+        self.assertEqual(sent[-1][-1], {"role": "user", "content": CONTINUE_PROMPT})
+
+    def test_a_correction_in_the_chat_is_quoted_after_the_claim_it_follows(self):
+        inputs = [
+            self.FACT, "Actually, my sister lives in Porto.", *self.filler(18), self.ASKED, "/exit",
+        ]
+        sent, _ = self.run_chat(inputs)
+        entries = [json.loads(line) for line in self.quote(sent[-1])["content"].splitlines()[1:]]
+        self.assertEqual(
+            [(entry["message"], entry["text"]) for entry in entries],
+            [(1, self.FACT), (3, "Actually, my sister lives in Porto.")],
+        )

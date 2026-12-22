@@ -144,7 +144,7 @@ def chat(args):
                 saved = recorder.chat if recorder is not None and recorder.chat is not None else None
                 memory = compaction.prepare(
                     history, 0, args=args, on_status=lambda status: print(COMPACTING_NOTICE, flush=True),
-                    cache_scope=cache_scope,
+                    cache_scope=cache_scope, recall=True,
                     store_summaries=compaction.stored_summaries(saved, args.model, chat_store.valid_summaries) if saved else (),
                 )
             if passages is None:

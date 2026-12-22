@@ -34,7 +34,20 @@ While it works, the browser status shows “Summarizing earlier messages…” a
 
 Only what is sent to the model changes. Summaries are saved in a separate `summaries` field of the saved chat, and the messages are never changed. Your own sentences with a number or a decision, such as “I decided” or “let's go with”, are kept word for word instead of summarized. Each summary is checked: a number or name that is not in the messages it covers makes it fail, and that part is dropped as before.
 
-Add `--no-compact` to `chat` or `web` to turn this off. The model then sees only the newest messages that fit, as before. Results are in [docs/measurements.md](measurements.md#automatic-compaction-december-14-2026).
+#### Recall earlier wording
+
+When older messages were summarized or left out by the browser, CsoulGPT can add up to two short quotes from matching original messages to what it sends the model. It matches words and phrases in the current chat without making an extra model call. It never quotes another chat. It can quote an older claim alongside a later update. The model is told that later messages take precedence, including any update still in its current history.
+
+Recall works in the terminal and browser. When a saved browser chat exceeds the page's 900 KiB request budget, the server checks that the history the page sent matches the saved chat and can read the omitted part from that chat's own file for recall. Unsaved browser chats use only the history sent by the page. The search checks up to the newest 4,000 hidden messages and 4,000,000 characters.
+
+Add `--no-compact` to `chat` or `web` for the old trim-only behavior. The model sees only the newest exchanges that fit, with summaries and exact recall disabled. [Compaction measurements](measurements.md#automatic-compaction-december-14-2026)
+
+Recall can miss a reworded question that shares no matching words with the original message, such as asking where a sibling resides when the message said where a sister lives.
+
+- A question about a neighbor without a question mark can still let a later “Actually, blue.” be paired with an earlier claim about you.
+- “Actually, John Smith is blue.” can be treated as a short correction to the earlier claim.
+- A quote clipped from a long message can leave out the word that answers the question.
+- If a summary already sent to the model repeats the claim, recall can skip its original wording.
 
 ### Your name
 
@@ -313,8 +326,8 @@ The browser sends the saved chat's revision, history and turn ID with each messa
 | Request | Result |
 | --- | --- |
 | `GET /api/chats` | `{"saving": true, "chats": [...]}` with summaries of saved browser chats. `saving` is `false` and the list is empty when `--no-save` is used. |
-| `GET /api/chats/<id>` | The browser chat data plus its current revision. 404 if there is no matching browser chat or saving is off. |
-| `DELETE /api/chats/<id>` | `{"deleted": true}` if a browser chat was deleted, or `false` if the chat is missing or already deleted. 404 for a terminal chat, a malformed id, or when saving is off. |
+| `GET /api/chats/<id>` | The browser chat data plus its current revision. 404 if there is no matching browser chat, the file exceeds 64 MiB, or saving is off. |
+| `DELETE /api/chats/<id>` | `{"deleted": true}` if a browser chat was deleted, or `false` if the chat is missing or already deleted. 404 for a terminal chat, a malformed id, a file over 64 MiB, or when saving is off. |
 
 ### Privacy
 
@@ -322,6 +335,7 @@ Chat files stay on this computer. Your messages go to the configured Ollama serv
 
 ### Limits
 
+- Saved chat files are limited to 64 MiB. Larger files are skipped in the list. In the browser they appear missing on open and send reports that the saved copy changed. The page cannot delete them. If a reply would put the file over the limit, the old saved copy stays on disk. The browser reports that the reply was not saved and asks you to start a new chat. The terminal prints a save warning.
 - A terminal reply that stops at the token limit is saved once `/continue` finishes it, or when a letter count asks about it (then it is marked `"truncated": true`). A cut-off reply you move on from is not saved, because it is not part of the conversation either.
 - A browser reply that you stop before it finishes is not saved. If you continue it later, the whole reply is saved then.
 - A chat deleted while it is still open is not saved again. The terminal says so once; type `/reset` to start a new saved chat. In the browser, select **New chat**. Saves and deletes take turns through a lock file, `chats/.lock`, so this also holds when the terminal, the browser and the `chats` command run at once. A delete that fails or is interrupted leaves the chat as it was. A save that is killed halfway can leave a `<id>.<random>.tmp` file; a later save removes it once no program has it open. A delete removes that chat's leftovers too, and if another program has one open, the delete fails and leaves the chat as it was, so you can try again.
